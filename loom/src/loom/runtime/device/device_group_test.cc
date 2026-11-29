@@ -718,6 +718,48 @@ TEST_F(DeviceGroupTest, ShardSetPlacesEveryShardWithinOneExchangeScope) {
   }
 }
 
+// Every shard is reachable by every member on both routes a shard set is used
+// through, and both are qualified when the set is created rather than at the
+// first copy or the first dispatch. A peer load is the STORAGE half: the
+// reading device's dispatch family has to be admitted to the owner's storage,
+// because binding-table validation resolves a buffer's contract for the family
+// that executes and never asks which device allocated it.
+TEST_F(DeviceGroupTest, ShardSetQualifiesPeerDispatchAndTransferAccess) {
+  constexpr iree_host_size_t kMemberCount = 2;
+  std::vector<std::string> names;
+  CreateGroup(MemberUris(kMemberCount), &names);
+  for (iree_host_size_t i = 0; i < kMemberCount; ++i) {
+    const uint32_t node = PhysicalNode(i);
+    if (node == IREE_HAL_TOPOLOGY_NODE_ORDINAL_INVALID ||
+        !PlacementIsEnforceable(i, node)) {
+      GTEST_SKIP() << "group device " << i
+                   << " cannot own a shard's allocation domain";
+    }
+  }
+  const loom_runtime_pool_shard_options_t shard_options = {
+      .name_prefix = IREE_SV("hidden"),
+      .device_mask = (UINT64_C(1) << kMemberCount) - 1,
+      .shard_count = kMemberCount,
+  };
+  std::array<loom_runtime_pool_t*, kMemberCount> shards = {};
+  IREE_ASSERT_OK(loom_runtime_device_group_create_pool_shards(
+      group_, &shard_options, shards.data()));
+  for (iree_host_size_t shard = 0; shard < kMemberCount; ++shard) {
+    const iree_hal_pool_t* storage = loom_runtime_pool_storage(shards[shard]);
+    for (iree_host_size_t member = 0; member < kMemberCount; ++member) {
+      auto* device = loom_runtime_device_group_at(group_, member);
+      IREE_EXPECT_OK(iree_hal_pool_validate_family_usage(
+          storage,
+          iree_hal_queue_family(loom_runtime_device_transfer_queue(device)),
+          IREE_HAL_BUFFER_USAGE_TRANSFER));
+      IREE_EXPECT_OK(iree_hal_pool_validate_family_usage(
+          storage,
+          iree_hal_queue_family(loom_runtime_device_dispatch_queue(device)),
+          IREE_HAL_BUFFER_USAGE_STORAGE));
+    }
+  }
+}
+
 TEST_F(DeviceGroupTest, ShardTensorsTransferBetweenOwnerDevices) {
   constexpr iree_host_size_t kMemberCount = 2;
   std::vector<std::string> names;

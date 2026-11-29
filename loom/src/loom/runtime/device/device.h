@@ -122,9 +122,11 @@ iree_status_t loom_runtime_device_group_create_pool(
 // shares. out_pools receives options->shard_count borrowed pools in shard
 // order; the group owns them through retirement.
 //
-// A multi-member set is qualified for cross-device transfer from every member
-// before any shard is published, so a declaration that cannot exchange fails
-// here rather than at the first copy, when no recovery exists. Rejects an
+// A multi-member set is qualified from every member on both routes a shard is
+// reached through - moving its bytes with TRANSFER, and binding it to a
+// dispatch with STORAGE - before any shard is published, so a declaration that
+// cannot be exchanged or cannot be read by a peer fails here rather than at the
+// first copy or the first dispatch, when no recovery exists. Rejects an
 // absent or oversized key prefix, invalid membership, a zero or oversized
 // shard count, an explicit placement, and keys already in the inventory.
 // Shards published before a rejected shard remain owned by the group, like any

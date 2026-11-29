@@ -294,7 +294,7 @@ static iree_status_t loom_serve_text_load_link(loom_serve_text_load_t* load) {
       &model->state, model->device_owner, model->pool, model->execution));
   IREE_RETURN_IF_ERROR(loom_runtime_storage_initialize(
       model->source.preparation, loom_runtime_device_group(model->device_owner),
-      model->execution, loom_runtime_pool_storage(model->pool),
+      model->execution, loom_runtime_pool_storage(model->pool), 0, NULL,
       &model->state.retirement, model->host_allocator,
       &model->state.declared_storage));
   IREE_RETURN_IF_ERROR(

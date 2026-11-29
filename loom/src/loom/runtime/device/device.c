@@ -413,13 +413,15 @@ typedef struct loom_runtime_device_group_qualification_t {
   iree_hal_queue_t* allocation_queue;
   // Number of members, which decides whether exchange needs qualifying.
   iree_host_size_t member_count;
-  // Per-member transfer witness in ascending group order: the group device and
-  // the exact family that must be able to move bytes against the created
-  // storage. Exchange qualification reads these rather than re-deriving a lane
-  // the requested scope may not contain.
+  // Per-member access witness in ascending group order: the group device, the
+  // exact family that must be able to move bytes against the created storage,
+  // and the exact family that must be able to execute against it. Exchange
+  // qualification reads these rather than re-deriving lanes the requested
+  // scope may not contain.
   struct {
     uint32_t device_index;
-    const iree_hal_queue_family_t* family;
+    const iree_hal_queue_family_t* transfer;
+    const iree_hal_queue_family_t* dispatch;
   } members[IREE_HAL_TOPOLOGY_MAX_DEVICE_COUNT];
   // Device sanitizer policy reconciled across every member.
   iree_hal_asan_pool_options_t asan;
@@ -441,8 +443,10 @@ static iree_status_t loom_runtime_device_group_qualify(
     loom_runtime_device_t* device = &group->devices[i];
     out_qualification->members[out_qualification->member_count].device_index =
         (uint32_t)i;
-    out_qualification->members[out_qualification->member_count].family =
+    out_qualification->members[out_qualification->member_count].transfer =
         iree_hal_queue_family(device->transfer);
+    out_qualification->members[out_qualification->member_count].dispatch =
+        iree_hal_queue_family(device->dispatch);
     ++out_qualification->member_count;
     if (!out_qualification->allocation_queue) {
       out_qualification->allocation_queue = device->transfer;
@@ -495,10 +499,21 @@ static iree_status_t loom_runtime_device_group_qualify(
   return iree_ok_status();
 }
 
-// Confirms that every named device can actually transfer against the created
-// storage. A family outside the pool's memory scope is denied permanently by
-// iree_hal_buffer_validate_family_usage, with no host-staging fallback, so a
-// set that cannot exchange has to fail while its scope is still a decision.
+// Confirms that every named device can actually reach the created storage on
+// both routes a shared set is used through: moving its bytes, and executing a
+// dispatch against them. A family outside the pool's memory scope is denied
+// permanently by iree_hal_buffer_validate_family_usage, with no host-staging
+// fallback, so a set that cannot be exchanged has to fail while its scope is
+// still a decision.
+//
+// STORAGE is checked separately from TRANSFER because the two routes are
+// separate capabilities of separate families and a model reaches a peer's
+// shard through either one. A copy exchange needs only the transfer witness;
+// a peer load needs the reading device's dispatch family to be admitted with
+// STORAGE, since binding-table validation resolves a buffer's contract for the
+// executing family and never asks which device allocated the buffer. Checking
+// both here is what makes a shard set that cannot be read by a peer fail at
+// model load instead of at the first dispatch that binds it.
 static iree_status_t loom_runtime_device_group_qualify_exchange(
     loom_runtime_device_group_t* group, loom_runtime_pool_binding_t binding,
     const loom_runtime_device_group_qualification_t* qualification,
@@ -508,9 +523,17 @@ static iree_status_t loom_runtime_device_group_qualify_exchange(
     const uint32_t device_index = qualification->members[i].device_index;
     IREE_RETURN_IF_ERROR(
         iree_hal_pool_validate_family_usage(storage,
-                                            qualification->members[i].family,
+                                            qualification->members[i].transfer,
                                             IREE_HAL_BUFFER_USAGE_TRANSFER),
         "pool '%.*s' storage cannot be exchanged from member device %u (%.*s)",
+        (int)binding.name.size, binding.name.data, device_index,
+        (int)group->names[device_index].size, group->names[device_index].data);
+    IREE_RETURN_IF_ERROR(
+        iree_hal_pool_validate_family_usage(storage,
+                                            qualification->members[i].dispatch,
+                                            IREE_HAL_BUFFER_USAGE_STORAGE),
+        "pool '%.*s' storage cannot be bound by a dispatch on member device "
+        "%u (%.*s)",
         (int)binding.name.size, binding.name.data, device_index,
         (int)group->names[device_index].size, group->names[device_index].data);
   }
@@ -711,7 +734,11 @@ static iree_status_t loom_runtime_device_group_qualify_flags(
     }
     out_qualification->members[out_qualification->member_count].device_index =
         (uint32_t)i;
-    out_qualification->members[out_qualification->member_count].family =
+    out_qualification->members[out_qualification->member_count].transfer =
+        device->exchange_family;
+    // Ordering state is executed against by the same lane that moves it: the
+    // exchange family both stores a flag and waits on one.
+    out_qualification->members[out_qualification->member_count].dispatch =
         device->exchange_family;
     ++out_qualification->member_count;
     if (!out_qualification->allocation_queue) {
