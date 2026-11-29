@@ -85,6 +85,41 @@ Each component keeps its unit tests beside its implementation. Native headers
 describe ownership contracts; they are implementation interfaces rather than
 a separately versioned embedding SDK.
 
+A tensor-parallel model is several deployments of one definition, one per card,
+each naming its own `device` and `pool` and carrying the top-level `shards` and
+`shard` fields that [`server/configuration`](server/configuration.h) decodes.
+The service publishes that identity to the source preparation program as
+reserved `inkling.shards` and `inkling.shard` members of its options object,
+which is the only channel into a prepare program; a deployment that authors
+those members itself is rejected rather than left able to disagree with the
+service about its own identity. `sampling_decomposable` travels the same way and
+only when a deployment asserts it, because a vocabulary-sliced output head is
+correct only for sampling whose result survives the split.
+
+Shard storage is ordinary pool placement. Each card owns one pool whose
+`placement` names that card and whose `devices` list every participating card,
+because a consumer binds its predecessor's region and the reading card's
+dispatch family has to be admitted to the owner's storage. That placement is
+load bearing rather than decorative: two shards in one allocation domain would
+turn a peer read into a local read and still produce entirely plausible output,
+so [`server/model_registration`](server/model_registration.h) rejects it when
+the first card qualifies. Cross-device ordering words live in a `loom.exchange`
+pool the application publishes implicitly for a multi-device machine. It authors
+no policy at all, its key is reserved against authored pools, and because it is
+fixed unbudgeted storage its `/v1/status` entry carries no retained memory, so a
+client reading that endpoint tolerates the absence rather than assuming every
+pool reports one. Ordering needs a spare queue as well: a card whose dispatch
+family provisions fewer than two queues has no exchange lane and hosts no ring.
+
+A ring publishes all at once. Each shard reserves its regions from a preparation
+worker and never from an owner turn, because a device-pool reservation submits a
+materialize transaction that needs device progress the owner is the thread that
+would have had to make, and no timeout avoids that. Every shard agrees on the
+extent its model program declares. A shard whose peers have not prepared stays
+in `preparing` with a `waiting` reason instead of becoming ready alone, so
+requests wait behind preparation rather than reaching a half-built ring, while
+removal still completes for a shard that is held.
+
 Live execution replacement separates cached code from selection policy.
 [`variant_pool`](../runtime/program/variant_pool.h) owns immutable choices and
 terminal compiler diagnostics; [`execution_reconfiguration`](../service/execution_reconfiguration.h)
