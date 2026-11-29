@@ -14,10 +14,119 @@
 extern "C" {
 #endif
 
+// Shared ordering storage for one tensor-parallel ring.
+//
+// The shards of a model are independent deployments, each with its own device,
+// storage owner and preparation, but they share one set of handshake words:
+// every card publishes its readiness in its own slot and observes the slots it
+// consumes from. That reservation therefore belongs to neither deployment, and
+// it has to exist before any of them links, because each adopts it as a
+// declared root while materializing its own storage.
+//
+// One ring serves one sharded model. The application owns it rather than any
+// registration because every shard's dispatches bind the reservation, so it
+// must outlive all of them - a fact no single registration's retirement can
+// establish. The payload never moves through here: a consumer reads its peer's
+// published partial in place, so the ring carries ordering only.
+typedef struct loom_serve_shard_ring_t loom_serve_shard_ring_t;
+
+// Allocates an unreserved ring over |group|, ordered by |flags|. The ring
+// adopts the shard count of the first card that qualifies against it. |flags|
+// is the group-owned ordering pool, or NULL on a machine that offers no
+// exchange lane; a ring without one accepts no shard and says so. Both are
+// borrowed through the ring's lifetime.
+iree_status_t loom_serve_shard_ring_allocate(
+    loom_runtime_device_group_t* group, loom_runtime_pool_t* flags,
+    iree_allocator_t host_allocator, loom_serve_shard_ring_t** out_ring);
+
+// Releases the reservation and the ring. Called only after every registration
+// that bound it has retired, since those models' dispatches reference it.
+// NULL is accepted.
+void loom_serve_shard_ring_free(loom_serve_shard_ring_t* ring);
+
+// Qualifies one card against the ring's ordering storage and reserves the
+// ring's flag slots on first use, returning the borrowed whole reservation.
+//
+// A card can only publish and observe a flag word from a dispatch if the
+// ordering pool admits that card's dispatch family with STORAGE. The pool
+// contributes exactly one family per member - the one that both transfers and
+// executes atomics - so this holds only where that family is also the family
+// models dispatch on. It is on the cards here, but a host whose exchange lane
+// landed on a transfer family instead would admit no model dispatch at all, so
+// the check is explicit: a ring that cannot be observed fails when its first
+// card joins, not at that card's first binding, and never on one card only.
+// |pool_key| is the deployment's own storage owner, from which the ring
+// resolves the whole set: shard pools are keyed "<prefix>.<index>", so one
+// member's key names its siblings and no deployment has to list pools it does
+// not own. An absent sibling is an error, never a fallback to another pool.
+// Qualification only: this reserves nothing and never blocks, so it is safe on
+// the owner turn where a deployment is admitted. The ordering words themselves
+// are reserved later, by loom_serve_shard_ring_regions on a worker.
+iree_status_t loom_serve_shard_ring_qualify(loom_serve_shard_ring_t* ring,
+                                            loom_runtime_device_t* device,
+                                            iree_host_size_t shard_count,
+                                            iree_host_size_t shard_index,
+                                            iree_string_view_t pool_key);
+
+// Borrows this shard's three ring regions - the partial it publishes, the one
+// it consumes, and the ring's ordering words - each reserved on first request
+// from the storage owner that must hold it.
+//
+// The regions belong to the ring rather than to any shard's model, which is
+// what breaks the dependency between them: a shard adopts them instead of
+// allocating its own and waiting for a peer to allocate the other, so
+// whichever shard asks first reserves what it needs and the next finds it
+// present. |extent| and |alignment| are the declared geometry of a ring root;
+// the first requester establishes them and the rest must agree, since one ring
+// moves one shape.
+//
+// CALLED FROM A PREPARATION WORKER, never from the serialized owner turn: a
+// device-pool reservation submits a materialize transaction that needs device
+// progress, and on the owner that is the thread which would have had to make
+// it. No timeout avoids this - pool.h bounds the capacity wait and the
+// death-frontier wait, not the materialize. Because the shards of a ring
+// prepare concurrently on different workers, this is synchronized internally;
+// callers supply no serialization of their own.
+iree_status_t loom_serve_shard_ring_regions(loom_serve_shard_ring_t* ring,
+                                            iree_host_size_t shard_index,
+                                            iree_device_size_t extent,
+                                            iree_device_size_t alignment,
+                                            iree_hal_buffer_t** out_published,
+                                            iree_hal_buffer_t** out_consumed,
+                                            iree_hal_buffer_t** out_flags);
+
+// Records that |shard_index| has materialized and primed its ring roots, and
+// retains |observer| so the shard completing the ring can schedule the others.
+// Rejects a repeated index rather than overwriting an observer. Called on the
+// owner turn; synchronized against the worker-side reservations above.
+iree_status_t loom_serve_shard_ring_ready(
+    loom_serve_shard_ring_t* ring, iree_host_size_t shard_index,
+    loom_runtime_wake_callback_t observer);
+
+// True once every shard of the ring has primed its slots.
+//
+// A sharded deployment must not publish its service before this. Each card's
+// own fill is ordered against that card's own later work by its execution's
+// semaphore chain, but nothing orders it against another card's, so a card
+// admitted while a peer had not primed would wait on a slot nobody wrote - a
+// wedge rather than an error. Holding publication turns that ordering into a
+// precondition the service enforces instead of a race it hopes to win.
+bool loom_serve_shard_ring_is_complete(const loom_serve_shard_ring_t* ring);
+
+// Shards that have primed and the ring's size, for an operator-facing reason
+// on a held registration. Both are zero before any shard qualifies.
+void loom_serve_shard_ring_progress(const loom_serve_shard_ring_t* ring,
+                                    iree_host_size_t* out_primed,
+                                    iree_host_size_t* out_shard_count);
+
 typedef struct loom_serve_model_registration_options_t {
   // Borrowed application group and host, surviving every registration
   // operation.
   loom_runtime_device_group_t* device_group;
+  // Borrowed ring joined by sharded deployments, or NULL when this application
+  // hosts none. A sharded deployment registered without one is rejected rather
+  // than prepared as a whole model.
+  loom_serve_shard_ring_t* shard_ring;
   // Nonnegative periodic observation interval; zero disables periodic samples.
   iree_duration_t heartbeat_interval;
 } loom_serve_model_registration_options_t;

@@ -970,8 +970,8 @@ iree_status_t loom_service_finite_load_advance(
           status = loom_runtime_weights_prepare_async(
               loom_runtime_parameter_bank_weights(model->parameters, i), host,
               model->jit, load->command_mode, &load->options.sources, parameter,
-              model->parameter_sources, loom_service_finite_load_complete,
-              load);
+              load->options.options, model->parameter_sources,
+              loom_service_finite_load_complete, load);
           submitted = iree_status_is_ok(status);
         } else {
           load->phase = FINITE_LOAD_LINK;

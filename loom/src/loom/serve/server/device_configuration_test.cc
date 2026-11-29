@@ -148,6 +148,28 @@ TEST_F(DeviceConfigurationTest,
   EXPECT_EQ(String(configuration_.options[1].uri), "task");
 }
 
+// Cross-device ordering storage authors no policy at all, so the application
+// publishes it rather than a deployment declaring it. The key it is published
+// under is therefore not available to either inventory.
+TEST_F(DeviceConfigurationTest, RejectsTheReservedOrderingPoolKey) {
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse(R"({"devices":{"gpu":{"uri":"task"}},"pools":{")" +
+            std::string(LOOM_SERVE_DEVICE_EXCHANGE_POOL) +
+            R"(":{"devices":["gpu"]}}})"));
+  ExpectEmpty();
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse(R"({"devices":{")" + std::string(LOOM_SERVE_DEVICE_EXCHANGE_POOL) +
+            R"(":{"uri":"task"}},"pools":{"p":{"devices":[")" +
+            std::string(LOOM_SERVE_DEVICE_EXCHANGE_POOL) + R"("]}}})"));
+  ExpectEmpty();
+  // A neighbouring key is ordinary; only the exact spelling is reserved.
+  IREE_ASSERT_OK(Parse(R"({"devices":{"gpu":{"uri":"task"}},"pools":{)"
+                       R"("loom.exchanges":{"devices":["gpu"]}}})"));
+  EXPECT_EQ(configuration_.pool_count, 1u);
+}
+
 TEST_F(DeviceConfigurationTest, ExplicitActiveWaitMode) {
   IREE_ASSERT_OK(Parse(R"({"wait_mode":"active",
     "devices":{"cpu":{"uri":"task"}},

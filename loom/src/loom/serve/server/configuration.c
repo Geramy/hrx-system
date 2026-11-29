@@ -6,6 +6,7 @@
 
 #include "loom/serve/server/configuration.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "iree/base/internal/json.h"
@@ -128,6 +129,129 @@ static iree_status_t loom_serve_model_configuration_options(
       host_allocator, iree_make_const_byte_span(value.data, value.size),
       (void**)&data));
   *out_value = iree_make_string_view(data, value.size);
+  return iree_ok_status();
+}
+
+// Members the deployment authored in its options object, counted so a shard
+// identity can be prepended without emitting an empty or doubled separator.
+typedef struct loom_serve_model_configuration_options_scan_t {
+  // Authored members, independent of their types.
+  iree_host_size_t count;
+} loom_serve_model_configuration_options_scan_t;
+
+// Options members the service owns. A deployment that authors one of them would
+// hand prepare two spellings of the same fact.
+//
+// Every member synthesized here has to be tolerated by EVERY consumer of the
+// options object, not only by the prepare program that the identity is for.
+// The object is also the chat policy's sampling defaults, so a source whose
+// request-defaults entry validates members one by one rejects an injected
+// member as an invalid sampling option - a failure that reads as a sampling
+// bug rather than a missing tolerance. Adding a member here therefore means
+// checking the model package's prepare parser and its chat policy together.
+static const char* const loom_serve_model_configuration_shard_keys[] = {
+    "inkling.shards", "inkling.shard", "inkling.sampling_decomposable"};
+
+static iree_status_t loom_serve_model_configuration_options_member(
+    void* self, iree_string_view_t key, iree_json_value_type_t type,
+    iree_string_view_t value) {
+  loom_serve_model_configuration_options_scan_t* scan = self;
+  for (iree_host_size_t i = 0;
+       i < IREE_ARRAYSIZE(loom_serve_model_configuration_shard_keys); ++i) {
+    if (iree_string_view_equal(
+            key, iree_make_cstring_view(
+                     loom_serve_model_configuration_shard_keys[i]))) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "model options cannot author the service-owned shard key '%s'",
+          loom_serve_model_configuration_shard_keys[i]);
+    }
+  }
+  ++scan->count;
+  return iree_ok_status();
+}
+
+// Resolves the deployment's tensor-parallel identity and publishes it to the
+// source prepare program as two reserved members of its options object. The
+// service has no other channel into prepare: prepare calls the config imports,
+// so the identity has to arrive as an ordinary bootstrap input the program can
+// forward to its own stages. A whole-model deployment declares no shards and
+// keeps its authored options byte for byte, so single-card deployments reach
+// prepare exactly as before.
+static iree_status_t loom_serve_model_configuration_shards(
+    const loom_serve_model_configuration_field_t* shards,
+    const loom_serve_model_configuration_field_t* shard,
+    const loom_serve_model_configuration_field_t* decomposable,
+    iree_allocator_t host_allocator, loom_serve_model_configuration_t* model) {
+  if (shard->value.data && !shards->value.data) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "model field 'shard' requires 'shards'");
+  }
+  if (decomposable->value.data && !shards->value.data) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "model field 'sampling_decomposable' requires 'shards'");
+  }
+  // Spelled as the integer the reserved member itself carries, because a field
+  // here accepts one JSON type and the wire form is 0 or 1.
+  iree_host_size_t asserted = 0;
+  IREE_RETURN_IF_ERROR(
+      loom_serve_model_configuration_size(decomposable, 0, 1, &asserted));
+  model->sampling_decomposable = asserted != 0;
+  // The ceiling is the storage-set bound a shard ring is addressed through, not
+  // a list of counts this service implements; an unimplemented count is
+  // diagnosed by the model program that receives it.
+  IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
+      shards, 1, LOOM_RUNTIME_POOL_MAX_SHARD_COUNT, &model->shard_count));
+  IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
+      shard, 0, model->shard_count ? model->shard_count - 1 : 0,
+      &model->shard_index));
+  if (model->shard_count < 2) {
+    return iree_ok_status();
+  }
+  iree_string_view_t options = model->options;
+  iree_string_view_t object;
+  IREE_RETURN_IF_ERROR(iree_json_consume_object(&options, &object));
+  loom_serve_model_configuration_options_scan_t scan = {0};
+  IREE_RETURN_IF_ERROR(iree_json_enumerate_object_typed(
+      object, loom_serve_model_configuration_options_member, &scan));
+  // Omission is not an abbreviation of zero, it is the whole safety property:
+  // a vocabulary-sliced head is only correct for sampling whose result survives
+  // the split. Greedy, top_k == 1, and plain top_k 0 / top_p 1 survive it,
+  // because the sampler's per-block maxima and exponential race are
+  // associative, so an argmax over the union equals the maximum of the
+  // per-shard argmaxes. top_p < 1 and top_k > 1 do not, because those rows
+  // sample over the global distribution and a card holding one slice of the
+  // vocabulary would answer from the wrong support. Getting this wrong costs
+  // wrong tokens rather than throughput, so the member is published only when
+  // a deployment explicitly asserts it.
+  char identity[160];
+  const int length = snprintf(
+      identity, sizeof(identity),
+      "{\"inkling.shards\":%" PRIhsz ",\"inkling.shard\":%" PRIhsz "%s%s",
+      model->shard_count, model->shard_index,
+      model->sampling_decomposable ? ",\"inkling.sampling_decomposable\":1"
+                                   : "",
+      scan.count ? "," : "");
+  if (length < 0 || (size_t)length >= sizeof(identity)) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "shard identity does not fit %zu bytes",
+                            sizeof(identity));
+  }
+  // The consumed span begins at the opening brace and ends after the closing
+  // one, so the authored members are everything between them.
+  const iree_string_view_t members =
+      iree_make_string_view(object.data + 1, object.size - 2);
+  const iree_host_size_t size = (iree_host_size_t)length + members.size + 1;
+  char* data = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(host_allocator, size + 1, (void**)&data));
+  memcpy(data, identity, (size_t)length);
+  memcpy(data + length, members.data, members.size);
+  data[size - 1] = '}';
+  data[size] = 0;
+  iree_allocator_free(host_allocator, (void*)model->options.data);
+  model->options = iree_make_string_view(data, size);
   return iree_ok_status();
 }
 
@@ -722,7 +846,10 @@ static iree_status_t loom_serve_model_configuration_model_parse(
       {"base_directory", IREE_JSON_VALUE_TYPE_STRING},
       {"device", IREE_JSON_VALUE_TYPE_STRING},
       {"model", IREE_JSON_VALUE_TYPE_OBJECT},
-      {"pool", IREE_JSON_VALUE_TYPE_STRING}};
+      {"pool", IREE_JSON_VALUE_TYPE_STRING},
+      {"shards", IREE_JSON_VALUE_TYPE_NUMBER},
+      {"shard", IREE_JSON_VALUE_TYPE_NUMBER},
+      {"sampling_decomposable", IREE_JSON_VALUE_TYPE_NUMBER}};
   loom_serve_model_configuration_fields_t context = {IREE_ARRAYSIZE(fields),
                                                      fields};
   IREE_RETURN_IF_ERROR(iree_json_enumerate_object_typed(
@@ -803,6 +930,8 @@ static iree_status_t loom_serve_model_configuration_model_parse(
   }
   IREE_RETURN_IF_ERROR(loom_serve_model_configuration_definition_parse(
       fields[1].value, out_model, host_allocator));
+  IREE_RETURN_IF_ERROR(loom_serve_model_configuration_shards(
+      &fields[7], &fields[8], &fields[9], host_allocator, out_model));
   if (out_model->sources.base_directory.size) {
     return iree_ok_status();
   }

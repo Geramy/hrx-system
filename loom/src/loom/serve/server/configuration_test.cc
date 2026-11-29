@@ -24,10 +24,12 @@ std::string Document(const std::string& kind, const std::string& fields = "",
          fields + "}" + envelope + "}";
 }
 
-std::string Text(const std::string& fields = "") {
+std::string Text(const std::string& fields = "",
+                 const std::string& envelope = "") {
   return Document(
       "text",
-      R"(,"weights":"model.gguf","tokenizer":"tokenizer.json")" + fields);
+      R"(,"weights":"model.gguf","tokenizer":"tokenizer.json")" + fields,
+      envelope);
 }
 
 std::string Image(const std::string& fields = "") {
@@ -592,6 +594,95 @@ TEST_F(ConfigurationTest, InvalidPoolNamesRejectBeforeIo) {
         IREE_STATUS_INVALID_ARGUMENT,
         Parse(Document("embedding", R"(,"assets":".")", field)));
     EXPECT_EQ(model_.name.data, nullptr);
+  }
+}
+
+// A whole-model deployment reaches prepare with exactly the options it
+// authored, which is what keeps every single-card deployment unchanged.
+TEST_F(ConfigurationTest, WholeModelDeploymentsCarryNoShardIdentity) {
+  for (const char* envelope :
+       {"", R"(,"shards":1)", R"(,"shards":1,"shard":0)"}) {
+    SCOPED_TRACE(envelope);
+    IREE_ASSERT_OK(Parse(Text("", envelope)));
+    EXPECT_EQ(model_.shard_index, 0u);
+    EXPECT_EQ(String(model_.options), "{}");
+    IREE_ASSERT_OK(
+        Parse(Text(R"(,"options":{"draft_weights":"draft.gguf"})", envelope)));
+    EXPECT_EQ(String(model_.options), R"({"draft_weights":"draft.gguf"})");
+  }
+  IREE_ASSERT_OK(Parse(Text("")));
+  EXPECT_EQ(model_.shard_count, 0u);
+}
+
+// The identity is a deployment fact the source prepare program reads from its
+// own options object, so it is published there rather than anywhere native.
+TEST_F(ConfigurationTest, ShardIdentityReachesPrepareThroughSourceOptions) {
+  IREE_ASSERT_OK(Parse(Text("", R"(,"shards":2,"shard":1)")));
+  EXPECT_EQ(model_.shard_count, 2u);
+  EXPECT_EQ(model_.shard_index, 1u);
+  EXPECT_EQ(String(model_.options),
+            R"({"inkling.shards":2,"inkling.shard":1})");
+  // An uneven split is a model property; four cards parse like any other count.
+  IREE_ASSERT_OK(Parse(Text(R"(,"options":{"draft_weights":"draft.gguf"})",
+                            R"(,"shards":4,"shard":3)")));
+  EXPECT_EQ(model_.shard_count, 4u);
+  EXPECT_EQ(model_.shard_index, 3u);
+  EXPECT_EQ(
+      String(model_.options),
+      R"({"inkling.shards":4,"inkling.shard":3,"draft_weights":"draft.gguf"})");
+}
+
+// Slicing the output head is only correct for sampling that survives the
+// split, so the assertion is published when a deployment makes it and is
+// absent - not zero - otherwise.
+TEST_F(ConfigurationTest, DecomposableSamplingIsPublishedOnlyWhenAsserted) {
+  IREE_ASSERT_OK(
+      Parse(Text("", R"(,"shards":2,"shard":0,"sampling_decomposable":1)")));
+  EXPECT_TRUE(model_.sampling_decomposable);
+  EXPECT_EQ(String(model_.options), R"({"inkling.shards":2,"inkling.shard":0,)"
+                                    R"("inkling.sampling_decomposable":1})");
+  // Declining it reads exactly like omitting it, on the wire and in the record.
+  for (const char* envelope :
+       {R"(,"shards":2,"shard":0)", R"(,"shards":2,"shard":0,)"
+                                    R"("sampling_decomposable":0)"}) {
+    SCOPED_TRACE(envelope);
+    IREE_ASSERT_OK(Parse(Text("", envelope)));
+    EXPECT_FALSE(model_.sampling_decomposable);
+    EXPECT_EQ(String(model_.options),
+              R"({"inkling.shards":2,"inkling.shard":0})");
+  }
+  // A whole-model deployment has no head to slice, and the service owns the
+  // member, so neither a bare assertion nor an authored member is accepted.
+  for (const char* envelope : {R"(,"sampling_decomposable":1)",
+                               R"(,"shards":2,"sampling_decomposable":2)",
+                               R"(,"shards":2,"sampling_decomposable":true)"}) {
+    SCOPED_TRACE(envelope);
+    EXPECT_FALSE(iree_status_is_ok(Parse(Text("", envelope))));
+    EXPECT_EQ(model_.name.data, nullptr);
+  }
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse(Text(R"(,"options":{"inkling.sampling_decomposable":1})",
+                 R"(,"shards":2,"shard":0)")));
+}
+
+TEST_F(ConfigurationTest, InvalidShardIdentitiesRejectBeforeIo) {
+  for (const char* envelope :
+       {R"(,"shard":0)", R"(,"shards":0)", R"(,"shards":2,"shard":2)",
+        R"(,"shards":65)", R"(,"shards":"2")", R"(,"shards":2,"shards":2)",
+        R"(,"shards":2,"shard":-1)"}) {
+    SCOPED_TRACE(envelope);
+    EXPECT_FALSE(iree_status_is_ok(Parse(Text("", envelope))));
+    EXPECT_EQ(model_.name.data, nullptr);
+  }
+  // Both spellings of one fact would reach prepare, so the authored one loses
+  // before any program runs.
+  for (const char* key : {"inkling.shards", "inkling.shard"}) {
+    SCOPED_TRACE(key);
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        Parse(Text(R"(,"options":{")" + std::string(key) + R"(":2})",
+                   R"(,"shards":2,"shard":0)")));
   }
 }
 
