@@ -959,6 +959,70 @@ iree_status_t loom_serve_shard_ring_ready(
   return iree_ok_status();
 }
 
+// Borrowed inventory key of a group-owned pool, for a diagnostic that holds a
+// pool and has to name what an operator authored.
+static iree_string_view_t loom_serve_shard_ring_pool_name(
+    loom_serve_shard_ring_t* ring, const loom_runtime_pool_t* pool) {
+  const loom_runtime_pool_binding_t* bindings =
+      loom_runtime_device_group_pool_bindings(ring->group);
+  const iree_host_size_t count =
+      loom_runtime_device_group_pool_count(ring->group);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    if (loom_runtime_device_group_pool_at(ring->group, i) == pool) {
+      return bindings[i].name;
+    }
+  }
+  return IREE_SV("<unnamed>");
+}
+
+// Both payload regions this card binds: the partial it publishes, and the
+// predecessor's partial it adopts and reads in place. A pool admits usage per
+// queue family, and iree_hal_buffer_family_usage returns zero for a family
+// outside the buffer's scope - not a reduced mask, zero - so a region reserved
+// from a pool this card does not consume reaches its first dispatch as a
+// buffer that allows nothing at all. That surfaces as a bind-time
+// PERMISSION_DENIED on a card which has already uploaded its weights, the most
+// expensive place there is to learn it.
+//
+// Placement and consumer membership are separate declarations and only one of
+// them is about capacity. Requiring a shard pool onto one card is what keeps
+// its bytes in that card's own memory; listing every card of the ring among
+// its devices is what lets a peer read them. Narrowing that list to the owning
+// card reads like a tightening and is the single change that makes a peer load
+// impossible, which is why it is checked here and not inferred.
+//
+// Each card validates only the two pools it binds. That is not weaker than
+// validating the whole set: a ring publishes only once every shard has
+// qualified, and each pool is some card's own and some card's predecessor, so
+// the union of the per-card checks covers every pool from every card that
+// binds it. A query, not a reservation, which is what keeps it safe on the
+// owner turn.
+static iree_status_t loom_serve_shard_ring_qualify_regions(
+    loom_serve_shard_ring_t* ring, loom_runtime_device_t* device,
+    iree_host_size_t shard_index) {
+  const iree_hal_queue_family_t* dispatch =
+      iree_hal_queue_family(loom_runtime_device_dispatch_queue(device));
+  const iree_host_size_t bound[2] = {
+      shard_index, (shard_index + ring->shard_count - 1) % ring->shard_count};
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(bound); ++i) {
+    const iree_string_view_t name =
+        loom_serve_shard_ring_pool_name(ring, ring->pools[bound[i]]);
+    IREE_RETURN_IF_ERROR(
+        iree_hal_pool_validate_family_usage(
+            loom_runtime_pool_storage(ring->pools[bound[i]]), dispatch,
+            IREE_HAL_BUFFER_USAGE_STORAGE),
+        "device '%.*s' cannot bind shard %" PRIhsz
+        "'s partial to a dispatch; storage owner '%.*s' does not admit this "
+        "card's dispatch family, so that region would allow no usage at all "
+        "here. A shard pool is placed on one card by its placement, but every "
+        "card in the ring has to appear among its devices",
+        (int)loom_runtime_device_name(device).size,
+        loom_runtime_device_name(device).data, bound[i], (int)name.size,
+        name.data);
+  }
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_shard_ring_qualify(loom_serve_shard_ring_t* ring,
                                             loom_runtime_device_t* device,
                                             iree_host_size_t shard_count,
@@ -978,6 +1042,12 @@ iree_status_t loom_serve_shard_ring_qualify(loom_serve_shard_ring_t* ring,
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "a ring of %" PRIhsz " cards has no flag slots",
                             shard_count);
+  }
+  if (shard_index >= shard_count) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "shard %" PRIhsz " is outside a ring of %" PRIhsz
+                            " cards",
+                            shard_index, shard_count);
   }
   // The ordering word is published and observed by this card's own dispatches,
   // so its storage has to admit that card's dispatch family for binding. The
@@ -1006,6 +1076,9 @@ iree_status_t loom_serve_shard_ring_qualify(loom_serve_shard_ring_t* ring,
     if (iree_status_is_ok(status)) {
       ring->shard_count = shard_count;
     }
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_shard_ring_qualify_regions(ring, device, shard_index);
   }
   iree_slim_mutex_unlock(&ring->mutex);
   return status;

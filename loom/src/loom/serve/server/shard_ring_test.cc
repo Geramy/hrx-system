@@ -100,10 +100,17 @@ class ShardRingTest : public ::testing::Test {
         &group_));
   }
 
-  // The shard set a serving configuration declares: one pool per card, every
-  // card a consumer of every pool, each pool required onto its own card. This
-  // mirrors what --devices authors rather than inventing a second shape.
-  bool CreateShardPools(iree_host_size_t count) {
+  // The shard set a serving configuration declares: one pool per card, each
+  // pool required onto its own card. This mirrors what --devices authors
+  // rather than inventing a second shape.
+  //
+  // |every_card_consumes| is the consumer list, which is a separate
+  // declaration from the placement above and is the one a reader conflates
+  // with it. False narrows each pool to the card it is placed on, which looks
+  // like a tightening, costs no capacity, and is exactly what makes a peer
+  // load impossible.
+  bool CreateShardPools(iree_host_size_t count,
+                        bool every_card_consumes = true) {
     keys_.resize(count);
     std::array<uint32_t, 2> nodes = {};
     for (iree_host_size_t shard = 0; shard < count; ++shard) {
@@ -118,7 +125,8 @@ class ShardRingTest : public ::testing::Test {
       const loom_runtime_pool_binding_t binding = {
           .name =
               iree_make_string_view(keys_[shard].data(), keys_[shard].size()),
-          .device_mask = (UINT64_C(1) << count) - 1,
+          .device_mask = every_card_consumes ? (UINT64_C(1) << count) - 1
+                                            : UINT64_C(1) << shard,
       };
       loom_runtime_pool_t* pool = nullptr;
       iree_status_t created = loom_runtime_device_group_create_pool(
@@ -189,6 +197,33 @@ class ShardRingTest : public ::testing::Test {
     IREE_ASSERT_OK(loom_runtime_execution_drain(execution_));
   }
 
+  // Publishes the ordering pool and the ring over it, or false where no card
+  // offers an exchange lane.
+  bool CreateRing(iree_host_size_t count) {
+    iree_status_t published = loom_runtime_device_group_create_pool_flags(
+        group_, {IREE_SV("loom.exchange"), (UINT64_C(1) << count) - 1},
+        &flags_);
+    if (!iree_status_is_ok(published)) {
+      iree_status_ignore(published);
+      return false;
+    }
+    IREE_EXPECT_OK(loom_serve_shard_ring_allocate(
+        group_, flags_, iree_allocator_system(), &ring_));
+    return ring_ != nullptr;
+  }
+
+  // Whether a dispatch on |card| may bind storage reserved from |pool|. This
+  // is the pool-level form of the check command-buffer validation performs on
+  // the buffer at its first bind, against the same family.
+  iree_status_t DispatchCanBind(loom_runtime_pool_t* pool,
+                               iree_host_size_t card) {
+    return iree_hal_pool_validate_family_usage(
+        loom_runtime_pool_storage(pool),
+        iree_hal_queue_family(loom_runtime_device_dispatch_queue(
+            loom_runtime_device_group_at(group_, card))),
+        IREE_HAL_BUFFER_USAGE_STORAGE);
+  }
+
   inline static loom_runtime_host_t* host_ = nullptr;
   inline static iree_hal_driver_t* driver_ = nullptr;
   loom_runtime_device_group_t* group_ = nullptr;
@@ -199,6 +234,7 @@ class ShardRingTest : public ::testing::Test {
   std::array<loom_runtime_execution_t*, 2> executions_ = {};
   loom_runtime_execution_t* execution_ = nullptr;
   std::array<loom_runtime_pool_t*, 2> pools_ = {};
+  loom_runtime_pool_t* flags_ = nullptr;
   std::vector<std::string> names_;
   std::vector<std::string> keys_;
 };
@@ -215,17 +251,10 @@ TEST_F(ShardRingTest, PrimedOrderingWordsReadBackZeroOnEverySlot) {
     GTEST_SKIP() << "this host cannot place two shard pools in separate "
                     "allocation domains, so it hosts no ring";
   }
-  loom_runtime_pool_t* flags = nullptr;
-  iree_status_t published = loom_runtime_device_group_create_pool_flags(
-      group_, {IREE_SV("loom.exchange"), (UINT64_C(1) << kShardCount) - 1},
-      &flags);
-  if (!iree_status_is_ok(published)) {
-    iree_status_ignore(published);
+  if (!CreateRing(kShardCount)) {
     GTEST_SKIP() << "no card here offers an exchange lane, so ordering storage "
                     "cannot be published";
   }
-  IREE_ASSERT_OK(loom_serve_shard_ring_allocate(
-      group_, flags, iree_allocator_system(), &ring_));
 
   // The service's own entry points, in the order a deployment drives them.
   // Qualification runs on the owner turn and only validates: that this card's
@@ -242,6 +271,24 @@ TEST_F(ShardRingTest, PrimedOrderingWordsReadBackZeroOnEverySlot) {
   IREE_ASSERT_OK(loom_serve_shard_ring_qualify(
       ring_, loom_runtime_device_group_at(group_, 0), kShardCount, 0,
       iree_make_string_view(keys_[0].data(), keys_[0].size())));
+
+  // All three regions a shard binds, from both cards that bind them. Usage is
+  // admitted per queue family and a family outside a buffer's scope is granted
+  // nothing whatever, so a pool missing one card's dispatch family does not
+  // produce a region with reduced permissions - it produces one that allows
+  // nothing, and the first dispatch to bind it is refused. Asserting the
+  // payload pools and the ordering pool together is the point: the subtle case
+  // was guarded first and the two bulk regions are the ones a reader assumes
+  // are ordinary storage.
+  for (iree_host_size_t card = 0; card < kShardCount; ++card) {
+    for (iree_host_size_t shard = 0; shard < kShardCount; ++shard) {
+      IREE_EXPECT_OK(DispatchCanBind(pools_[shard], card))
+          << "shard " << shard << "'s partial cannot be bound by a dispatch on "
+          << "card " << card;
+    }
+    IREE_EXPECT_OK(DispatchCanBind(flags_, card))
+        << "ordering storage cannot be bound by a dispatch on card " << card;
+  }
   // The ordering reservation, taken here the way the ring takes it. It is not
   // taken THROUGH loom_serve_shard_ring_regions: that call also reserves the
   // two payload partials, and from a fixture those reservations do not
@@ -250,13 +297,24 @@ TEST_F(ShardRingTest, PrimedOrderingWordsReadBackZeroOnEverySlot) {
   // what this test is for is the words, so it reserves the pages the service
   // primes and leaves the payload path to the end-to-end run.
   IREE_ASSERT_OK(iree_hal_pool_allocate_buffer(
-      loom_runtime_pool_storage(flags),
+      loom_runtime_pool_storage(flags_),
       loom_runtime_pool_flag_reservation(kShardCount), iree_immediate_timeout(),
       &slots_));
   iree_hal_buffer_t* slots = slots_;
   ASSERT_NE(slots, nullptr);
   const iree_device_size_t length = iree_hal_buffer_byte_length(slots);
   ASSERT_GE(length, kShardCount * LOOM_RUNTIME_POOL_FLAG_STRIDE);
+  // And on the buffer, which is what a binding table is actually validated
+  // against. The pool checks above predict this; only the reserved buffer
+  // proves it, and of the three regions this is the one a fixture can reserve.
+  for (iree_host_size_t card = 0; card < kShardCount; ++card) {
+    IREE_EXPECT_OK(iree_hal_buffer_validate_family_usage(
+        slots, iree_hal_queue_family(loom_runtime_device_dispatch_queue(
+                   loom_runtime_device_group_at(group_, card))),
+        IREE_HAL_BUFFER_USAGE_STORAGE))
+        << "the ordering reservation allows no dispatch binding on card "
+        << card;
+  }
 
   // Dirty first, and prove it took. Priming freshly zeroed device memory would
   // pass without the fill having run at all, which is the same class of
@@ -290,6 +348,47 @@ TEST_F(ShardRingTest, PrimedOrderingWordsReadBackZeroOnEverySlot) {
     EXPECT_EQ(words[base], 0u) << "published word of slot " << shard;
     EXPECT_EQ(words[base + 1], 0u) << "consumed word of slot " << shard;
   }
+}
+
+// A shard pool consumed only by the card it is placed on is rejected while it
+// is still a configuration. Such a set creates without complaint - the
+// cross-device witness a shard set is qualified against is only taken when a
+// pool names more than one member - and every later step succeeds too:
+// placement is distinct, the ring publishes, weights upload. It fails at the
+// first dispatch that binds the adopted partial, by which point a card has
+// loaded a whole model, and it fails identically on whichever shard happens to
+// run first, which reads like a shard asymmetry rather than a config error.
+TEST_F(ShardRingTest, QualifyRejectsAShardPoolNoPeerConsumes) {
+  constexpr iree_host_size_t kShardCount = 2;
+  ASSERT_NO_FATAL_FAILURE(CreateGroup(MemberUris(kShardCount)));
+  if (!CreateShardPools(kShardCount, /*every_card_consumes=*/false)) {
+    GTEST_SKIP() << "this host cannot place two shard pools in separate "
+                    "allocation domains, so it hosts no ring";
+  }
+  if (!CreateRing(kShardCount)) {
+    GTEST_SKIP() << "no card here offers an exchange lane, so ordering storage "
+                    "cannot be published";
+  }
+
+  // The card is not denied its own storage: pool 0 is placed on card 0 and
+  // consumed by it. What it cannot reach is its predecessor's, and a ring of
+  // two makes every card somebody's predecessor.
+  IREE_EXPECT_OK(DispatchCanBind(pools_[0], 0));
+  iree_status_t peer = DispatchCanBind(pools_[1], 0);
+  if (iree_status_is_ok(peer)) {
+    GTEST_SKIP() << "this host admits a foreign card's dispatch family into a "
+                    "single-member pool, so there is no peer denial to catch";
+  }
+  iree_status_ignore(peer);
+
+  iree_status_t qualified = loom_serve_shard_ring_qualify(
+      ring_, loom_runtime_device_group_at(group_, 0), kShardCount, 0,
+      iree_make_string_view(keys_[0].data(), keys_[0].size()));
+  const iree_status_code_t code = iree_status_code(qualified);
+  iree_status_ignore(qualified);
+  EXPECT_EQ(code, IREE_STATUS_PERMISSION_DENIED)
+      << "a shard set no peer can read has to fail at registration, not at "
+         "the first dispatch that binds the adopted partial";
 }
 
 }  // namespace
