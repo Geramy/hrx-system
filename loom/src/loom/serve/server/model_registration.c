@@ -721,7 +721,588 @@ typedef struct loom_serve_text_registration_t {
   loom_runtime_activation_t* activation;
   // Model consumers have relinquished views with an ownership wake installed.
   bool retiring;
+  // Operator-facing reason this registration has not published, formatted on
+  // demand so the status endpoint borrows it without owning a status object.
+  char waiting[64];
 } loom_serve_text_registration_t;
+
+// Why a sharded deployment is still preparing. A ring whose other shards were
+// never registered waits forever and correctly so, which through the phase
+// alone is indistinguishable from a slow load; naming the count it is short of
+// turns an indefinite silence into something an operator can act on.
+static const char* loom_serve_text_registration_waiting(void* self) {
+  loom_serve_text_registration_t* registration = self;
+  if (registration->service || registration->configuration->shard_count < 2 ||
+      loom_serve_shard_ring_is_complete(registration->options->shard_ring)) {
+    return NULL;
+  }
+  iree_host_size_t primed = 0, shards = 0;
+  loom_serve_shard_ring_progress(registration->options->shard_ring, &primed,
+                                 &shards);
+  const int length =
+      snprintf(registration->waiting, sizeof(registration->waiting),
+               "%" PRIhsz " of %" PRIhsz " shards of this ring have prepared",
+               primed, shards);
+  if (length < 0 || (size_t)length >= sizeof(registration->waiting)) {
+    return NULL;
+  }
+  return registration->waiting;
+}
+
+// Reserves this deployment's ring regions as soon as its source declarations
+// exist. Runs on the preparation worker that produced them, which is what keeps
+// the reservation off the owner turn; the ring owns the regions, so the shard
+// index is all this needs beyond the geometry the model reports.
+static iree_status_t loom_serve_text_registration_shard_regions(
+    void* user_data, iree_device_size_t extent, iree_device_size_t alignment,
+    iree_hal_buffer_t** out_published, iree_hal_buffer_t** out_consumed,
+    iree_hal_buffer_t** out_flags) {
+  loom_serve_text_registration_t* registration = user_data;
+  return loom_serve_shard_ring_regions(registration->options->shard_ring,
+                                       registration->configuration->shard_index,
+                                       extent, alignment, out_published,
+                                       out_consumed, out_flags);
+}
+
+struct loom_serve_shard_ring_t {
+  // Allocation policy for this ring, independent of any registration.
+  iree_allocator_t host_allocator;
+  // Guards every field below. The shards of a ring are independent
+  // deployments whose preparation runs concurrently on different workers, so
+  // reserve-or-find has no serialization from its callers: two shards can
+  // arrive together and both would otherwise decide they were first.
+  iree_slim_mutex_t mutex;
+  // Borrowed application group creating the plan and owning its queues.
+  loom_runtime_device_group_t* group;
+  // Borrowed group-owned ordering pool, or NULL when this machine has no
+  // exchange lane on every card.
+  loom_runtime_pool_t* flags;
+  // Cards in the ring, adopted from the first card that qualifies; zero until
+  // one does.
+  iree_host_size_t shard_count;
+  // Owned flag reservation shared by every shard, one page-granular slot each.
+  // Reserved when the first card qualifies, because the slot count is the ring
+  // size and no card knows it before one deployment names it.
+  iree_hal_buffer_t* slots;
+  // Borrowed exchange owner per shard, resolved from the first qualifying
+  // deployment's own key. Entry i is required onto card i and holds the
+  // partial shard i publishes.
+  loom_runtime_pool_t* pools[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+  // Whether the set above came from a deployment's ring_pool rather than from
+  // its storage owner. A diagnostic has to name the field an operator would
+  // edit, and after resolution nothing else records which one that was.
+  bool dedicated;
+  // Owned published partial per shard, reserved on first request from
+  // pools[i]. Entry i is the region shard i writes and shard i+1 reads.
+  iree_hal_buffer_t* regions[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+  // Declared geometry of one ring root, established by the first requester.
+  iree_device_size_t extent;
+  // Shards that have primed their slots, as a membership set.
+  uint64_t primed;
+  // Owner wakes in shard order, retained so the shard that completes the ring
+  // can schedule the turns that are holding publication.
+  loom_runtime_wake_callback_t observers[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+};
+
+iree_status_t loom_serve_shard_ring_allocate(
+    loom_runtime_device_group_t* group, loom_runtime_pool_t* flags,
+    iree_allocator_t host_allocator, loom_serve_shard_ring_t** out_ring) {
+  *out_ring = NULL;
+  loom_serve_shard_ring_t* ring = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(host_allocator, sizeof(*ring), (void**)&ring));
+  ring->host_allocator = host_allocator;
+  ring->group = group;
+  ring->flags = flags;
+  iree_slim_mutex_initialize(&ring->mutex);
+  *out_ring = ring;
+  return iree_ok_status();
+}
+
+void loom_serve_shard_ring_free(loom_serve_shard_ring_t* ring) {
+  if (!ring) {
+    return;
+  }
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->regions); ++i) {
+    iree_hal_buffer_release(ring->regions[i]);
+  }
+  iree_hal_buffer_release(ring->slots);
+  iree_slim_mutex_deinitialize(&ring->mutex);
+  iree_allocator_free(ring->host_allocator, ring);
+}
+
+// Derives a shard set's key prefix from one member's key, which is the whole
+// of how a deployment names pools it does not own: a set is keyed
+// "<prefix>.<index>", so the member's own index is what its key must end in
+// and everything before the separator names its siblings. |field| is the
+// deployment field the key came from, so a rejection names what to edit.
+static iree_status_t loom_serve_shard_ring_set_prefix(
+    iree_host_size_t shard_index, iree_string_view_t member_key,
+    const char* field, iree_string_view_t* out_prefix) {
+  char suffix[24];
+  const int length = snprintf(suffix, sizeof(suffix), ".%" PRIhsz, shard_index);
+  if (length < 0 || (size_t)length >= sizeof(suffix) ||
+      !iree_string_view_ends_with(
+          member_key, iree_make_string_view(suffix,
+                                            (iree_host_size_t)length))) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "shard %" PRIhsz " names '%.*s' as its %s; a shard set is keyed "
+        "'<prefix>.<index>', so this deployment's %s must end in '%s'",
+        shard_index, (int)member_key.size, member_key.data, field, field,
+        suffix);
+  }
+  *out_prefix = iree_make_string_view(
+      member_key.data, member_key.size - (iree_host_size_t)length);
+  return iree_ok_status();
+}
+
+// Resolves the whole exchange set from one member's key and checks that the set
+// can actually host a peer load.
+//
+// Placement is load bearing here, not decoration. Region i must come from the
+// pool required onto card i, because that requirement is exactly what makes a
+// consumer's read of its predecessor cross the link. A configuration that
+// placed two shards in one allocation domain would turn a peer load into a
+// local read and still produce entirely plausible output, which is the failure
+// peer_load_test's distinct-placement guard exists to catch. It is cheaper to
+// reject it here than to measure it later and believe the number.
+//
+// |dedicated| says the set is the deployment's ring_pool rather than its
+// storage owner. That changes nothing about the checks above - the exchange
+// regions need the same placement either way - and adds the membership check
+// below, which only a separated set can get wrong.
+static iree_status_t loom_serve_shard_ring_resolve_pools(
+    loom_serve_shard_ring_t* ring, iree_host_size_t shard_count,
+    iree_host_size_t shard_index, iree_string_view_t pool_key, bool dedicated) {
+  const char* field = dedicated ? "ring_pool" : "pool";
+  iree_string_view_t prefix = iree_string_view_empty();
+  IREE_RETURN_IF_ERROR(loom_serve_shard_ring_set_prefix(shard_index, pool_key,
+                                                        field, &prefix));
+  ring->dedicated = dedicated;
+  const loom_runtime_pool_binding_t* bindings =
+      loom_runtime_device_group_pool_bindings(ring->group);
+  const iree_host_size_t count =
+      loom_runtime_device_group_pool_count(ring->group);
+  uint32_t nodes[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+  uint64_t masks[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+  uint64_t ring_mask = 0;
+  for (iree_host_size_t shard = 0; shard < shard_count; ++shard) {
+    char key[LOOM_RUNTIME_POOL_MAX_SHARD_PREFIX + 24];
+    const int keyed = snprintf(key, sizeof(key), "%.*s.%" PRIhsz,
+                               (int)prefix.size, prefix.data, shard);
+    if (keyed < 0 || (size_t)keyed >= sizeof(key)) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "shard set key for shard %" PRIhsz
+                              " does not fit %zu bytes",
+                              shard, sizeof(key));
+    }
+    const iree_string_view_t name =
+        iree_make_string_view(key, (iree_host_size_t)keyed);
+    iree_host_size_t index = 0;
+    while (index < count &&
+           !iree_string_view_equal(bindings[index].name, name)) {
+      ++index;
+    }
+    if (index == count) {
+      return iree_make_status(IREE_STATUS_NOT_FOUND,
+                              "a ring of %" PRIhsz
+                              " cards needs %s '%.*s', which this "
+                              "machine does not declare",
+                              shard_count, field, (int)name.size, name.data);
+    }
+    ring->pools[shard] = loom_runtime_device_group_pool_at(ring->group, index);
+    masks[shard] = bindings[index].device_mask;
+    ring_mask |= masks[shard];
+    iree_hal_pool_capabilities_t capabilities;
+    iree_hal_pool_query_capabilities(
+        loom_runtime_pool_storage(ring->pools[shard]), &capabilities);
+    if (capabilities.placement.mode != IREE_HAL_POOL_PLACEMENT_REQUIRED) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "%s '%.*s' is not required onto one card, so shard "
+          "%" PRIhsz " could not be read as a peer",
+          field, (int)name.size, name.data, shard);
+    }
+    nodes[shard] = capabilities.placement.node;
+    for (iree_host_size_t earlier = 0; earlier < shard; ++earlier) {
+      if (nodes[earlier] == nodes[shard]) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "shards %" PRIhsz " and %" PRIhsz
+            " are both required onto allocation domain %u, so one would read "
+            "the other locally instead of over the link",
+            earlier, shard, nodes[shard]);
+      }
+    }
+  }
+  if (!dedicated) {
+    return iree_ok_status();
+  }
+  // A separated exchange set is checked whole, here, rather than only through
+  // the per-card admission query each shard runs as it registers. The whole
+  // reason to separate it is that the storage owner may now name one card, so
+  // the exchange pools are the only peer-visible storage left and a narrowed
+  // one is the single mistake that reintroduces the failure this field exists
+  // to avoid. Narrowing reads like a tightening and costs no capacity. Per
+  // card, a shard binds only its own region and its predecessor's, so a ring
+  // of four would not learn that shard 2's pool was narrowed until shard 2 or
+  // shard 3 registered - after a card had uploaded weights. The union of the
+  // members' consumer lists is the set's own card list, so a member missing a
+  // bit of it names precisely which card it locked out.
+  const iree_string_view_list_t names =
+      loom_runtime_device_group_names(ring->group);
+  for (iree_host_size_t shard = 0; shard < shard_count; ++shard) {
+    const uint64_t missing = ring_mask & ~masks[shard];
+    if (!missing) {
+      continue;
+    }
+    iree_host_size_t card = 0;
+    while (card < 63 && !(missing & (UINT64_C(1) << card))) {
+      ++card;
+    }
+    const iree_string_view_t absent =
+        card < names.count ? names.values[card] : IREE_SV("<unnamed>");
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "ring_pool '%.*s.%" PRIhsz "' does not list card '%.*s' among its "
+        "devices, but that card is in this ring, so it could not bind shard "
+        "%" PRIhsz
+        "'s partial to a dispatch. Every member of a ring_pool set names every "
+        "card of the ring; only its placement names the one card it is on",
+        (int)prefix.size, prefix.data, shard, (int)absent.size, absent.data,
+        shard);
+  }
+  return iree_ok_status();
+}
+
+bool loom_serve_shard_ring_is_complete(const loom_serve_shard_ring_t* ring) {
+  if (!ring || !ring->shard_count) {
+    return false;
+  }
+  const uint64_t all = ring->shard_count == 64
+                           ? UINT64_MAX
+                           : (UINT64_C(1) << ring->shard_count) - 1;
+  return (ring->primed & all) == all;
+}
+
+void loom_serve_shard_ring_progress(const loom_serve_shard_ring_t* ring,
+                                    iree_host_size_t* out_primed,
+                                    iree_host_size_t* out_shard_count) {
+  *out_primed = 0;
+  *out_shard_count = ring ? ring->shard_count : 0;
+  for (iree_host_size_t i = 0; ring && i < ring->shard_count; ++i) {
+    *out_primed += (ring->primed & (UINT64_C(1) << i)) ? 1 : 0;
+  }
+}
+
+iree_status_t loom_serve_shard_ring_ready(
+    loom_serve_shard_ring_t* ring, iree_host_size_t shard_index,
+    loom_runtime_wake_callback_t observer) {
+  if (!ring || !ring->shard_count || shard_index >= ring->shard_count) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "shard %" PRIhsz " has not qualified its ring",
+                            shard_index);
+  }
+  const uint64_t bit = UINT64_C(1) << shard_index;
+  if (ring->primed & bit) {
+    return iree_make_status(IREE_STATUS_ALREADY_EXISTS,
+                            "shard %" PRIhsz " already primed this ring",
+                            shard_index);
+  }
+  ring->observers[shard_index] = observer;
+  ring->primed |= bit;
+  if (!loom_serve_shard_ring_is_complete(ring)) {
+    return iree_ok_status();
+  }
+  // The shards holding publication are waiting on a wake rather than polling,
+  // so the one that completes the ring schedules every other owner turn.
+  for (iree_host_size_t i = 0; i < ring->shard_count; ++i) {
+    if (i != shard_index && ring->observers[i].wake) {
+      ring->observers[i].wake(ring->observers[i].user_data);
+    }
+  }
+  return iree_ok_status();
+}
+
+// Borrowed inventory key of a group-owned pool, for a diagnostic that holds a
+// pool and has to name what an operator authored.
+static iree_string_view_t loom_serve_shard_ring_pool_name(
+    loom_serve_shard_ring_t* ring, const loom_runtime_pool_t* pool) {
+  const loom_runtime_pool_binding_t* bindings =
+      loom_runtime_device_group_pool_bindings(ring->group);
+  const iree_host_size_t count =
+      loom_runtime_device_group_pool_count(ring->group);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    if (loom_runtime_device_group_pool_at(ring->group, i) == pool) {
+      return bindings[i].name;
+    }
+  }
+  return IREE_SV("<unnamed>");
+}
+
+// Checks that a shard joining an already-resolved ring names the same exchange
+// set the ring resolved, by looking up its own member and comparing it against
+// the entry this ring will hand it. Cheap, and it turns a silently ignored
+// declaration into a rejection at registration.
+static iree_status_t loom_serve_shard_ring_member_agrees(
+    loom_serve_shard_ring_t* ring, iree_host_size_t shard_index,
+    iree_string_view_t member_key, bool dedicated) {
+  const char* field = dedicated ? "ring_pool" : "pool";
+  if (ring->dedicated != dedicated) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "shard %" PRIhsz
+        " names its exchange set in '%s' while this ring resolved its set from "
+        "'%s'; every shard of one ring has to separate its exchange regions "
+        "the same way",
+        shard_index, field, ring->dedicated ? "ring_pool" : "pool");
+  }
+  iree_string_view_t prefix = iree_string_view_empty();
+  IREE_RETURN_IF_ERROR(loom_serve_shard_ring_set_prefix(shard_index, member_key,
+                                                        field, &prefix));
+  const loom_runtime_pool_binding_t* bindings =
+      loom_runtime_device_group_pool_bindings(ring->group);
+  const iree_host_size_t count =
+      loom_runtime_device_group_pool_count(ring->group);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    if (!iree_string_view_equal(bindings[i].name, member_key)) {
+      continue;
+    }
+    if (loom_runtime_device_group_pool_at(ring->group, i) ==
+        ring->pools[shard_index]) {
+      return iree_ok_status();
+    }
+    break;
+  }
+  const iree_string_view_t resolved =
+      loom_serve_shard_ring_pool_name(ring, ring->pools[shard_index]);
+  return iree_make_status(
+      IREE_STATUS_INVALID_ARGUMENT,
+      "shard %" PRIhsz " names '%.*s' as its %s, but this ring holds shard "
+      "%" PRIhsz "'s partial in '%.*s'; the set is resolved once from the "
+      "first shard to register, so a second spelling would be ignored rather "
+      "than honoured",
+      shard_index, (int)member_key.size, member_key.data, field, shard_index,
+      (int)resolved.size, resolved.data);
+}
+
+// Both payload regions this card binds: the partial it publishes, and the
+// predecessor's partial it adopts and reads in place. A pool admits usage per
+// queue family, and iree_hal_buffer_family_usage returns zero for a family
+// outside the buffer's scope - not a reduced mask, zero - so a region reserved
+// from a pool this card does not consume reaches its first dispatch as a
+// buffer that allows nothing at all. That surfaces as a bind-time
+// PERMISSION_DENIED on a card which has already uploaded its weights, the most
+// expensive place there is to learn it.
+//
+// Placement and consumer membership are separate declarations and only one of
+// them is about capacity. Requiring an exchange pool onto one card is what
+// keeps its bytes in that card's own memory; listing every card of the ring
+// among its devices is what lets a peer read them. Narrowing that list to the
+// owning card reads like a tightening and is the single change that makes a
+// peer load impossible, which is why it is checked here and not inferred.
+//
+// The pools asked are the ring's exchange set, which is the deployment's
+// ring_pool when it named one. A deployment that did not keeps its storage
+// owner in that role and this check is the one it has always had. A deployment
+// that did is asking only of tens of megabytes, and its storage owner is never
+// asked at all - that is the entire point of separating them, because the
+// answer here is what forces a pool into a peer's address space in whole.
+//
+// Each card validates only the two pools it binds. That is not weaker than
+// validating the whole set: a ring publishes only once every shard has
+// qualified, and each pool is some card's own and some card's predecessor, so
+// the union of the per-card checks covers every pool from every card that
+// binds it. A query, not a reservation, which is what keeps it safe on the
+// owner turn.
+static iree_status_t loom_serve_shard_ring_qualify_regions(
+    loom_serve_shard_ring_t* ring, loom_runtime_device_t* device,
+    iree_host_size_t shard_index) {
+  const iree_hal_queue_family_t* dispatch =
+      iree_hal_queue_family(loom_runtime_device_dispatch_queue(device));
+  const iree_host_size_t bound[2] = {
+      shard_index, (shard_index + ring->shard_count - 1) % ring->shard_count};
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(bound); ++i) {
+    const iree_string_view_t name =
+        loom_serve_shard_ring_pool_name(ring, ring->pools[bound[i]]);
+    IREE_RETURN_IF_ERROR(
+        iree_hal_pool_validate_family_usage(
+            loom_runtime_pool_storage(ring->pools[bound[i]]), dispatch,
+            IREE_HAL_BUFFER_USAGE_STORAGE),
+        "device '%.*s' cannot bind shard %" PRIhsz
+        "'s partial to a dispatch; %s '%.*s' does not admit this "
+        "card's dispatch family, so that region would allow no usage at all "
+        "here. An exchange pool is placed on one card by its placement, but "
+        "every card in the ring has to appear among its devices",
+        (int)loom_runtime_device_name(device).size,
+        loom_runtime_device_name(device).data, bound[i],
+        ring->dedicated ? "ring_pool" : "pool", (int)name.size, name.data);
+  }
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_shard_ring_qualify(loom_serve_shard_ring_t* ring,
+                                            loom_runtime_device_t* device,
+                                            iree_host_size_t shard_count,
+                                            iree_host_size_t shard_index,
+                                            iree_string_view_t pool_key,
+                                            iree_string_view_t ring_key) {
+  if (!ring) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "this application hosts no tensor-parallel ring");
+  }
+  if (!ring->flags) {
+    return iree_make_status(IREE_STATUS_UNAVAILABLE,
+                            "no card here offers an exchange lane, so a ring "
+                            "of %" PRIhsz " cards cannot be ordered",
+                            shard_count);
+  }
+  if (shard_count < 2 || shard_count > LOOM_RUNTIME_POOL_MAX_FLAG_SLOT_COUNT) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "a ring of %" PRIhsz " cards has no flag slots",
+                            shard_count);
+  }
+  if (shard_index >= shard_count) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "shard %" PRIhsz " is outside a ring of %" PRIhsz
+                            " cards",
+                            shard_index, shard_count);
+  }
+  // The ordering word is published and observed by this card's own dispatches,
+  // so its storage has to admit that card's dispatch family for binding. The
+  // pool qualified exactly one family per member when it was created; this asks
+  // whether that family is the one models dispatch on here. A query, not a
+  // reservation, which is what makes it safe on the owner turn.
+  IREE_RETURN_IF_ERROR(
+      iree_hal_pool_validate_family_usage(
+          loom_runtime_pool_storage(ring->flags),
+          iree_hal_queue_family(loom_runtime_device_dispatch_queue(device)),
+          IREE_HAL_BUFFER_USAGE_STORAGE),
+      "device '%.*s' cannot bind cross-device ordering storage to a dispatch; "
+      "its exchange lane is not the family its models dispatch on",
+      (int)loom_runtime_device_name(device).size,
+      loom_runtime_device_name(device).data);
+  // One key names the exchange set. A deployment that separated its exchange
+  // regions from its bulk names them in ring_pool; one that did not keeps them
+  // in its storage owner, and every path below is then the path it took before
+  // the field existed.
+  const bool dedicated = ring_key.size != 0;
+  const iree_string_view_t exchange_key = dedicated ? ring_key : pool_key;
+  iree_slim_mutex_lock(&ring->mutex);
+  iree_status_t status = iree_ok_status();
+  if (ring->shard_count && ring->shard_count != shard_count) {
+    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "a ring of %" PRIhsz
+                              " cards already hosts one of %" PRIhsz,
+                              shard_count, ring->shard_count);
+  } else if (!ring->shard_count) {
+    status = loom_serve_shard_ring_resolve_pools(ring, shard_count, shard_index,
+                                                 exchange_key, dedicated);
+    if (iree_status_is_ok(status)) {
+      ring->shard_count = shard_count;
+    }
+  } else {
+    // The set belongs to the ring, resolved once from whichever shard
+    // registered first, so a later shard that names a different one would have
+    // its own declaration silently ignored and bind the first shard's regions
+    // instead. Shards of a ring are independent deployments and nothing else
+    // compares their exchange keys, so the disagreement is caught here.
+    status = loom_serve_shard_ring_member_agrees(ring, shard_index,
+                                                 exchange_key, dedicated);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_shard_ring_qualify_regions(ring, device, shard_index);
+  }
+  iree_slim_mutex_unlock(&ring->mutex);
+  return status;
+}
+
+iree_status_t loom_serve_shard_ring_regions(loom_serve_shard_ring_t* ring,
+                                            iree_host_size_t shard_index,
+                                            iree_device_size_t extent,
+                                            iree_device_size_t alignment,
+                                            iree_hal_buffer_t** out_published,
+                                            iree_hal_buffer_t** out_consumed,
+                                            iree_hal_buffer_t** out_flags) {
+  *out_published = NULL;
+  *out_consumed = NULL;
+  *out_flags = NULL;
+  if (!ring || !extent || !alignment) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "a ring root needs a ring, a positive extent and "
+                            "a positive alignment");
+  }
+  iree_slim_mutex_lock(&ring->mutex);
+  iree_status_t status = iree_ok_status();
+  if (!ring->shard_count || shard_index >= ring->shard_count) {
+    status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "shard %" PRIhsz " has not qualified its ring",
+                              shard_index);
+  } else if (ring->extent && ring->extent != extent) {
+    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "shard %" PRIhsz " declares a %" PRIdsz
+                              "-byte ring root; its ring moves %" PRIdsz,
+                              shard_index, extent, ring->extent);
+  }
+  // Reserved under the lock, on a preparation worker. A device-pool
+  // reservation submits a materialize transaction that needs device progress,
+  // so this must never run on the serialized owner turn AT ANY TIMEOUT: the
+  // owner is the thread that would have had to make that progress, and
+  // pool.h's timeout bounds the capacity wait and the death-frontier wait, not
+  // the materialize. Shortening it is the fix a reader reaches for and it does
+  // not work. Holding the lock across the reservation keeps two shards from
+  // both reserving the same index; it is a cold path taken once per shard.
+  if (iree_status_is_ok(status)) {
+    ring->extent = extent;
+    if (!ring->slots) {
+      status = iree_hal_pool_allocate_buffer(
+          loom_runtime_pool_storage(ring->flags),
+          loom_runtime_pool_flag_reservation(ring->shard_count),
+          iree_immediate_timeout(), &ring->slots);
+      if (!iree_status_is_ok(status)) {
+        status = iree_status_annotate_f(
+            status, "reserving %" PRIhsz " ordering slots for this ring",
+            ring->shard_count);
+      }
+    }
+  }
+  // This shard's own region and its predecessor's, both from the exchange set
+  // qualification resolved - the deployment's ring_pool when it named one, so
+  // these tens of megabytes are the only peer-visible storage a ring needs.
+  // Reserving both here is what removes the dependency between shards; the
+  // ring direction is fixed by the model program's handshake and mirrored here
+  // only to decide which of the two a shard adopts.
+  const iree_host_size_t previous =
+      ring->shard_count
+          ? (shard_index + ring->shard_count - 1) % ring->shard_count
+          : 0;
+  const iree_host_size_t needed[2] = {shard_index, previous};
+  for (iree_host_size_t i = 0;
+       i < IREE_ARRAYSIZE(needed) && iree_status_is_ok(status); ++i) {
+    if (ring->regions[needed[i]]) {
+      continue;
+    }
+    status = iree_hal_pool_allocate_buffer(
+        loom_runtime_pool_storage(ring->pools[needed[i]]),
+        iree_hal_make_pool_reservation_request(extent, alignment),
+        iree_immediate_timeout(), &ring->regions[needed[i]]);
+    if (!iree_status_is_ok(status)) {
+      status = iree_status_annotate_f(
+          status,
+          "reserving shard %" PRIhsz "'s published partial of %" PRIdsz
+          " bytes; raise this pool's memory_bytes if its budget is exhausted",
+          needed[i], extent);
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    *out_published = ring->regions[shard_index];
+    *out_consumed = ring->regions[previous];
+    *out_flags = ring->slots;
+  }
+  iree_slim_mutex_unlock(&ring->mutex);
+  return status;
+}
 
 static iree_status_t loom_serve_text_registration_prepare(
     void* self, loom_serve_registration_prepare_flags_t flags,
@@ -735,18 +1316,43 @@ static iree_status_t loom_serve_text_registration_prepare(
   if (iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_DEMAND)) {
     load_flags |= LOOM_SERVE_TEXT_LOAD_FLAG_DEMAND;
   }
-  iree_status_t status = loom_serve_text_load_advance(registration->load,
-                                                      load_flags, out_complete);
-  if (!*out_complete) {
-    return status;
+  const loom_serve_model_configuration_t* configuration =
+      registration->configuration;
+  const bool sharded = configuration->shard_count > 1;
+  iree_status_t status = iree_ok_status();
+  if (registration->load) {
+    status = loom_serve_text_load_advance(registration->load, load_flags,
+                                          out_complete);
+    if (!*out_complete) {
+      return status;
+    }
+    *out_report = *loom_serve_text_load_report(registration->load);
+    registration->model = loom_serve_text_load_take_model(registration->load);
+    loom_serve_text_load_free(registration->load);
+    registration->load = NULL;
+    // This shard's roots exist and its slots are filled, so it can take part
+    // in the handshake; whether the ring may run is a property of every shard.
+    if (iree_status_is_ok(status) && sharded) {
+      status = loom_serve_shard_ring_ready(registration->options->shard_ring,
+                                           configuration->shard_index,
+                                           registration->observer);
+    }
   }
-  *out_report = *loom_serve_text_load_report(registration->load);
-  registration->model = loom_serve_text_load_take_model(registration->load);
-  loom_serve_text_load_free(registration->load);
-  registration->load = NULL;
+  // A ring publishes all at once or not at all. Removal still completes, so a
+  // held shard retires with the rest rather than pinning the registry open.
+  if (iree_status_is_ok(status) && sharded &&
+      !loom_serve_shard_ring_is_complete(registration->options->shard_ring)) {
+    if (!iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_CANCEL)) {
+      *out_complete = false;
+      return iree_ok_status();
+    }
+    status = iree_make_status(IREE_STATUS_CANCELLED,
+                              "shard %" PRIhsz
+                              " was removed before its ring completed",
+                              configuration->shard_index);
+  }
+  *out_complete = true;
   if (iree_status_is_ok(status)) {
-    const loom_serve_model_configuration_t* configuration =
-        registration->configuration;
     const loom_serve_text_configuration_t* text = &configuration->text;
     const loom_serve_text_cache_selection_t cache =
         loom_serve_text_model_cache_selection(registration->model);
@@ -923,6 +1529,21 @@ static iree_status_t loom_serve_text_registration_create(
   registration->configuration = configuration;
   registration->observer = observer;
   registration->stream = stream;
+  // Ordering storage is qualified against this card, and the ring's slots
+  // reserved, before any model state exists: a ring this host cannot observe
+  // from a dispatch fails here rather than at the first binding of a flag
+  // word, and never on one card of a ring and not another.
+  const bool sharded = configuration->shard_count > 1;
+  if (sharded) {
+    iree_status_t qualified = loom_serve_shard_ring_qualify(
+        options->shard_ring, registration->device, configuration->shard_count,
+        configuration->shard_index, configuration->pool,
+        configuration->ring_pool);
+    if (!iree_status_is_ok(qualified)) {
+      iree_allocator_free(host_allocator, registration);
+      return qualified;
+    }
+  }
   const loom_serve_text_options_t model_options = {
       .mode = configuration->kind == LOOM_SERVICE_KIND_SEQUENCE
                   ? LOOM_SERVE_TEXT_MODE_ENCODE
@@ -942,6 +1563,11 @@ static iree_status_t loom_serve_text_registration_create(
       .tokenizer_path = text->tokenizer,
       .row_count = text->rows,
       .checkpoint_capacity = text->checkpoint_capacity,
+      .shards = configuration->shard_count,
+      .shard = configuration->shard_index,
+      .shard_regions =
+          sharded ? loom_serve_text_registration_shard_regions : NULL,
+      .shard_user_data = registration,
       .cache = {.target_bytes =
                     text->cache_target_bytes == IREE_HOST_SIZE_MAX
                         ? loom_serve_text_cache_default_target(
@@ -975,6 +1601,7 @@ static iree_status_t loom_serve_text_registration_create(
     *out_registration = (loom_serve_registration_t){
         .self = registration,
         .prepare = loom_serve_text_registration_prepare,
+        .waiting = loom_serve_text_registration_waiting,
         .retire = loom_serve_text_registration_retire,
         .parameters = loom_serve_text_registration_parameters,
         .set_pinned = loom_serve_text_registration_set_pinned,

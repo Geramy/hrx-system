@@ -1,0 +1,81 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+// THROWAWAY MEASUREMENT KERNEL (not for commit).
+//
+// Direct peer load: every lane reads words out of %source and writes them to
+// %target, with a tunable dependent arithmetic chain between the load and the
+// store. The point of the chain is to place genuine work between the loads so
+// that a peer load's latency can be observed either hiding under arithmetic or
+// serializing in front of it.
+//
+// Loads are volatile and request a system-scope cache bypass so a cross-device
+// read observes the producer's bytes rather than a locally retained line; the
+// stores are ordinary device-local writes.
+//
+//   trips == 0  -> %target[i] = %source[i]      (byte-exact peer copy)
+//   trips  > 0  -> %target[i] = lcg^trips(%source[i])
+kernel.def export("peer_read_i32") @peer_read_i32() {
+  %groups = index.constant 16 : index
+  %one = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%source: buffer, %target: buffer, %words: i32, %trips: i32) {
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %lane_width = index.constant 64 : index
+  %group_count = index.constant 16 : index
+  %position = index.madd %group, %lane_width, %lane : index
+  %stride = index.mul %group_count, %lane_width : index
+  %count = index.cast %words : i32 to index
+  %origin = index.constant 0 : offset
+  %in = buffer.view %source[%origin] : buffer -> view<[%count]xi32>
+  %out = buffer.view %target[%origin] : buffer -> view<[%count]xi32>
+  %trip_count = index.cast %trips : i32 to index
+  %zero = index.constant 0 : index
+  %step = index.constant 1 : index
+  %multiplier = scalar.constant 1664525 : i32
+  %increment = scalar.constant 1013904223 : i32
+  scf.for %i = [%position to %count step %stride] {
+    %value = view.load<volatile> %in[%i] {cache_scope = system, cache_temporal = bypass} : view<[%count]xi32> -> i32
+    %mixed = scf.for %t = [%zero to %trip_count step %step](%acc = %value : i32) -> (i32) {
+      %product = scalar.muli %acc, %multiplier : i32
+      %next = scalar.addi %product, %increment : i32
+      scf.yield %next : i32
+    }
+    view.store %mixed, %out[%i] : i32, view<[%count]xi32>
+  }
+  kernel.return
+}
+
+// Wide variant: one 16-byte vector per lane per step instead of one 4-byte
+// word, with the same system-scope bypass policy. A peer load's cost is a
+// round trip, so the number of bytes each concurrent request carries is what
+// decides whether the link is used at all. |trips| is ignored here.
+kernel.def export("peer_read_v4_i32") @peer_read_v4_i32() {
+  %groups = index.constant 16 : index
+  %one = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%source: buffer, %target: buffer, %vectors: i32, %trips: i32) {
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %lane_width = index.constant 64 : index
+  %group_count = index.constant 16 : index
+  %position = index.madd %group, %lane_width, %lane : index
+  %stride = index.mul %group_count, %lane_width : index
+  %count = index.cast %vectors : i32 to index
+  %zero = index.constant 0 : index
+  %vector_bytes = index.constant 16 : offset
+  scf.for %e = [%position to %count step %stride] {
+    %offset = index.scale %e, %vector_bytes : index, offset -> offset
+    %in = buffer.view %source[%offset] : buffer -> view<4xi32>
+    %out = buffer.view %target[%offset] : buffer -> view<4xi32>
+    %value = vector.load<volatile> %in[%zero] {cache_scope = system, cache_temporal = bypass} : view<4xi32> -> vector<4xi32>
+    vector.store %value, %out[%zero] : vector<4xi32>, view<4xi32>
+  }
+  kernel.return
+}

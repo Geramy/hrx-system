@@ -190,3 +190,96 @@ iree_runtime_cc_test(
         "//runtime/src/iree/testing:gtest_main",
     ],
 )
+
+# Cross-device coverage: the producer and consumer are different physical GPUs.
+# Two queues of one device do not satisfy that condition, so this target also
+# declares the peers resource and is not admitted by single-GPU profiles.
+iree_runtime_cc_test(
+    name = "peer_test",
+    srcs = ["peer_test.cc"],
+    tags = [
+        "iree-build-requirement=libamdf.gpu",
+        "iree-run-requirement=libamdf.resource.amd_gpu",
+        "iree-run-requirement=libamdf.resource.amd_gpu_peers",
+        "runtime-resource=amd-gpu",
+        "runtime-resource=amd-gpu-peers",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"] + select({
+        "//runtime/config/hal:driver_amd_gpu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }) + select({
+        "//libamdf/config/family:gpu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/cts/util:test_base",
+        "//runtime/src/iree/hal/driver/amd/registration",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+# THROWAWAY measurement constraint set (do not commit): GPU-only Loom kernels.
+_GPU_LOOM_COMPATIBLE_WITH = ["@platforms//cpu:x86_64"] + loom_config_compatible_with([
+    "//loom/config/emit:amdgpu_elf",
+]) + select(dict([
+    (
+        "//loom/config/arch/amdgpu:" + capability,
+        [],
+    )
+    for capability in LOOM_AMDGPU_DESCRIPTOR_SET_CAPABILITIES
+] + [(
+    "//conditions:default",
+    ["@platforms//:incompatible"],
+)])) + select({
+    "//runtime/config/hal:driver_amd_gpu": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+}) + select({
+    "//libamdf/config/family:gpu": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+# THROWAWAY measurement kernel corpus (do not commit) - tunable-duration spin.
+iree_hal_amd_gpu_cts_testdata(
+    name = "spin_testdata",
+    srcs = ["spin_i32.loom"],
+    backend_names = ["amd_cts_spin"],
+    target_compatible_with = _GPU_LOOM_COMPATIBLE_WITH,
+)
+
+# THROWAWAY measurement kernel corpus (do not commit) - direct peer load.
+iree_hal_amd_gpu_cts_testdata(
+    name = "peer_read_testdata",
+    srcs = ["peer_read_i32.loom"],
+    backend_names = ["amd_cts_peer_read"],
+    target_compatible_with = _GPU_LOOM_COMPATIBLE_WITH,
+)
+
+# THROWAWAY measurement target (do not commit) - peer latency/bandwidth curve.
+iree_runtime_cc_test(
+    name = "peer_bandwidth_benchmark",
+    srcs = ["peer_bandwidth_benchmark.cc"],
+    tags = [
+        "iree-build-requirement=libamdf.gpu",
+        "iree-run-requirement=libamdf.resource.amd_gpu",
+        "runtime-resource=amd-gpu",
+    ],
+    target_compatible_with = _GPU_LOOM_COMPATIBLE_WITH,
+    deps = [
+        ":peer_read_testdata",
+        ":spin_testdata",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/cts/util:registry",
+        "//runtime/src/iree/hal/driver/amd/gpu/cts:testdata",
+        "//runtime/src/iree/hal/driver/amd/gpu/target:identity",
+        "//runtime/src/iree/hal/driver/amd/registration",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)

@@ -1,0 +1,36 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+// THROWAWAY MEASUREMENT KERNEL (not for commit).
+//
+// Tunable-duration genuine compute, used to place a real dispatch between
+// cross-device exchanges. Each lane owns one word and performs a dependent
+// volatile read-modify-write chain on it: the dependency prevents the compiler
+// from eliding or vectorizing the loop away, and the trip count arrives as a
+// push constant so the same executable spans "very short" to "tens of
+// microseconds" without recompilation.
+kernel.def export("spin_i32") @spin_i32() {
+  %one = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%buffer: buffer, %trips: i32) {
+  %lane = kernel.workitem.id<x> : index
+  %word_bytes = index.constant 4 : offset
+  %offset = index.scale %lane, %word_bytes : index, offset -> offset
+  %slot = buffer.view %buffer[%offset] : buffer -> view<1xi32>
+  %trip_count = index.cast %trips : i32 to index
+  %zero = index.constant 0 : index
+  %step = index.constant 1 : index
+  %multiplier = scalar.constant 1664525 : i32
+  %increment = scalar.constant 1013904223 : i32
+  scf.for %i = [%zero to %trip_count step %step] {
+    %value = view.load<volatile> %slot[0] : view<1xi32> -> i32
+    %product = scalar.muli %value, %multiplier : i32
+    %next = scalar.addi %product, %increment : i32
+    view.store<volatile> %next, %slot[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
