@@ -676,13 +676,58 @@ TEST_F(ConfigurationTest, InvalidShardIdentitiesRejectBeforeIo) {
     EXPECT_EQ(model_.name.data, nullptr);
   }
   // Both spellings of one fact would reach prepare, so the authored one loses
-  // before any program runs.
-  for (const char* key : {"inkling.shards", "inkling.shard"}) {
-    SCOPED_TRACE(key);
-    IREE_EXPECT_STATUS_IS(
-        IREE_STATUS_INVALID_ARGUMENT,
-        Parse(Text(R"(,"options":{")" + std::string(key) + R"(":2})",
-                   R"(,"shards":2,"shard":0)")));
+  // before any program runs. The envelope is varied deliberately. The service
+  // owns these keys because it owns the ring, not because a deployment asked
+  // for one, and the dangerous spelling is the deployment that OMITS 'shards'
+  // and authors 'inkling.shards' in its options instead: the service then sees
+  // a whole-model deployment and builds no ring, reserves no ordering words
+  // and no partial regions, while the model program reads shards from its
+  // options and enables its reduce points. Nothing fails. Registration reports
+  // ready, and the first dispatch waits forever on a counter nothing advances.
+  // A scan that ran only for a declared ring left exactly that door open.
+  for (const char* key :
+       {"inkling.shards", "inkling.shard", "inkling.sampling_decomposable"}) {
+    for (const char* envelope : {R"(,"shards":2,"shard":0)", ""}) {
+      SCOPED_TRACE(key);
+      SCOPED_TRACE(envelope);
+      IREE_EXPECT_STATUS_IS(
+          IREE_STATUS_INVALID_ARGUMENT,
+          Parse(Text(R"(,"options":{")" + std::string(key) + R"(":2})",
+                     envelope)));
+      EXPECT_EQ(model_.name.data, nullptr);
+    }
+  }
+  // A reserved key nested inside an authored member is a different fact and
+  // stays the deployment's own, so the scan is a member scan and not a search.
+  IREE_ASSERT_OK(Parse(Text(R"(,"options":{"notes":{"inkling.shards":2}})")));
+  EXPECT_EQ(String(model_.options), R"({"notes":{"inkling.shards":2}})");
+}
+
+// A ring's exchange regions may name their own storage, so a deployment's bulk
+// does not have to be peer-visible to publish a partial. The field is resolved
+// like 'pool' and means nothing without a ring.
+TEST_F(ConfigurationTest, RingPoolIsAnOptionalSecondShardSet) {
+  IREE_ASSERT_OK(Parse(Text("", R"(,"shards":2,"shard":1,"pool":"gpu1.bulk")"
+                                R"(,"ring_pool":"ring.1")")));
+  EXPECT_EQ(String(model_.pool), "gpu1.bulk");
+  EXPECT_EQ(String(model_.ring_pool), "ring.1");
+  // Omission is the whole compatibility contract: the ring then holds its
+  // exchange regions in the storage owner, exactly as before the field.
+  IREE_ASSERT_OK(Parse(Text("", R"(,"shards":2,"shard":1,"pool":"shard.1")")));
+  EXPECT_EQ(String(model_.pool), "shard.1");
+  EXPECT_EQ(model_.ring_pool.size, 0u);
+  EXPECT_EQ(model_.ring_pool.data, nullptr);
+  // Nothing reserves from an exchange set a whole-model deployment declares,
+  // so declaring one reads as a working configuration and is not one.
+  for (const char* envelope :
+       {R"(,"ring_pool":"ring.0")", R"(,"shards":1,"ring_pool":"ring.0")",
+        R"(,"shards":2,"shard":0,"ring_pool":"")",
+        R"(,"shards":2,"shard":0,"ring_pool":0)",
+        R"(,"shards":2,"shard":0,"ring_pool":"a","ring_pool":"b")"}) {
+    SCOPED_TRACE(envelope);
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                          Parse(Text("", envelope)));
+    EXPECT_EQ(model_.name.data, nullptr);
   }
 }
 

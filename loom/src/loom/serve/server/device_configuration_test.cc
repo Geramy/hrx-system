@@ -216,6 +216,59 @@ TEST_F(DeviceConfigurationTest, PlacementIsIndependentOfConsumerMembership) {
             LOOM_RUNTIME_POOL_PLACEMENT_AUTOMATIC);
 }
 
+// The two-tier declaration a tensor-parallel machine actually needs, in the
+// one document that authors it. Nothing here is new syntax - placement and
+// consumer membership were always independent, which is what the test above
+// establishes - and that independence is exactly what lets one shard set stay
+// local while a second one spans the ring.
+//
+// It is recorded as a whole because the sizes are the reason the separation
+// exists and no single field carries them. A pool whose devices list a peer is
+// bound into that peer's address space in whole, and that import is charged to
+// the importing card's aperture rather than to its device memory. With the
+// aperture capped at half of host RAM, a storage pool large enough for a shard
+// of weights cannot list a peer at all, while the partials it publishes are
+// three orders of magnitude smaller and must. A reader who collapses these
+// four pools back into two has reintroduced the failure.
+TEST_F(DeviceConfigurationTest, ShardStorageAndRingExchangeAreSeparatePools) {
+  IREE_ASSERT_OK(Parse(R"({
+    "devices":{"gpu0":{"uri":"amdgpu://1"},"gpu1":{"uri":"amdgpu://0"}},
+    "pools":{
+      "shard.0":{"devices":["gpu0"],"placement":{"device":"gpu0"},
+                 "memory_bytes":"18gib"},
+      "shard.1":{"devices":["gpu1"],"placement":{"device":"gpu1"},
+                 "memory_bytes":"18gib"},
+      "ring.0":{"devices":["gpu0","gpu1"],"placement":{"device":"gpu0"},
+                "memory_bytes":"256mib"},
+      "ring.1":{"devices":["gpu0","gpu1"],"placement":{"device":"gpu1"},
+                "memory_bytes":"256mib"}}
+  })"));
+  ASSERT_EQ(configuration_.pool_count, 4u);
+  for (iree_host_size_t shard = 0; shard < 2; ++shard) {
+    const loom_serve_pool_configuration_t& storage =
+        configuration_.pools[shard];
+    const loom_serve_pool_configuration_t& exchange =
+        configuration_.pools[2 + shard];
+    // Both sets are required onto their own card: a partial has to sit in its
+    // publisher's own memory for a successor's read to cross the link at all.
+    EXPECT_EQ(storage.options.placement.kind,
+              LOOM_RUNTIME_POOL_PLACEMENT_DEVICE);
+    EXPECT_EQ(storage.options.placement.ordinal, (uint32_t)shard);
+    EXPECT_EQ(exchange.options.placement.kind,
+              LOOM_RUNTIME_POOL_PLACEMENT_DEVICE);
+    EXPECT_EQ(exchange.options.placement.ordinal, (uint32_t)shard);
+    // Only the exchange set is consumed by the peer, and so only it is ever
+    // bound into the peer's address space.
+    EXPECT_EQ(storage.binding.device_mask, UINT64_C(1) << shard);
+    EXPECT_EQ(exchange.binding.device_mask, UINT64_C(3));
+    EXPECT_GT(storage.options.memory_limit, exchange.options.memory_limit);
+  }
+  EXPECT_EQ(configuration_.pools[0].options.memory_limit,
+            UINT64_C(18) << 30);
+  EXPECT_EQ(configuration_.pools[2].options.memory_limit,
+            UINT64_C(256) << 20);
+}
+
 TEST_F(DeviceConfigurationTest, RejectsInvalidOrAmbiguousPlacement) {
   for (const char* placement :
        {R"({})", R"(null)", R"([])", R"("gpu")", R"(0)", R"({"device":0})",

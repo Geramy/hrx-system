@@ -206,15 +206,27 @@ static iree_status_t loom_serve_model_configuration_shards(
   IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
       shard, 0, model->shard_count ? model->shard_count - 1 : 0,
       &model->shard_index));
-  if (model->shard_count < 2) {
-    return iree_ok_status();
-  }
+  // Every deployment is scanned, sharded or not, and before the whole-model
+  // return below. The reserved keys are refused on the strength of the service
+  // owning them rather than on this deployment having declared a ring: a
+  // deployment that omits 'shards' and authors 'inkling.shards' in its options
+  // instead reaches the model program with a shard count the service never
+  // qualified a ring for, so the program enables its reduce points while no
+  // ordering words exist and no partial regions were reserved. Its first
+  // dispatch then waits on a counter nothing advances - registration reports
+  // ready, every request hangs, and nothing on either side reports an error.
+  // Scanning only sharded deployments left exactly that spelling open.
   iree_string_view_t options = model->options;
   iree_string_view_t object;
   IREE_RETURN_IF_ERROR(iree_json_consume_object(&options, &object));
   loom_serve_model_configuration_options_scan_t scan = {0};
   IREE_RETURN_IF_ERROR(iree_json_enumerate_object_typed(
       object, loom_serve_model_configuration_options_member, &scan));
+  // A whole-model deployment keeps its authored options byte for byte: the
+  // scan above reads them and the rewrite below is what it never reaches.
+  if (model->shard_count < 2) {
+    return iree_ok_status();
+  }
   // Omission is not an abbreviation of zero, it is the whole safety property:
   // a vocabulary-sliced head is only correct for sampling whose result survives
   // the split. Greedy, top_k == 1, and plain top_k 0 / top_p 1 survive it,
@@ -766,6 +778,7 @@ void loom_serve_model_configuration_deinitialize(
   iree_allocator_free(host_allocator, (void*)model->name.data);
   iree_allocator_free(host_allocator, (void*)model->device.data);
   iree_allocator_free(host_allocator, (void*)model->pool.data);
+  iree_allocator_free(host_allocator, (void*)model->ring_pool.data);
   iree_allocator_free(host_allocator, (void*)model->document.data);
   if (model->resolved_sources) {
     loom_runtime_sources_free(model->resolved_sources, host_allocator);
@@ -849,7 +862,8 @@ static iree_status_t loom_serve_model_configuration_model_parse(
       {"pool", IREE_JSON_VALUE_TYPE_STRING},
       {"shards", IREE_JSON_VALUE_TYPE_NUMBER},
       {"shard", IREE_JSON_VALUE_TYPE_NUMBER},
-      {"sampling_decomposable", IREE_JSON_VALUE_TYPE_NUMBER}};
+      {"sampling_decomposable", IREE_JSON_VALUE_TYPE_NUMBER},
+      {"ring_pool", IREE_JSON_VALUE_TYPE_STRING}};
   loom_serve_model_configuration_fields_t context = {IREE_ARRAYSIZE(fields),
                                                      fields};
   IREE_RETURN_IF_ERROR(iree_json_enumerate_object_typed(
@@ -868,6 +882,10 @@ static iree_status_t loom_serve_model_configuration_model_parse(
   if (fields[6].value.data) {
     IREE_RETURN_IF_ERROR(loom_serve_model_configuration_string(
         &fields[6], host_allocator, &out_model->pool));
+  }
+  if (fields[10].value.data) {
+    IREE_RETURN_IF_ERROR(loom_serve_model_configuration_string(
+        &fields[10], host_allocator, &out_model->ring_pool));
   }
   if (fields[5].value.data && !resolved_sources) {
     loom_serve_model_configuration_field_t reference_fields[] = {
@@ -932,6 +950,13 @@ static iree_status_t loom_serve_model_configuration_model_parse(
       fields[1].value, out_model, host_allocator));
   IREE_RETURN_IF_ERROR(loom_serve_model_configuration_shards(
       &fields[7], &fields[8], &fields[9], host_allocator, out_model));
+  // A separate exchange set is a property of a ring. Accepting it on a
+  // whole-model deployment would declare storage nothing ever reserves from,
+  // which reads as a working configuration and is not one.
+  if (out_model->ring_pool.size && out_model->shard_count < 2) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "model field 'ring_pool' requires 'shards'");
+  }
   if (out_model->sources.base_directory.size) {
     return iree_ok_status();
   }
@@ -1028,6 +1053,19 @@ iree_status_t loom_serve_model_configuration_resolve(
           iree_make_const_byte_span(model->pool.data, model->pool.size),
           (void**)&name);
       out_model->pool = iree_make_string_view(name, model->pool.size);
+    }
+    // The exchange set travels with the storage owner: both are bindings the
+    // registration resolved before the card was, and a resolved declaration
+    // that lost one would qualify its ring against the wrong pools.
+    if (iree_status_is_ok(status) && !out_model->ring_pool.size &&
+        model->ring_pool.size) {
+      char* name = NULL;
+      status = iree_allocator_clone(
+          host_allocator,
+          iree_make_const_byte_span(model->ring_pool.data,
+                                    model->ring_pool.size),
+          (void**)&name);
+      out_model->ring_pool = iree_make_string_view(name, model->ring_pool.size);
     }
   }
   if (!iree_status_is_ok(status)) {

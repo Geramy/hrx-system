@@ -55,10 +55,28 @@ void loom_serve_shard_ring_free(loom_serve_shard_ring_t* ring);
 // landed on a transfer family instead would admit no model dispatch at all, so
 // the check is explicit: a ring that cannot be observed fails when its first
 // card joins, not at that card's first binding, and never on one card only.
-// |pool_key| is the deployment's own storage owner, from which the ring
-// resolves the whole set: shard pools are keyed "<prefix>.<index>", so one
-// member's key names its siblings and no deployment has to list pools it does
-// not own. An absent sibling is an error, never a fallback to another pool.
+// |ring_key| is this deployment's own member of the set that holds the ring's
+// exchange regions, and |pool_key| its storage owner. The ring resolves the
+// whole exchange set from whichever of them it uses: shard pools are keyed
+// "<prefix>.<index>", so one member's key names its siblings and no deployment
+// has to list pools it does not own. An absent sibling is an error, never a
+// fallback to another pool.
+//
+// An empty |ring_key| holds the exchange regions in the storage owner, which
+// is what every deployment predating a separate exchange set does, and that
+// pool is then qualified exactly as it was before: this call is unchanged for
+// it, down to the diagnostics. A nonempty one separates the two, and that
+// separation is the point of the field. Peer visibility belongs to the
+// allocating scope rather than to the read, so a storage owner listing a peer
+// among its devices is bound into that peer in whole; naming one pool for both
+// therefore makes a model's entire bulk peer-visible to buy a peer read of the
+// partials alone, and the import is charged to the peer's aperture rather than
+// its device memory. With |ring_key| given, only the exchange set carries that
+// cost and the storage owner may name one card. The exchange set is then the
+// one qualified for peer dispatch and the one reserved from, and the storage
+// owner is left to loom_serve_model_configuration_resolve_pool alone - it need
+// not span the ring, nor even be keyed as a shard set.
+//
 // Qualification only: this reserves nothing and never blocks, so it is safe on
 // the owner turn where a deployment is admitted. The ordering words themselves
 // are reserved later, by loom_serve_shard_ring_regions on a worker.
@@ -66,11 +84,15 @@ iree_status_t loom_serve_shard_ring_qualify(loom_serve_shard_ring_t* ring,
                                             loom_runtime_device_t* device,
                                             iree_host_size_t shard_count,
                                             iree_host_size_t shard_index,
-                                            iree_string_view_t pool_key);
+                                            iree_string_view_t pool_key,
+                                            iree_string_view_t ring_key);
 
 // Borrows this shard's three ring regions - the partial it publishes, the one
 // it consumes, and the ring's ordering words - each reserved on first request
-// from the storage owner that must hold it.
+// from the owner that must hold it. The two partials come from the exchange
+// set qualification resolved, which is the deployment's ring_pool when it
+// names one and its storage owner otherwise; the ordering words always come
+// from the group's own exchange lane.
 //
 // The regions belong to the ring rather than to any shard's model, which is
 // what breaks the dependency between them: a shard adopts them instead of

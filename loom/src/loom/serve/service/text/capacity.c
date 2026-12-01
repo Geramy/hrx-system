@@ -164,7 +164,12 @@ iree_host_size_t loom_serve_text_model_row_count(
 
 iree_hal_buffer_t* loom_serve_text_model_shard_root(
     const loom_serve_text_model_t* model, iree_host_size_t ordinal) {
-  if (model->shards < 2 || ordinal > LOOM_SERVE_TEXT_SHARD_RECEIVED_ROOT ||
+  // The flag reservation is reachable too. It is a declared root like the two
+  // partials, and the ring records a fault there - an await that expired, or a
+  // packet its shards disagreed about - in words the host otherwise has no way
+  // to read. Withholding ordinal 2 made every such record invisible, which is
+  // how a divergence could produce plausible text and no error anywhere.
+  if (model->shards < 2 || ordinal > LOOM_SERVE_TEXT_SHARD_FLAG_ROOT ||
       model->state.declared_storage.count <= ordinal) {
     return NULL;
   }
