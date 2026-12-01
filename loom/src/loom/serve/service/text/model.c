@@ -1097,6 +1097,16 @@ iree_host_size_t loom_serve_text_model_context_capacity(
   return model->context_capacity;
 }
 
+iree_host_size_t loom_serve_text_model_shards(
+    const loom_serve_text_model_t* model) {
+  return model->shards;
+}
+
+iree_host_size_t loom_serve_text_model_shard(
+    const loom_serve_text_model_t* model) {
+  return model->shard;
+}
+
 iree_host_size_t loom_serve_text_model_draft_depth(
     const loom_serve_text_model_t* model) {
   return model->draft_depth;

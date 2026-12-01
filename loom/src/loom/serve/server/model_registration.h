@@ -141,6 +141,43 @@ void loom_serve_shard_ring_progress(const loom_serve_shard_ring_t* ring,
                                     iree_host_size_t* out_primed,
                                     iree_host_size_t* out_shard_count);
 
+// Cards in this ring, or zero before any shard qualifies.
+iree_host_size_t loom_serve_shard_ring_shard_count(
+    const loom_serve_shard_ring_t* ring);
+
+// One shard's mirrored-admission hook, published by its registration when its
+// service is and cleared before that service is freed. The ring calls it to
+// queue an equivalent request into a peer.
+//
+// It only pushes onto that peer's arrival queue and never advances it, so
+// calling it from a sibling's owner turn is a handoff rather than re-entrancy.
+// That is sound because loom/runtime/driver.c advances every published service
+// of the application from one serialized owner, so a shard's turn cannot
+// overlap its peer's.
+typedef struct loom_serve_shard_ring_member_t {
+  // Borrowed peer service, live from publication until retirement.
+  void* self;
+  // Queues one mirrored request. Body, name and checkpoint are borrowed for
+  // the call; the peer copies what it retains. Returning OK guarantees the
+  // request is queued, so a caller that fans out can roll back on failure.
+  iree_status_t (*mirror)(void* self, uint64_t sequence,
+                          iree_string_view_t body, iree_string_view_t name,
+                          iree_string_view_t checkpoint);
+} loom_serve_shard_ring_member_t;
+
+// Publishes or clears one shard's hook. A zeroed member detaches it, which a
+// retiring registration does before its service is freed so a sibling's fan-out
+// cannot reach a dead service. Called on the serialized owner.
+void loom_serve_shard_ring_set_member(loom_serve_shard_ring_t* ring,
+                                      iree_host_size_t shard_index,
+                                      loom_serve_shard_ring_member_t member);
+
+// The text-service view of this ring. The vtable has process lifetime; its
+// |self| is the ring. Returns NULL when ring is NULL, so an application with no
+// sharded deployment hands its text services a zeroed membership.
+const struct loom_serve_text_shard_vtable_t*
+loom_serve_shard_ring_text_vtable(void);
+
 typedef struct loom_serve_model_registration_options_t {
   // Borrowed application group and host, surviving every registration
   // operation.

@@ -18,6 +18,7 @@
 #include "loom/serve/service/speech/voice_load.h"
 #include "loom/serve/service/text/cache_policy.h"
 #include "loom/serve/service/text/service.h"
+#include "loom/serve/service/text/shard.h"
 #include "loom/service/finite/component.h"
 #include "loom/service/finite/decision/protocol.h"
 #include "loom/service/finite/embedding/protocol.h"
@@ -753,6 +754,16 @@ static const char* loom_serve_text_registration_waiting(void* self) {
 // exist. Runs on the preparation worker that produced them, which is what keeps
 // the reservation off the owner turn; the ring owns the regions, so the shard
 // index is all this needs beyond the geometry the model reports.
+// The ring's handle on this shard's service. It pushes onto that service's
+// arrival queue and returns; the owner that is mid-turn in a sibling service
+// advances this one on its own next pass, so nothing here re-enters an advance.
+static iree_status_t loom_serve_text_registration_mirror(
+    void* self, uint64_t sequence, iree_string_view_t body,
+    iree_string_view_t name, iree_string_view_t checkpoint) {
+  return loom_serve_text_service_try_open_mirror(self, sequence, body, name,
+                                                 checkpoint);
+}
+
 static iree_status_t loom_serve_text_registration_shard_regions(
     void* user_data, iree_device_size_t extent, iree_device_size_t alignment,
     iree_hal_buffer_t** out_published, iree_hal_buffer_t** out_consumed,
@@ -763,6 +774,10 @@ static iree_status_t loom_serve_text_registration_shard_regions(
                                        extent, alignment, out_published,
                                        out_consumed, out_flags);
 }
+
+// Live logical requests one ring can track. Rows per shard times shards is the
+// real bound and no configuration approaches this; see the claims field.
+#define LOOM_SERVE_SHARD_RING_MAX_CLAIMS 256
 
 struct loom_serve_shard_ring_t {
   // Allocation policy for this ring, independent of any registration.
@@ -802,6 +817,43 @@ struct loom_serve_shard_ring_t {
   // Owner wakes in shard order, retained so the shard that completes the ring
   // can schedule the turns that are holding publication.
   loom_runtime_wake_callback_t observers[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+  // Guards the sequence counter, the claim table and the member hooks, and
+  // nothing else.
+  //
+  // Deliberately NOT ring->mutex. That one is held across a device-pool
+  // reservation on a preparation worker (see the comment at
+  // loom_serve_shard_ring_regions), and a materialize transaction there needs
+  // device progress from the serialized owner. An owner turn that blocked on
+  // ring->mutex to claim a row could therefore be waiting on work only it can
+  // make. Keeping the two locks apart removes that edge entirely; nothing below
+  // ever takes both.
+  iree_slim_mutex_t claims_mutex;
+  // Monotonic ring-wide logical request identity. Never handed out as zero,
+  // which is the "not a ring request" value every sharded path keys on.
+  uint64_t sequence;
+  // Borrowed per-shard mirrored-admission hook; a zeroed entry is detached.
+  loom_serve_shard_ring_member_t members[LOOM_RUNTIME_POOL_MAX_SHARD_COUNT];
+  // Row of record per live logical request.
+  //
+  // A ring needs at most one entry per resident row of one shard, because a
+  // claim is taken at admission and released as that request's row is
+  // released, and every shard of the ring puts the same request in the same
+  // row. The table is sized well above any configured row count; exhaustion is
+  // reported rather than resolved by reusing a row a peer still computes in.
+  struct {
+    // Ring-wide logical request, or zero for a free entry.
+    uint64_t sequence;
+    // Row every shard of the ring puts that request in.
+    iree_host_size_t row;
+    // Shards that have claimed and not yet released it, as a membership set.
+    uint64_t holders;
+  } claims[LOOM_SERVE_SHARD_RING_MAX_CLAIMS];
+  // Rows every shard had ready as of the last closed pass, the masks each
+  // shard has published into the pass now open, and which shards have
+  // published. See the placed_rows contract in shard.h.
+  uint64_t placed_rows;
+  uint64_t pending_ready[64];
+  uint64_t pending_readers;
 };
 
 iree_status_t loom_serve_shard_ring_allocate(
@@ -815,6 +867,7 @@ iree_status_t loom_serve_shard_ring_allocate(
   ring->group = group;
   ring->flags = flags;
   iree_slim_mutex_initialize(&ring->mutex);
+  iree_slim_mutex_initialize(&ring->claims_mutex);
   *out_ring = ring;
   return iree_ok_status();
 }
@@ -827,6 +880,7 @@ void loom_serve_shard_ring_free(loom_serve_shard_ring_t* ring) {
     iree_hal_buffer_release(ring->regions[i]);
   }
   iree_hal_buffer_release(ring->slots);
+  iree_slim_mutex_deinitialize(&ring->claims_mutex);
   iree_slim_mutex_deinitialize(&ring->mutex);
   iree_allocator_free(ring->host_allocator, ring);
 }
@@ -994,6 +1048,234 @@ void loom_serve_shard_ring_progress(const loom_serve_shard_ring_t* ring,
   for (iree_host_size_t i = 0; ring && i < ring->shard_count; ++i) {
     *out_primed += (ring->primed & (UINT64_C(1) << i)) ? 1 : 0;
   }
+}
+
+iree_host_size_t loom_serve_shard_ring_shard_count(
+    const loom_serve_shard_ring_t* ring) {
+  return ring ? ring->shard_count : 0;
+}
+
+void loom_serve_shard_ring_set_member(loom_serve_shard_ring_t* ring,
+                                      iree_host_size_t shard_index,
+                                      loom_serve_shard_ring_member_t member) {
+  if (!ring || shard_index >= IREE_ARRAYSIZE(ring->members)) {
+    return;
+  }
+  iree_slim_mutex_lock(&ring->claims_mutex);
+  ring->members[shard_index] = member;
+  iree_slim_mutex_unlock(&ring->claims_mutex);
+}
+
+static uint64_t loom_serve_shard_ring_mint(void* self) {
+  loom_serve_shard_ring_t* ring = self;
+  iree_slim_mutex_lock(&ring->claims_mutex);
+  const uint64_t sequence = ++ring->sequence;
+  iree_slim_mutex_unlock(&ring->claims_mutex);
+  return sequence;
+}
+
+// A fan-out is all or nothing. A peer that queued a request this call then
+// abandons would run a logical request no shard of record holds, and that card
+// would compose a packet its peers do not - the same positional mismatch this
+// whole change exists to remove. So a failure partway through is reported and
+// the caller rejects its own request instead of admitting half a ring's work.
+//
+// Rollback is not attempted here: loom_serve_text_service_try_open_mirror
+// either queues or does not, and the only failures it can report are
+// validation and allocation, both of which happen before any peer is touched
+// for the first peer and leave earlier peers queued for a later one. Those
+// earlier mirrors are abandoned deliberately and the hazard is recorded in
+// 90-RISKS.md; closing it needs the sequence-scoped cancellation that the
+// plan-of-record stage introduces anyway.
+static iree_status_t loom_serve_shard_ring_mirror(
+    void* self, iree_host_size_t origin, uint64_t sequence,
+    iree_string_view_t body, iree_string_view_t name,
+    iree_string_view_t checkpoint) {
+  loom_serve_shard_ring_t* ring = self;
+  if (!sequence) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "a mirrored request needs a ring sequence");
+  }
+  for (iree_host_size_t i = 0; i < ring->shard_count; ++i) {
+    if (i == origin) {
+      continue;
+    }
+    const loom_serve_shard_ring_member_t member = ring->members[i];
+    if (!member.self) {
+      return iree_make_status(
+          IREE_STATUS_UNAVAILABLE,
+          "shard %" PRIhsz
+          " of this ring is not accepting requests, so a request cannot be "
+          "placed in the same row on every card",
+          i);
+    }
+    IREE_RETURN_IF_ERROR(
+        member.mirror(member.self, sequence, body, name, checkpoint),
+        "mirroring request %" PRIu64 " into shard %" PRIhsz, sequence, i);
+    // Pushing onto the peer's arrival queue is not enough. A shard holding no
+    // work of its own is waiting on a wake rather than polling, so the owner
+    // has to be told there is a turn to run - the same reason the shard that
+    // completes a ring wakes every other owner in loom_serve_shard_ring_ready.
+    // Without this the mirrored request sits in the peer's pending queue while
+    // the accepting shard blocks in the reduce waiting for a card that never
+    // ran, which is a deadlock rather than a slow start.
+    if (ring->observers[i].wake) {
+      ring->observers[i].wake(ring->observers[i].user_data);
+    }
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_serve_shard_ring_claim_row(
+    void* self, uint64_t sequence, iree_host_size_t shard_index,
+    iree_host_size_t candidate, iree_host_size_t row_count,
+    iree_host_size_t* out_row) {
+  *out_row = LOOM_SERVE_TEXT_SHARD_ROW_NONE;
+  loom_serve_shard_ring_t* ring = self;
+  if (!sequence || shard_index >= ring->shard_count) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "shard %" PRIhsz
+                            " cannot claim a row for request %" PRIu64,
+                            shard_index, sequence);
+  }
+  const uint64_t bit = UINT64_C(1) << shard_index;
+  iree_status_t status = iree_ok_status();
+  iree_slim_mutex_lock(&ring->claims_mutex);
+  iree_host_size_t free_slot = IREE_ARRAYSIZE(ring->claims);
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->claims); ++i) {
+    if (ring->claims[i].sequence == sequence) {
+      // Established by an earlier shard. This shard adopts it even where its
+      // own idle set would have offered a different row, which is exactly the
+      // disagreement that made peer_reduce sum two different requests.
+      ring->claims[i].holders |= bit;
+      *out_row = ring->claims[i].row;
+      iree_slim_mutex_unlock(&ring->claims_mutex);
+      return iree_ok_status();
+    }
+    if (!ring->claims[i].sequence && free_slot == IREE_ARRAYSIZE(ring->claims)) {
+      free_slot = i;
+    }
+  }
+  if (candidate == LOOM_SERVE_TEXT_SHARD_ROW_NONE) {
+    // This shard has no idle row to offer and no peer has established one.
+    // Nothing is recorded: the request waits and asks again, so a shard under
+    // row pressure never pins a row for the ring it cannot itself hold.
+    iree_slim_mutex_unlock(&ring->claims_mutex);
+    return iree_ok_status();
+  }
+  if (free_slot == IREE_ARRAYSIZE(ring->claims)) {
+    status = iree_make_status(
+        IREE_STATUS_RESOURCE_EXHAUSTED,
+        "this ring already tracks %" PRIhsz
+        " live requests; raise LOOM_SERVE_SHARD_RING_MAX_CLAIMS",
+        IREE_ARRAYSIZE(ring->claims));
+  } else {
+    // The candidate is this shard's own idle answer, and an idle shard offers
+    // the SAME row to every request it has not admitted yet. Giving that row to
+    // a second live sequence puts two requests at one packet position, which is
+    // the disagreement this table exists to prevent. Take the candidate only
+    // when no live claim holds it, else the lowest row none holds.
+    iree_host_size_t row = candidate;
+    bool taken = false;
+    for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->claims); ++i) {
+      if (ring->claims[i].sequence && ring->claims[i].row == row) {
+        taken = true;
+        break;
+      }
+    }
+    if (taken) {
+      row = LOOM_SERVE_TEXT_SHARD_ROW_NONE;
+      for (iree_host_size_t r = 0; r < row_count; ++r) {
+        bool used = false;
+        for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->claims); ++i) {
+          if (ring->claims[i].sequence && ring->claims[i].row == r) {
+            used = true;
+            break;
+          }
+        }
+        if (!used) {
+          row = r;
+          break;
+        }
+      }
+    }
+    if (row == LOOM_SERVE_TEXT_SHARD_ROW_NONE) {
+      iree_slim_mutex_unlock(&ring->claims_mutex);
+      return iree_ok_status();
+    }
+    ring->claims[free_slot].sequence = sequence;
+    ring->claims[free_slot].row = row;
+    ring->claims[free_slot].holders = bit;
+    *out_row = row;
+  }
+  iree_slim_mutex_unlock(&ring->claims_mutex);
+  return status;
+}
+
+static void loom_serve_shard_ring_release_row(void* self, uint64_t sequence,
+                                              iree_host_size_t shard_index) {
+  loom_serve_shard_ring_t* ring = self;
+  if (!sequence || shard_index >= 64) {
+    return;
+  }
+  const uint64_t bit = UINT64_C(1) << shard_index;
+  iree_slim_mutex_lock(&ring->claims_mutex);
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->claims); ++i) {
+    if (ring->claims[i].sequence != sequence) {
+      continue;
+    }
+    ring->claims[i].holders &= ~bit;
+    // The row is only free for reassignment once no shard computes in it. A
+    // shard that finished early must not let its own LRU hand that row to the
+    // next request while a peer is still generating into it.
+    if (!ring->claims[i].holders) {
+      ring->claims[i].sequence = 0;
+      ring->claims[i].row = 0;
+    }
+    break;
+  }
+  iree_slim_mutex_unlock(&ring->claims_mutex);
+}
+
+// See the placed_rows contract in shard.h. The intersection is closed only
+// when every shard has published, and the value handed out is the one closed by
+// the previous pass, so every shard of a pass plans against the same answer.
+static uint64_t loom_serve_shard_ring_placed_rows(void* self,
+                                                  iree_host_size_t shard_index,
+                                                  uint64_t ready) {
+  loom_serve_shard_ring_t* ring = self;
+  if (!ring->shard_count || ring->shard_count > 64 || shard_index >= 64) {
+    return UINT64_MAX;
+  }
+  const uint64_t all = ring->shard_count == 64
+                           ? UINT64_MAX
+                           : (UINT64_C(1) << ring->shard_count) - 1;
+  iree_slim_mutex_lock(&ring->claims_mutex);
+  const uint64_t placed = ring->placed_rows;
+  ring->pending_ready[shard_index] = ready;
+  ring->pending_readers |= UINT64_C(1) << shard_index;
+  if ((ring->pending_readers & all) == all) {
+    uint64_t intersection = UINT64_MAX;
+    for (iree_host_size_t i = 0; i < ring->shard_count; ++i) {
+      intersection &= ring->pending_ready[i];
+    }
+    ring->placed_rows = intersection;
+    ring->pending_readers = 0;
+  }
+  iree_slim_mutex_unlock(&ring->claims_mutex);
+  return placed;
+}
+
+const struct loom_serve_text_shard_vtable_t*
+loom_serve_shard_ring_text_vtable(void) {
+  static const loom_serve_text_shard_vtable_t vtable = {
+      .mint = loom_serve_shard_ring_mint,
+      .mirror = loom_serve_shard_ring_mirror,
+      .claim_row = loom_serve_shard_ring_claim_row,
+      .release_row = loom_serve_shard_ring_release_row,
+      .placed_rows = loom_serve_shard_ring_placed_rows,
+  };
+  return &vtable;
 }
 
 iree_status_t loom_serve_shard_ring_ready(
@@ -1371,10 +1653,32 @@ static iree_status_t loom_serve_text_registration_prepare(
         .heartbeat_interval = registration->options->heartbeat_interval,
         .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
         .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
-        .continuation_epochs = text->continuation_epochs};
+        .continuation_epochs = text->continuation_epochs,
+        // A ring publishes all at once, so by the time this runs every shard
+        // has primed and the ring's size is settled. An unsharded deployment
+        // leaves this zeroed and every sharded path inert.
+        .shard =
+            sharded
+                ? (loom_serve_text_shard_t){
+                      .self = registration->options->shard_ring,
+                      .vtable = loom_serve_shard_ring_text_vtable(),
+                      .index = configuration->shard_index,
+                      .count = configuration->shard_count,
+                  }
+                : (loom_serve_text_shard_t){0}};
     status = loom_serve_text_service_allocate(
         registration->model, &options, registration->stream,
         registration->host_allocator, &registration->service);
+  }
+  if (iree_status_is_ok(status) && sharded) {
+    // A ring publishes all at once, so by the time any shard's service accepts
+    // a request every sibling's hook is installed. Publishing here rather than
+    // at creation is what makes that true.
+    loom_serve_shard_ring_set_member(
+        registration->options->shard_ring, configuration->shard_index,
+        (loom_serve_shard_ring_member_t){
+            .self = registration->service,
+            .mirror = loom_serve_text_registration_mirror});
   }
   if (iree_status_is_ok(status)) {
     *out_service = loom_serve_text_service_interface(registration->service);
@@ -1386,6 +1690,15 @@ static iree_status_t loom_serve_text_registration_retire(void* self,
                                                          bool* out_complete) {
   loom_serve_text_registration_t* registration = self;
   *out_complete = true;
+  // Detach before the free so a sibling's fan-out cannot reach a dead service.
+  // A ring retires as a unit, but the shards retire in some order and the
+  // first one gone must not be reachable.
+  if (registration->configuration->shard_count > 1) {
+    loom_serve_shard_ring_set_member(
+        registration->options->shard_ring,
+        registration->configuration->shard_index,
+        (loom_serve_shard_ring_member_t){0});
+  }
   loom_serve_text_service_free(registration->service, IREE_STATUS_OK);
   registration->service = NULL;
   // Join one retirement domain before arming the other so a terminal cleanup

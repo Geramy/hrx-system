@@ -177,8 +177,14 @@ class PeerBandwidthBenchmark : public ::testing::Test {
     IREE_ASSERT_OK(gs);
     ASSERT_EQ(iree_hal_device_group_device_count(group_), 2u);
 
+    const char* engine = getenv("PEER_BW_ENGINE");
+    const bool sdma = engine && !strcmp(engine, "sdma");
     for (int i = 0; i < 2; ++i) {
-      ASSERT_NO_FATAL_FAILURE(SelectTransferQueue(i));
+      if (sdma) {
+        ASSERT_NO_FATAL_FAILURE(SelectSdmaQueue(i));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(SelectTransferQueue(i));
+      }
     }
 
     // Persistent semaphores: creating one per iteration would charge
@@ -197,6 +203,7 @@ class PeerBandwidthBenchmark : public ::testing::Test {
     for (auto* s : semaphores_) iree_hal_semaphore_release(s);
     for (auto* b : buffers_) iree_hal_buffer_release(b);
     for (auto* p : pools_) iree_hal_pool_release(p);
+    for (auto* q : acquired_queues_) iree_hal_queue_release(q);
     iree_hal_device_group_release(group_);
     for (auto* d : devices_) iree_hal_device_release(d);
     iree_async_frontier_tracker_release(tracker_);
@@ -225,6 +232,34 @@ class PeerBandwidthBenchmark : public ::testing::Test {
       return;
     }
     GTEST_SKIP() << "device " << index << " has no transfer queue family";
+  }
+
+  // A native SDMA family provisions no queues up front, so the zero-queue skip
+  // in SelectTransferQueue can never reach one: it has to be acquired.
+  void SelectSdmaQueue(int index) {
+    const auto* spec =
+        iree_hal_device_spec_queues(iree_hal_device_spec(devices_[index]));
+    for (iree_host_size_t i = 0; i < spec->family_count; ++i) {
+      const auto roles = spec->families[i].role_flags;
+      if (!iree_all_bits_set(roles, IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_TRANSFER) ||
+          iree_all_bits_set(roles, IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH)) {
+        continue;
+      }
+      const iree_hal_queue_family_t* family =
+          iree_hal_device_queue_family(devices_[index], i);
+      iree_hal_queue_params_t params;
+      iree_hal_queue_params_initialize(&params);
+      iree_hal_queue_t* queue = nullptr;
+      IREE_ASSERT_OK(iree_hal_queue_acquire(
+          const_cast<iree_hal_queue_family_t*>(family), &params, &queue));
+      acquired_queues_[index] = queue;
+      queues_[index] = queue;
+      families_[index] = family;
+      fprintf(stderr, "[bw] device %d sdma family ordinal=%zu roles=0x%x\n",
+              index, (size_t)i, roles);
+      return;
+    }
+    GTEST_SKIP() << "device " << index << " has no native SDMA family";
   }
 
   // Pool scoped to BOTH devices' transfer families, placed on |device_index|.
@@ -612,6 +647,7 @@ class PeerBandwidthBenchmark : public ::testing::Test {
   iree_hal_device_t* devices_[2] = {nullptr, nullptr};
   iree_hal_queue_t* queues_[2] = {nullptr, nullptr};
   const iree_hal_queue_family_t* families_[2] = {nullptr, nullptr};
+  iree_hal_queue_t* acquired_queues_[2] = {nullptr, nullptr};
   iree_hal_semaphore_t* semaphores_[2] = {nullptr, nullptr};
   uint64_t counters_[2] = {0, 0};
   iree_hal_device_group_t* group_ = nullptr;
