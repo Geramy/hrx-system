@@ -228,6 +228,7 @@ typedef struct iree_hal_metal_export_parse_state_t {
   bool has_root_layout;
   bool has_constant_offset;
   bool has_constant_byte_length;
+  bool has_workgroup_storage;
   bool has_binding_count;
   bool has_binding_requirements;
 } iree_hal_metal_export_parse_state_t;
@@ -447,6 +448,28 @@ static iree_status_t iree_hal_metal_parse_bda_field(
         value, UINT32_MAX, "constant_length", &metadata->constant_byte_length);
   }
 
+  if (iree_string_view_consume_prefix(&value,
+                                      IREE_SV("workgroup_storage="))) {
+    if (export_state->has_workgroup_storage) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "Metal BDA metadata workgroup storage is duplicated");
+    }
+    export_state->has_workgroup_storage = true;
+    IREE_RETURN_IF_ERROR(iree_hal_metal_parse_metadata_pair_u32_u32(
+        value, "workgroup_storage", &metadata->workgroup_storage_offset,
+        &metadata->workgroup_storage_byte_length));
+    if (metadata->workgroup_storage_byte_length == 0 ||
+        (metadata->workgroup_storage_offset % sizeof(uint64_t)) != 0 ||
+        metadata->workgroup_storage_offset > UINT32_MAX - sizeof(uint64_t)) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "Metal BDA metadata workgroup storage needs a nonzero length and an "
+          "8-byte aligned address offset");
+    }
+    return iree_ok_status();
+  }
+
   if (iree_string_view_consume_prefix(&value, IREE_SV("bindings="))) {
     if (export_state->has_binding_count) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -605,6 +628,19 @@ static iree_status_t iree_hal_metal_validate_export(
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
         "Metal BDA metadata inline constants overlap the hidden root");
+  }
+  if (metadata->workgroup_storage_byte_length != 0) {
+    const uint64_t address_begin = metadata->workgroup_storage_offset;
+    const uint64_t address_end = address_begin + sizeof(uint64_t);
+    if ((metadata->root_offset < address_end && address_begin < root_end) ||
+        (metadata->constant_byte_length != 0 &&
+         metadata->constant_offset < address_end &&
+         address_begin < constant_end)) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "Metal BDA metadata workgroup storage address overlaps the hidden "
+          "root or inline constants");
+    }
   }
   if (export_state->has_binding_requirements &&
       !export_state->has_binding_count) {

@@ -171,6 +171,11 @@ static iree_status_t iree_hal_metal_executable_create_pipeline(
   out_pipeline->push_block_length =
       iree_max(metadata->root_offset + metadata->root_length,
                metadata->constant_offset + metadata->constant_byte_length);
+  if (metadata->workgroup_storage_byte_length != 0) {
+    out_pipeline->push_block_length =
+        iree_max(out_pipeline->push_block_length,
+                 metadata->workgroup_storage_offset + (uint32_t)sizeof(uint64_t));
+  }
   return iree_ok_status();
 }
 

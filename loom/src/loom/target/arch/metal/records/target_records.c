@@ -8,9 +8,11 @@
 
 #include <stdint.h>
 
-// Apple GPU family 9 compute limits: 1024 threads per threadgroup, 32 KiB of
-// threadgroup memory per kernel and 32-wide SIMD-groups formed from the
-// flattened thread index in the threadgroup.
+// Apple GPU family 9 compute limits: 1024 threads per threadgroup and 32-wide
+// SIMD-groups formed from the flattened thread index in the threadgroup.
+// Workgroup storage up to 64 KiB is accepted: the first 32 KiB fit threadgroup
+// memory (LOOM_METAL_THREADGROUP_MEMORY_BYTE_LIMIT) and larger kernels move
+// their whole workgroup storage to dispatch-owned device memory.
 static const loom_target_snapshot_t kMetalApple9Snapshot = {
     .name = IREE_SVL("metal-apple9"),
     .codegen_format = LOOM_TARGET_CODEGEN_FORMAT_AIR,
@@ -22,7 +24,7 @@ static const loom_target_snapshot_t kMetalApple9Snapshot = {
     .offset_bitwidth = 64,
     .max_workgroup_size = {.x = 1024, .y = 1024, .z = 1024},
     .max_flat_workgroup_size = 1024,
-    .max_workgroup_storage_bytes = 32768,
+    .max_workgroup_storage_bytes = 65536,
     .subgroup_size = 32,
     .memory_spaces =
         {

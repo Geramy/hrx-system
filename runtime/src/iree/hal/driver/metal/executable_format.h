@@ -17,6 +17,10 @@ extern "C" {
 // Byte length of the hidden BDA dispatch root shared with the Vulkan BDA ABI.
 #define IREE_HAL_METAL_BDA_ROOT_BYTE_LENGTH 32u
 
+// Alignment of the dispatch-owned device memory that backs workgroup storage
+// requested by a workgroup_storage metadata record.
+#define IREE_HAL_METAL_WORKGROUP_STORAGE_ALIGNMENT 256u
+
 // Metal Shading Language version requested by the executable header.
 typedef enum iree_hal_metal_language_version_e {
   // MSL 3.2 (default).
@@ -79,6 +83,14 @@ typedef struct iree_hal_metal_export_metadata_t {
   // Byte length of HAL inline constants accepted by the export.
   uint32_t constant_byte_length;
 
+  // Byte offset in buffer(0) of the 64-bit device address of dispatch-owned
+  // workgroup storage; valid when |workgroup_storage_byte_length| is nonzero.
+  uint32_t workgroup_storage_offset;
+
+  // Bytes of device memory each workgroup of a dispatch owns, or zero when
+  // the export keeps all workgroup storage in threadgroup memory.
+  uint32_t workgroup_storage_byte_length;
+
   // Whether |binding_count| was explicitly declared.
   bool binding_count_known;
 
@@ -139,6 +151,7 @@ typedef struct iree_hal_metal_executable_info_t {
 //   // iree.metal.bda.v1[<name>].constant_offset=<byte_offset>
 //   // iree.metal.bda.v1[<name>].constant_length=<byte_length>
 //   // iree.metal.bda.v1[<name>].bindings=<count>
+//   // iree.metal.bda.v1[<name>].workgroup_storage=<byte_offset>,<bytes>
 //   // iree.metal.bda.v1[<name>].binding.<ordinal>=<alignment>,<min_length>
 //   // iree.metal.bda.parameters.v1[<name>]=<parameter>[;<parameter>...]
 //

@@ -175,6 +175,50 @@ TEST_F(MetalExecutableFormatTest, RejectsBadRoot) {
                               "// iree.metal.bda.v1[k].root=0,16\n"));
 }
 
+TEST_F(MetalExecutableFormatTest, ParsesWorkgroupStorage) {
+  IREE_ASSERT_OK(
+      Parse("// iree.metal.bda.v1[k].workgroup_size=256,1,1\n"
+            "// iree.metal.bda.v1[k].root=0,32\n"
+            "// iree.metal.bda.v1[k].constant_offset=32\n"
+            "// iree.metal.bda.v1[k].constant_length=4\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=40,41008\n"));
+  ASSERT_EQ(info_.export_count, 1u);
+  EXPECT_EQ(info_.exports[0].workgroup_storage_offset, 40u);
+  EXPECT_EQ(info_.exports[0].workgroup_storage_byte_length, 41008u);
+}
+
+TEST_F(MetalExecutableFormatTest, DefaultsToThreadgroupWorkgroupStorage) {
+  IREE_ASSERT_OK(Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"));
+  ASSERT_EQ(info_.export_count, 1u);
+  EXPECT_EQ(info_.exports[0].workgroup_storage_byte_length, 0u);
+}
+
+TEST_F(MetalExecutableFormatTest, RejectsBadWorkgroupStorage) {
+  // The device address must be 8-byte aligned in the push block.
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=36,1024\n"));
+  // A record without bytes is malformed rather than a no-op.
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=40,0\n"));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=40,64\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=48,64\n"));
+  // The address slot must not alias inline constants.
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+            "// iree.metal.bda.v1[k].root=0,32\n"
+            "// iree.metal.bda.v1[k].constant_offset=32\n"
+            "// iree.metal.bda.v1[k].constant_length=8\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=32,64\n"));
+}
+
 TEST_F(MetalExecutableFormatTest, AcceptsTrailingNul) {
   std::string source = "// iree.metal.bda.v1[k].workgroup_size=1,1,1\n";
   source.push_back('\0');

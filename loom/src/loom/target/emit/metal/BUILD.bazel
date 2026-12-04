@@ -141,6 +141,7 @@ loom_cc_library(
         "//loom/src/loom/target:artifact_diagnostics",
         "//loom/src/loom/target:registers",
         "//loom/src/loom/target/arch/metal/descriptors",
+        "//loom/src/loom/target/arch/metal/records:target_records",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:arena",
     ],

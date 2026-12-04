@@ -20,6 +20,11 @@ extern "C" {
 #define LOOM_METAL_AIR_CORE_STABLE_ID UINT64_C(0x5bd7f35177595063)
 
 // AIR address spaces used by Metal kernels.
+// Threadgroup memory available to one kernel on every supported Apple GPU
+// family. Workgroup storage up to the profile's max_workgroup_storage_bytes
+// beyond this is backed by a per-workgroup slice of dispatch device memory.
+#define LOOM_METAL_THREADGROUP_MEMORY_BYTE_LIMIT 32768u
+
 enum {
   LOOM_METAL_ADDRESS_SPACE_THREAD = 0,
   LOOM_METAL_ADDRESS_SPACE_DEVICE = 1,

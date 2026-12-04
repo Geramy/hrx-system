@@ -39,6 +39,10 @@ extern "C" {
 // Byte length of the dispatch root at the start of buffer(0).
 #define LOOM_METAL_AIR_DISPATCH_ROOT_BYTE_LENGTH 32u
 
+// Alignment of the dispatch device memory holding workgroup storage that
+// exceeds threadgroup memory (see the workgroup_storage metadata record).
+#define LOOM_METAL_AIR_WORKGROUP_STORAGE_ALIGNMENT 256u
+
 typedef struct loom_metal_air_kernel_options_t {
   // Name of the exported kernel function and of its metadata records.
   iree_string_view_t export_name;

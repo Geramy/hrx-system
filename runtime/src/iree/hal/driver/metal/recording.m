@@ -71,6 +71,9 @@ struct iree_hal_metal_command_t {
       const iree_hal_buffer_ref_t* bindings;
       uint32_t binding_count;
       iree_host_size_t staging_offset;
+      // Staging offset of the per-workgroup device memory backing workgroup
+      // storage, when the export's metadata requests it.
+      iree_host_size_t workgroup_storage_offset;
     } dispatch;
   };
 };
@@ -330,6 +333,30 @@ iree_status_t iree_hal_metal_recording_dispatch(iree_hal_metal_recording_t* reco
   command->dispatch.binding_count = binding_count;
   command->dispatch.staging_offset = iree_hal_metal_recording_reserve_staging(
       recording, binding_count * sizeof(uint64_t), sizeof(uint64_t));
+  command->dispatch.workgroup_storage_offset = 0;
+  if (metadata->workgroup_storage_byte_length != 0) {
+    // Each workgroup owns one slice of dispatch device memory, so the grid
+    // must be known when the dispatch is recorded.
+    if (iree_hal_dispatch_uses_indirect_parameters(flags)) {
+      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                              "Metal export '%.*s' keeps %u bytes of workgroup storage in "
+                              "device memory and requires a direct workgroup count",
+                              (int)metadata->name.size, metadata->name.data,
+                              metadata->workgroup_storage_byte_length);
+    }
+    const uint64_t workgroup_count = (uint64_t)config->workgroup_count[0] *
+                                     config->workgroup_count[1] * config->workgroup_count[2];
+    const uint64_t length = workgroup_count * metadata->workgroup_storage_byte_length;
+    if (length > IREE_HOST_SIZE_MAX / 2) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "Metal export '%.*s' workgroup storage for %" PRIu64
+                              " workgroups overflows",
+                              (int)metadata->name.size, metadata->name.data, workgroup_count);
+    }
+    command->dispatch.workgroup_storage_offset =
+        iree_hal_metal_recording_reserve_staging(recording, (iree_host_size_t)length,
+                                                 IREE_HAL_METAL_WORKGROUP_STORAGE_ALIGNMENT);
+  }
   return iree_ok_status();
 }
 
@@ -417,6 +444,12 @@ static iree_status_t iree_hal_metal_encode_dispatch(const iree_hal_metal_command
           command->dispatch.binding_count ? staging.gpuAddress + table_offset : 0,
   };
   memcpy(push_block + metadata->root_offset, &root, sizeof(root));
+  if (metadata->workgroup_storage_byte_length != 0) {
+    const uint64_t workgroup_storage_address =
+        staging.gpuAddress + staging_offset + command->dispatch.workgroup_storage_offset;
+    memcpy(push_block + metadata->workgroup_storage_offset, &workgroup_storage_address,
+           sizeof(workgroup_storage_address));
+  }
   if (command->dispatch.constants_length) {
     memcpy(push_block + metadata->constant_offset, command->dispatch.constants,
            command->dispatch.constants_length);
