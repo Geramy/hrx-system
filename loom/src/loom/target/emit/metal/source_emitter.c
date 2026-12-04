@@ -68,6 +68,15 @@ static const char kLoomMetalPrelude[] =
     "  return reinterpret_cast<constant uint*>(push + 32)[index];\n"
     "}\n"
     "\n"
+    "// SIMD-group intrinsics reject vectors of these element types, so the\n"
+    "// vector forms permute each component through the scalar widening.\n"
+    "#define LOOM_SIMD_PERMUTE_VECTOR(name, E) \\\n"
+    "  template <int N> \\\n"
+    "  static inline vec<E, N> name(vec<E, N> x, ushort l) { \\\n"
+    "    vec<E, N> r; \\\n"
+    "    for (int i = 0; i < N; ++i) r[i] = name(E(x[i]), l); \\\n"
+    "    return r; \\\n"
+    "  }\n"
     "#define LOOM_SIMD_PERMUTE(name, intrinsic) \\\n"
     "  template <typename T> \\\n"
     "  static inline T name(T x, ushort l) { return intrinsic(x, l); } \\\n"
@@ -88,12 +97,19 @@ static const char kLoomMetalPrelude[] =
     "  } \\\n"
     "  static inline ulong name(ulong x, ushort l) { \\\n"
     "    return as_type<ulong>(intrinsic(as_type<uint2>(x), l)); \\\n"
-    "  }\n"
+    "  } \\\n"
+    "  LOOM_SIMD_PERMUTE_VECTOR(name, bool) \\\n"
+    "  LOOM_SIMD_PERMUTE_VECTOR(name, char) \\\n"
+    "  LOOM_SIMD_PERMUTE_VECTOR(name, uchar) \\\n"
+    "  LOOM_SIMD_PERMUTE_VECTOR(name, bfloat) \\\n"
+    "  LOOM_SIMD_PERMUTE_VECTOR(name, long) \\\n"
+    "  LOOM_SIMD_PERMUTE_VECTOR(name, ulong)\n"
     "LOOM_SIMD_PERMUTE(loom_shuffle, simd_shuffle)\n"
     "LOOM_SIMD_PERMUTE(loom_shuffle_xor, simd_shuffle_xor)\n"
     "LOOM_SIMD_PERMUTE(loom_shuffle_up, simd_shuffle_up)\n"
     "LOOM_SIMD_PERMUTE(loom_shuffle_down, simd_shuffle_down)\n"
     "#undef LOOM_SIMD_PERMUTE\n"
+    "#undef LOOM_SIMD_PERMUTE_VECTOR\n"
     "\n"
     "template <typename T>\n"
     "static inline T loom_broadcast_first(T x) {\n"
@@ -117,6 +133,20 @@ static const char kLoomMetalPrelude[] =
     "static inline ulong loom_broadcast_first(ulong x) {\n"
     "  return as_type<ulong>(simd_broadcast_first(as_type<uint2>(x)));\n"
     "}\n"
+    "#define LOOM_BROADCAST_FIRST_VECTOR(E) \\\n"
+    "  template <int N> \\\n"
+    "  static inline vec<E, N> loom_broadcast_first(vec<E, N> x) { \\\n"
+    "    vec<E, N> r; \\\n"
+    "    for (int i = 0; i < N; ++i) r[i] = loom_broadcast_first(E(x[i])); \\\n"
+    "    return r; \\\n"
+    "  }\n"
+    "LOOM_BROADCAST_FIRST_VECTOR(bool)\n"
+    "LOOM_BROADCAST_FIRST_VECTOR(char)\n"
+    "LOOM_BROADCAST_FIRST_VECTOR(uchar)\n"
+    "LOOM_BROADCAST_FIRST_VECTOR(bfloat)\n"
+    "LOOM_BROADCAST_FIRST_VECTOR(long)\n"
+    "LOOM_BROADCAST_FIRST_VECTOR(ulong)\n"
+    "#undef LOOM_BROADCAST_FIRST_VECTOR\n"
     "\n"
     "static inline uint4 loom_ballot(bool x) {\n"
     "  return uint4(uint(static_cast<ulong>(simd_ballot(x))), 0u, 0u, 0u);\n"
@@ -1794,7 +1824,12 @@ static iree_status_t loom_metal_emit_extended_instruction(
       state, loom_metal_packet_result(packet), type, NULL));
   IREE_RETURN_IF_ERROR(loom_metal_append_type(&state->body, type));
   if (function == NULL) {
-    LOOM_METAL_APPEND(state, "(int(31) - int(clz(");
+    // FindUMsb(0) is -1, which 31 - clz(0) produces.
+    LOOM_METAL_APPEND(state, "(int");
+    IREE_RETURN_IF_ERROR(loom_metal_append_lanes(&state->body, shape.lanes));
+    LOOM_METAL_APPEND(state, "(31) - int");
+    IREE_RETURN_IF_ERROR(loom_metal_append_lanes(&state->body, shape.lanes));
+    LOOM_METAL_APPEND(state, "(clz(");
     IREE_RETURN_IF_ERROR(
         loom_metal_append_operand(state, ops[0], LOOM_METAL_CAST_UNSIGNED));
     LOOM_METAL_APPEND(state, ")))");
