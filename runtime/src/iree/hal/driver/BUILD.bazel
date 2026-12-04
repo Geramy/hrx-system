@@ -46,6 +46,12 @@ iree_runtime_cc_library(
             "//conditions:default": [],
         }) +
         iree_select({
+            "//runtime/config/hal:driver_metal": [
+                "//runtime/src/iree/hal/driver/metal/registration",
+            ],
+            "//conditions:default": [],
+        }) +
+        iree_select({
             "//runtime/config/hal:driver_task": [
                 "//runtime/src/iree/hal/driver/task/registration",
             ],

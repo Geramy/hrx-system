@@ -1,0 +1,100 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+# Metal HAL driver: MSL executables addressing shared-storage allocations by
+# GPU virtual address (metal:msl3.2+bda).
+
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
+load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
+load("//runtime/build_tools/bazel:cc_test.bzl", "iree_runtime_cc_test")
+
+package(
+    default_visibility = ["//visibility:public"],
+    features = ["layering_check"],
+    licenses = ["notice"],  # Apache 2.0
+)
+
+_METAL_DRIVER_COMPATIBLE_WITH = select({
+    "//runtime/config/hal:driver_metal": ["@platforms//os:macos"],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+objc_library(
+    name = "metal",
+    hdrs = [
+        "api.h",
+        "builtins.h",
+        "command_buffer.h",
+        "device.h",
+        "executable.h",
+        "queue.h",
+        "recording.h",
+        "semaphore.h",
+        "slab_provider.h",
+    ],
+    non_arc_srcs = [
+        "builtins.m",
+        "command_buffer.m",
+        "device.m",
+        "driver.m",
+        "executable.m",
+        "queue.m",
+        "recording.m",
+        "semaphore.m",
+        "slab_provider.m",
+    ],
+    target_compatible_with = _METAL_DRIVER_COMPATIBLE_WITH,
+    deps = [
+        ":executable_format",
+        ":transient_buffer",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:arena",
+        "//runtime/src/iree/base/threading",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/memory:cpu_slab_provider",
+        "//runtime/src/iree/hal/memory:host_memory_backend",
+        "//runtime/src/iree/hal/memory:slab_provider",
+        "//runtime/src/iree/hal/utils:device_spec_builder",
+        "//runtime/src/iree/hal/utils:resource_set",
+        "@iree_macos_toolchain//:CoreGraphics",
+        "@iree_macos_toolchain//:Foundation",
+        "@iree_macos_toolchain//:Metal",
+    ],
+)
+
+iree_runtime_cc_library(
+    name = "executable_format",
+    srcs = ["executable_format.c"],
+    hdrs = ["executable_format.h"],
+    deps = [
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+    ],
+)
+
+iree_runtime_cc_test(
+    name = "executable_format_test",
+    srcs = ["executable_format_test.cc"],
+    deps = [
+        ":executable_format",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+iree_runtime_cc_library(
+    name = "transient_buffer",
+    srcs = ["transient_buffer.c"],
+    hdrs = ["transient_buffer.h"],
+    deps = [
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+    ],
+)

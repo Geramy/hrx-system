@@ -250,6 +250,8 @@ PROJECT_CONFIG = bazel_to_cmake_config.ProjectConfig(
             "iree::hal::driver::configured_external_driver_registry"
         ],
         "@iree_macos_toolchain//:Foundation": ['"-framework Foundation"'],
+        "@iree_macos_toolchain//:Metal": ['"-framework Metal"'],
+        "@iree_macos_toolchain//:CoreGraphics": ['"-framework CoreGraphics"'],
     },
     condition_mappings={
         "//runtime/src/iree/math:gnu_x86": all_of(

@@ -12,6 +12,10 @@
 #include "iree/hal/driver/amd/registration/driver_module.h"
 #endif  // IREE_HAVE_HAL_AMD_DRIVER_MODULE
 
+#if defined(IREE_HAVE_HAL_METAL_DRIVER_MODULE)
+#include "iree/hal/driver/metal/registration/driver_module.h"
+#endif  // IREE_HAVE_HAL_METAL_DRIVER_MODULE
+
 #if defined(IREE_HAVE_HAL_TASK_DRIVER_MODULE)
 #include "iree/hal/driver/task/registration/driver_module.h"
 #endif  // IREE_HAVE_HAL_TASK_DRIVER_MODULE
@@ -32,6 +36,11 @@ iree_hal_register_all_available_drivers(iree_hal_driver_registry_t* registry) {
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0, iree_hal_amd_driver_module_register(registry));
 #endif  // IREE_HAVE_HAL_AMD_DRIVER_MODULE
+
+#if defined(IREE_HAVE_HAL_METAL_DRIVER_MODULE)
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
+      z0, iree_hal_metal_driver_module_register(registry));
+#endif  // IREE_HAVE_HAL_METAL_DRIVER_MODULE
 
 #if defined(IREE_HAVE_HAL_TASK_DRIVER_MODULE)
   IREE_RETURN_AND_END_ZONE_IF_ERROR(

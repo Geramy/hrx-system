@@ -30,6 +30,12 @@ HAL_VULKAN = build_requirement(
     enabled_by = Label("//runtime/config/hal:driver_vulkan"),
 )
 
+HAL_METAL = build_requirement(
+    id = "runtime.hal.metal",
+    label = Label("//runtime/requirements:hal_metal"),
+    enabled_by = Label("//runtime/config/hal:driver_metal"),
+)
+
 HAL_WEBGPU = build_requirement(
     id = "runtime.hal.webgpu",
     label = Label("//runtime/requirements:hal_webgpu"),
@@ -61,6 +67,13 @@ AMDGPU_RESOURCE = run_requirement(
     skip_contract = "Tests skip when no compatible AMD GPU/HSA agent is available.",
 )
 
+METAL_DEVICE_RESOURCE = run_requirement(
+    id = "runtime.resource.metal_device",
+    label = Label("//runtime/requirements:metal_device"),
+    cmake_label = "runtime-resource=metal-device",
+    skip_contract = "Tests skip when no Metal device is available.",
+)
+
 WEBGPU_DEVICE_RESOURCE = run_requirement(
     id = "runtime.resource.webgpu_device",
     label = Label("//runtime/requirements:webgpu_device"),
@@ -72,10 +85,12 @@ REQUIREMENTS = [
     HAL_EXECUTABLE_LOADER_EMBEDDED_ELF,
     HAL_TASK,
     HAL_VULKAN,
+    HAL_METAL,
     HAL_WEBGPU,
     HAL_AMD,
     HAL_AMD_GPU,
     HAL_AMD_XDNA,
     AMDGPU_RESOURCE,
+    METAL_DEVICE_RESOURCE,
     WEBGPU_DEVICE_RESOURCE,
 ]

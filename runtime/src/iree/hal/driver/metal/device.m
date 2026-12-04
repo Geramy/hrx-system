@@ -1,0 +1,521 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "iree/hal/driver/metal/device.h"
+
+#include <string.h>
+
+#include "iree/async/frontier_tracker.h"
+#include "iree/async/notification.h"
+#include "iree/async/util/proactor_pool.h"
+#include "iree/hal/driver/metal/builtins.h"
+#include "iree/hal/driver/metal/command_buffer.h"
+#include "iree/hal/driver/metal/executable.h"
+#include "iree/hal/driver/metal/queue.h"
+#include "iree/hal/driver/metal/semaphore.h"
+#include "iree/hal/driver/metal/slab_provider.h"
+#include "iree/hal/memory/cpu_slab_provider.h"
+#include "iree/hal/memory/host_memory_backend.h"
+#include "iree/hal/utils/device_spec_builder.h"
+
+// Alignment of buffers within slabs that dispatches may address.
+#define IREE_HAL_METAL_BUFFER_ALIGNMENT 64
+
+typedef struct iree_hal_metal_device_t {
+  iree_hal_resource_t resource;
+  iree_string_view_t identifier;
+  iree_allocator_t host_allocator;
+  iree_hal_allocator_t* device_allocator;
+
+  // Retained Metal device and the residency set holding every allocation.
+  id<MTLDevice> device;
+  id<MTLResidencySet> residency_set;
+
+  // Native resources exposed to explicit slab-pool construction.
+  iree_hal_host_memory_backend_t memory_backend;
+
+  // Fill and copy pipelines shared by every queue.
+  iree_hal_metal_builtins_t builtins;
+
+  // Retained for the device lifetime so proactor threads outlive semaphores.
+  iree_async_proactor_pool_t* proactor_pool;
+  iree_async_proactor_t* proactor;
+  iree_hal_device_event_sink_t event_sink;
+  iree_hal_channel_provider_t* channel_provider;
+  iree_hal_device_spec_t* device_spec;
+  iree_hal_device_topology_info_t topology_info;
+  iree_hal_queue_family_t queue_family;
+
+  iree_host_size_t queue_count;
+  iree_hal_metal_queue_t queue;
+  // + trailing identifier storage
+} iree_hal_metal_device_t;
+
+static const iree_hal_device_vtable_t iree_hal_metal_device_vtable;
+static void iree_hal_metal_device_clear_topology_info(iree_hal_metal_device_t* device);
+
+static iree_hal_metal_device_t* iree_hal_metal_device_cast(iree_hal_device_t* base_value) {
+  IREE_HAL_ASSERT_TYPE(base_value, &iree_hal_metal_device_vtable);
+  return (iree_hal_metal_device_t*)base_value;
+}
+
+static bool iree_hal_metal_device_query_pool_epoch(void* user_data, iree_async_axis_t axis,
+                                                   uint64_t epoch) {
+  iree_hal_metal_device_t* device = (iree_hal_metal_device_t*)user_data;
+  return device->queue.frontier_tracker &&
+         iree_async_frontier_tracker_query_epoch(device->queue.frontier_tracker, axis, epoch);
+}
+
+static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identifier,
+                                                       id<MTLDevice> mtl_device,
+                                                       iree_allocator_t host_allocator,
+                                                       iree_hal_device_spec_t** out_device_spec) {
+  const char* name = [mtl_device.name UTF8String];
+  iree_string_view_t display_name = name ? iree_make_cstring_view(name) : identifier;
+  iree_hal_physical_device_spec_t physical_device = {
+      .identity =
+          {
+              .display_name = display_name,
+              .backend_path = identifier,
+              .flags = IREE_HAL_PHYSICAL_DEVICE_IDENTITY_FLAG_NONE,
+          },
+      .physical_ordinal = 0,
+      .partition_ordinal = 0,
+      .partition_count = 1,
+      .physical_device_affinity = 1ull,
+  };
+  iree_hal_device_identity_spec_t identity = {
+      .logical_device_id = identifier,
+      .display_name = display_name,
+      .driver_id = IREE_SV("metal"),
+      .backend_id = IREE_SV("metal"),
+      .physical_device_count = 1,
+      .physical_devices = &physical_device,
+      .flags = IREE_HAL_DEVICE_IDENTITY_FLAG_NONE,
+  };
+  const iree_hal_queue_priority_t queue_priorities[] = {
+      IREE_HAL_QUEUE_PRIORITY_NORMAL,
+  };
+  iree_hal_queue_family_spec_t queue_family = {
+      .name = IREE_SV("default"),
+      .provisioned_queue_count = 1,
+      .priority_count = IREE_ARRAYSIZE(queue_priorities),
+      .priorities = queue_priorities,
+      .physical_device_affinity = 1ull,
+      .role_flags = IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH |
+                    IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_TRANSFER |
+                    IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_HOST_CALL,
+      .flags = IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_NONE,
+  };
+  iree_hal_device_queue_spec_t queues = {
+      .family_count = 1,
+      .families = &queue_family,
+      .flags = IREE_HAL_DEVICE_QUEUE_SPEC_FLAG_NONE,
+  };
+  iree_hal_memory_heap_spec_t memory_heap = {
+      .name = IREE_SV("host"),
+      .capacity_bytes = mtl_device.recommendedMaxWorkingSetSize,
+      .allocation_granularity = 1,
+      .allocation_alignment = IREE_HAL_METAL_BUFFER_ALIGNMENT,
+      .maximum_allocation_size = mtl_device.maxBufferLength,
+      .physical_device_affinity = 1ull,
+      .flags = IREE_HAL_MEMORY_HEAP_SPEC_FLAG_NONE,
+  };
+  iree_hal_memory_type_spec_t memory_type = {
+      .heap_index = 0,
+      .memory_type = IREE_HAL_METAL_SLAB_PROVIDER_MEMORY_TYPE,
+      .allowed_buffer_usage = IREE_HAL_METAL_SLAB_PROVIDER_BUFFER_USAGE,
+      .allowed_memory_access = IREE_HAL_MEMORY_ACCESS_ALL,
+      .minimum_alignment = IREE_HAL_METAL_BUFFER_ALIGNMENT,
+      .optimal_transfer_granularity = 4,
+      .atomic_operations =
+          iree_hal_atomic_operation_capabilities_for_host(IREE_HAL_ATOMIC_OPERATION_FLAGS_ALL),
+      .flags = IREE_HAL_MEMORY_TYPE_SPEC_FLAG_NONE,
+  };
+  iree_hal_device_memory_spec_t memory = {
+      .heap_count = 1,
+      .heaps = &memory_heap,
+      .memory_type_count = 1,
+      .memory_types = &memory_type,
+      .flags = IREE_HAL_DEVICE_MEMORY_SPEC_FLAG_NONE,
+  };
+  const MTLSize max_threads = mtl_device.maxThreadsPerThreadgroup;
+  iree_hal_device_dispatch_spec_t dispatch = {
+      .launch.maximum_workgroup_invocations = (uint32_t)max_threads.width,
+      .launch.maximum_workgroup_size =
+          {
+              (uint32_t)max_threads.width,
+              (uint32_t)max_threads.height,
+              (uint32_t)max_threads.depth,
+          },
+      .launch.maximum_workgroup_count = {UINT32_MAX, 65535, 65535},
+      .subgroup.default_size = 32,
+      .subgroup.minimum_size = 32,
+      .subgroup.maximum_size = 32,
+      .subgroup.supported_size_mask = 32,
+      .execution.unit_count = 1,
+      .execution.group_count = 1,
+      .execution.maximum_workgroup_local_memory_size =
+          (uint32_t)mtl_device.maxThreadgroupMemoryLength,
+      .addressing.pointer_size_bits = 64,
+      .addressing.address_space_bits = 64,
+      .addressing.minimum_buffer_device_address_alignment = 16,
+      .flags = IREE_HAL_DEVICE_DISPATCH_SPEC_FLAG_NONE,
+  };
+  iree_hal_executable_target_t executable_target = {
+      .family = IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY),
+      .target_key = IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY),
+      .kind = IREE_HAL_EXECUTABLE_TARGET_KIND_GENERIC,
+      .priority = 50,
+      .physical_device_affinity = 1ull,
+      .flags = IREE_HAL_EXECUTABLE_TARGET_FLAG_NONE,
+  };
+
+  iree_hal_device_spec_builder_t builder;
+  iree_hal_device_spec_builder_initialize(host_allocator, &builder);
+  iree_status_t status = iree_hal_device_spec_builder_set_identity(&builder, &identity);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_spec_builder_set_memory(&builder, &memory);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_spec_builder_set_queues(&builder, &queues);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_spec_builder_set_dispatch(&builder, &dispatch);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_spec_builder_add_executable_target(&builder, &executable_target);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_spec_builder_finalize(&builder, out_device_spec);
+  }
+  iree_hal_device_spec_builder_deinitialize(&builder);
+  return status;
+}
+
+iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTLDevice> mtl_device,
+                                           const iree_hal_device_create_params_t* create_params,
+                                           iree_allocator_t host_allocator,
+                                           iree_hal_device_t** out_device) {
+  IREE_ASSERT_ARGUMENT(create_params);
+  IREE_ASSERT_ARGUMENT(out_device);
+  IREE_TRACE_ZONE_BEGIN(z0);
+  *out_device = NULL;
+
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(z0,
+                                    iree_hal_device_create_params_verify_runtime_features(
+                                        create_params, IREE_HAL_DEVICE_RUNTIME_FEATURE_FLAG_NONE));
+  if (!create_params->proactor_pool) {
+    IREE_TRACE_ZONE_END(z0);
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "Metal devices require a proactor pool");
+  }
+
+  iree_hal_metal_device_t* device = NULL;
+  const iree_host_size_t total_size = sizeof(*device) + identifier.size;
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
+      z0, iree_allocator_malloc(host_allocator, total_size, (void**)&device));
+  memset(device, 0, total_size);
+  iree_hal_resource_initialize(&iree_hal_metal_device_vtable, &device->resource);
+  iree_string_view_append_to_buffer(identifier, &device->identifier,
+                                    (char*)device + total_size - identifier.size);
+  device->host_allocator = host_allocator;
+  device->device = [mtl_device retain];
+  device->proactor_pool = create_params->proactor_pool;
+  device->event_sink = create_params->event_sink;
+  iree_async_proactor_pool_retain(device->proactor_pool);
+
+  iree_status_t status = iree_ok_status();
+  @autoreleasepool {
+    MTLResidencySetDescriptor* descriptor = [[MTLResidencySetDescriptor new] autorelease];
+    descriptor.label = @"iree.hal.metal.allocations";
+    NSError* error = nil;
+    device->residency_set = [mtl_device newResidencySetWithDescriptor:descriptor error:&error];
+    if (!device->residency_set) {
+      status =
+          iree_make_status(IREE_STATUS_UNAVAILABLE, "Metal residency set creation failed: %s",
+                           error ? [[error localizedDescription] UTF8String] : "unknown error");
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_async_proactor_pool_get(device->proactor_pool, 0, &device->proactor);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_async_notification_create(device->proactor, IREE_ASYNC_NOTIFICATION_FLAG_NONE,
+                                            &device->memory_backend.notification);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_metal_device_spec_create(identifier, mtl_device, host_allocator,
+                                               &device->device_spec);
+  }
+  if (iree_status_is_ok(status)) {
+    const iree_hal_device_queue_spec_t* queue_spec =
+        iree_hal_device_spec_queues(device->device_spec);
+    iree_hal_queue_family_initialize((iree_hal_device_t*)device, /*ordinal=*/0,
+                                     &queue_spec->families[0], &device->queue_family);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_metal_builtins_initialize(mtl_device, &device->builtins);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_metal_slab_provider_create(mtl_device, device->residency_set, host_allocator,
+                                                 &device->memory_backend.slab_provider);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_shared_slab_provider_create(host_allocator,
+                                                  &device->memory_backend.mapping_provider);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_metal_queue_initialize(&device->queue_family, (iree_hal_device_t*)device,
+                                             mtl_device, device->residency_set, &device->builtins,
+                                             device->memory_backend.slab_provider, device->proactor,
+                                             host_allocator, &device->queue);
+    if (iree_status_is_ok(status)) {
+      device->queue_count = 1;
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_allocator_create_heap(host_allocator, &device->device_allocator);
+  }
+
+  if (iree_status_is_ok(status)) {
+    iree_hal_host_memory_backend_initialize(device->memory_backend.slab_provider,
+                                            device->memory_backend.mapping_provider,
+                                            device->memory_backend.notification,
+                                            (iree_hal_pool_epoch_query_t){
+                                                .fn = iree_hal_metal_device_query_pool_epoch,
+                                                .user_data = device,
+                                            },
+                                            device->event_sink, &device->memory_backend);
+    *out_device = (iree_hal_device_t*)device;
+  } else {
+    iree_hal_device_release((iree_hal_device_t*)device);
+  }
+  IREE_TRACE_ZONE_END(z0);
+  return status;
+}
+
+static void iree_hal_metal_device_destroy(iree_hal_device_t* base_device) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  iree_allocator_t host_allocator = device->host_allocator;
+  IREE_TRACE_ZONE_BEGIN(z0);
+
+  iree_hal_allocator_release(device->device_allocator);
+  iree_hal_metal_device_clear_topology_info(device);
+  if (device->queue_count != 0) {
+    iree_atomic_ref_count_abort_if_uses(&device->queue.base.resource.ref_count);
+    iree_hal_queue_release(&device->queue.base);
+    device->queue_count = 0;
+  }
+  iree_hal_slab_provider_release(device->memory_backend.mapping_provider);
+  iree_hal_slab_provider_release(device->memory_backend.slab_provider);
+  iree_hal_metal_builtins_deinitialize(&device->builtins);
+  iree_async_notification_release(device->memory_backend.notification);
+  iree_hal_channel_provider_release(device->channel_provider);
+  iree_hal_device_spec_release(device->device_spec);
+  [device->residency_set release];
+  [device->device release];
+  iree_async_proactor_pool_release(device->proactor_pool);
+  iree_allocator_free(host_allocator, device);
+
+  IREE_TRACE_ZONE_END(z0);
+}
+
+static iree_string_view_t iree_hal_metal_device_id(iree_hal_device_t* base_device) {
+  return iree_hal_metal_device_cast(base_device)->identifier;
+}
+
+static iree_allocator_t iree_hal_metal_device_host_allocator(iree_hal_device_t* base_device) {
+  return iree_hal_metal_device_cast(base_device)->host_allocator;
+}
+
+static iree_hal_allocator_t* iree_hal_metal_device_allocator(iree_hal_device_t* base_device) {
+  return iree_hal_metal_device_cast(base_device)->device_allocator;
+}
+
+static void iree_hal_metal_replace_channel_provider(iree_hal_device_t* base_device,
+                                                    iree_hal_channel_provider_t* new_provider) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  iree_hal_channel_provider_retain(new_provider);
+  iree_hal_channel_provider_release(device->channel_provider);
+  device->channel_provider = new_provider;
+}
+
+static iree_status_t iree_hal_metal_device_trim(iree_hal_device_t* base_device) {
+  return iree_ok_status();
+}
+
+static const iree_hal_device_spec_t* iree_hal_metal_device_spec(iree_hal_device_t* base_device) {
+  return iree_hal_metal_device_cast(base_device)->device_spec;
+}
+
+static const iree_hal_memory_backend_t* iree_hal_metal_device_memory_backend(
+    iree_hal_device_t* base_device) {
+  return &iree_hal_metal_device_cast(base_device)->memory_backend.base;
+}
+
+static const iree_hal_queue_family_t* iree_hal_metal_device_queue_family(
+    iree_hal_device_t* base_device, iree_hal_queue_family_ordinal_t family_ordinal) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  return family_ordinal == 0 ? &device->queue_family : NULL;
+}
+
+static iree_hal_queue_t* iree_hal_metal_device_queue(iree_hal_device_t* base_device,
+                                                     iree_hal_queue_family_ordinal_t family_ordinal,
+                                                     iree_hal_queue_ordinal_t queue_ordinal) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  if (family_ordinal != 0 || queue_ordinal >= device->queue_count) {
+    return NULL;
+  }
+  return &device->queue.base;
+}
+
+static iree_status_t iree_hal_metal_device_sample_observation(
+    iree_hal_device_t* base_device, iree_hal_device_observation_flags_t requested_flags,
+    iree_hal_device_observation_t* out_observation) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  if (iree_any_bit_set(requested_flags, IREE_HAL_DEVICE_OBSERVATION_FLAG_MEMORY)) {
+    IREE_RETURN_IF_ERROR(iree_hal_device_observation_populate_memory_total_from_spec(
+        device->device_spec, out_observation));
+  }
+  return iree_ok_status();
+}
+
+static const iree_hal_device_topology_info_t* iree_hal_metal_device_topology_info(
+    iree_hal_device_t* base_device) {
+  return &iree_hal_metal_device_cast(base_device)->topology_info;
+}
+
+static void iree_hal_metal_device_clear_topology_info(iree_hal_metal_device_t* device) {
+  if (device->queue.frontier_tracker) {
+    iree_async_frontier_tracker_retire_axis(device->queue.frontier_tracker, device->queue.axis,
+                                            iree_status_from_code(IREE_STATUS_CANCELLED));
+    iree_async_frontier_tracker_release(device->queue.frontier_tracker);
+    device->queue.frontier_tracker = NULL;
+    device->queue.axis = 0;
+  }
+  memset(&device->topology_info, 0, sizeof(device->topology_info));
+}
+
+static iree_status_t iree_hal_metal_device_refine_topology_edge(iree_hal_device_t* src_device,
+                                                                iree_hal_device_t* dst_device,
+                                                                iree_hal_topology_edge_t* edge) {
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_metal_device_assign_topology_info(
+    iree_hal_device_t* base_device, const iree_hal_device_topology_info_t* topology_info) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  if (!topology_info) {
+    iree_hal_metal_device_clear_topology_info(device);
+    return iree_ok_status();
+  }
+  iree_async_frontier_tracker_t* frontier_tracker = topology_info->frontier.tracker;
+  iree_async_axis_t axis = topology_info->frontier.base_axis;
+  IREE_RETURN_IF_ERROR(
+      iree_async_frontier_tracker_register_axis(frontier_tracker, axis, /*semaphore=*/NULL));
+  iree_hal_metal_device_clear_topology_info(device);
+  device->topology_info = *topology_info;
+  device->queue.frontier_tracker = frontier_tracker;
+  device->queue.axis = axis;
+  iree_async_frontier_tracker_retain(device->queue.frontier_tracker);
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_metal_device_create_channel(
+    iree_hal_device_t* base_device, iree_hal_queue_family_affinity_t queue_family_affinity,
+    iree_hal_channel_params_t params, iree_hal_channel_t** out_channel) {
+  return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                          "Metal devices do not support collective channels");
+}
+
+static iree_status_t iree_hal_metal_device_create_command_buffer(
+    iree_hal_device_t* base_device, const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, iree_hal_command_category_t command_categories,
+    iree_host_size_t binding_capacity, iree_hal_command_buffer_t** out_command_buffer) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  return iree_hal_metal_command_buffer_create(
+      iree_hal_metal_queue_block_pool(&device->queue), queue_family, mode, command_categories,
+      binding_capacity, device->host_allocator, out_command_buffer);
+}
+
+static iree_status_t iree_hal_metal_device_load_executable(
+    iree_hal_device_t* base_device, const iree_hal_queue_family_t* queue_family,
+    const iree_hal_executable_target_t* target,
+    const iree_hal_executable_load_params_t* load_params, iree_hal_executable_t** out_executable) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  if (IREE_UNLIKELY(!iree_string_view_equal(target->family,
+                                            IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY)) ||
+                    !iree_string_view_equal(target->target_key,
+                                            IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY)))) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "Metal executable target must be '%s:%s'",
+                            IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY,
+                            IREE_HAL_METAL_EXECUTABLE_TARGET_KEY);
+  }
+  return iree_hal_metal_executable_create(device->device, queue_family, load_params,
+                                          device->host_allocator, out_executable);
+}
+
+static iree_status_t iree_hal_metal_device_import_file(
+    iree_hal_device_t* base_device, iree_hal_pool_t* storage_pool,
+    iree_hal_queue_family_affinity_t queue_family_affinity, iree_hal_memory_access_t access,
+    iree_io_file_handle_t* handle, iree_hal_external_file_flags_t flags,
+    iree_hal_file_t** out_file) {
+  return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal devices do not support file import");
+}
+
+static iree_status_t iree_hal_metal_device_create_semaphore(
+    iree_hal_device_t* base_device, iree_hal_queue_family_affinity_t queue_family_affinity,
+    uint64_t initial_value, iree_hal_semaphore_flags_t flags,
+    iree_hal_semaphore_t** out_semaphore) {
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  return iree_hal_metal_semaphore_create(device->device, device->proactor, initial_value, flags,
+                                         device->host_allocator, out_semaphore);
+}
+
+static iree_hal_semaphore_compatibility_t iree_hal_metal_device_query_semaphore_compatibility(
+    iree_hal_device_t* base_device, iree_hal_semaphore_t* semaphore) {
+  return IREE_HAL_SEMAPHORE_COMPATIBILITY_ALL;
+}
+
+static iree_status_t iree_hal_metal_device_profiling_begin(
+    iree_hal_device_t* base_device, const iree_hal_device_profiling_options_t* options,
+    iree_hal_profile_session_id_t session_id) {
+  return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal device profiling is not implemented");
+}
+
+static iree_status_t iree_hal_metal_device_profiling_flush(iree_hal_device_t* base_device) {
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_metal_device_profiling_end(iree_hal_device_t* base_device) {
+  return iree_ok_status();
+}
+
+static const iree_hal_device_vtable_t iree_hal_metal_device_vtable = {
+    .destroy = iree_hal_metal_device_destroy,
+    .id = iree_hal_metal_device_id,
+    .host_allocator = iree_hal_metal_device_host_allocator,
+    .device_allocator = iree_hal_metal_device_allocator,
+    .replace_channel_provider = iree_hal_metal_replace_channel_provider,
+    .trim = iree_hal_metal_device_trim,
+    .device_spec = iree_hal_metal_device_spec,
+    .queue_family = iree_hal_metal_device_queue_family,
+    .queue = iree_hal_metal_device_queue,
+    .sample_observation = iree_hal_metal_device_sample_observation,
+    .topology_info = iree_hal_metal_device_topology_info,
+    .refine_topology_edge = iree_hal_metal_device_refine_topology_edge,
+    .assign_topology_info = iree_hal_metal_device_assign_topology_info,
+    .create_channel = iree_hal_metal_device_create_channel,
+    .create_command_buffer = iree_hal_metal_device_create_command_buffer,
+    .load_executable = iree_hal_metal_device_load_executable,
+    .import_file = iree_hal_metal_device_import_file,
+    .create_semaphore = iree_hal_metal_device_create_semaphore,
+    .query_semaphore_compatibility = iree_hal_metal_device_query_semaphore_compatibility,
+    .profiling_begin = iree_hal_metal_device_profiling_begin,
+    .profiling_flush = iree_hal_metal_device_profiling_flush,
+    .profiling_end = iree_hal_metal_device_profiling_end,
+    .memory_backend = iree_hal_metal_device_memory_backend,
+};

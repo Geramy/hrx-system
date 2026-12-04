@@ -26,6 +26,7 @@ AMD_ENGINES = ("amd-gpu", "amd-xdna")
 DRIVER_DEFINES = {
     "IREE_HAL_DRIVER_TASK": "task",
     "IREE_HAL_DRIVER_VULKAN": "vulkan",
+    "IREE_HAL_DRIVER_METAL": "metal",
     "IREE_HAL_DRIVER_WEBGPU": "webgpu",
     "IREE_HAL_DRIVER_AMD": "amd",
     "IREE_HAL_DRIVER_AMD_GPU": "amd-gpu",

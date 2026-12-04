@@ -1,0 +1,540 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "iree/hal/driver/metal/recording.h"
+
+#include <inttypes.h>
+#include <string.h>
+
+#include "iree/hal/driver/metal/executable.h"
+#include "iree/hal/driver/metal/slab_provider.h"
+
+// Layout of the hidden root block at the start of buffer(0); matches
+// iree_hal_vulkan_bda_dispatch_root_v1_t.
+typedef struct iree_hal_metal_bda_root_v1_t {
+  uint64_t binding_table_address;
+  uint64_t constants_address;
+  uint32_t binding_base;
+  uint32_t constant_base;
+  uint32_t flags;
+  uint32_t reserved0;
+} iree_hal_metal_bda_root_v1_t;
+static_assert(sizeof(iree_hal_metal_bda_root_v1_t) == IREE_HAL_METAL_BDA_ROOT_BYTE_LENGTH,
+              "BDA root layout");
+
+// Largest push block accepted by setBytes:length:atIndex:.
+#define IREE_HAL_METAL_MAX_PUSH_BLOCK_LENGTH 4096
+
+typedef enum iree_hal_metal_command_type_e {
+  IREE_HAL_METAL_COMMAND_FILL = 0,
+  IREE_HAL_METAL_COMMAND_UPDATE,
+  IREE_HAL_METAL_COMMAND_COPY,
+  IREE_HAL_METAL_COMMAND_DISPATCH,
+} iree_hal_metal_command_type_t;
+
+struct iree_hal_metal_command_t {
+  iree_hal_metal_command_t* next;
+  iree_hal_metal_command_type_t type;
+  // Orders this command after every prior command in the recording.
+  bool barrier_before;
+  union {
+    struct {
+      iree_hal_buffer_ref_t target_ref;
+      iree_hal_fill_region_t region;
+      uint32_t pattern;
+      uint32_t pattern_length;
+    } fill;
+    struct {
+      iree_hal_buffer_ref_t target_ref;
+      // Region with packed source strides over |data|.
+      iree_hal_transfer_region_t region;
+      const uint8_t* data;
+      iree_host_size_t length;
+      iree_host_size_t staging_offset;
+    } update;
+    struct {
+      iree_hal_buffer_ref_t source_ref;
+      iree_hal_buffer_ref_t target_ref;
+      iree_hal_transfer_region_t region;
+    } copy;
+    struct {
+      const iree_hal_metal_pipeline_t* pipeline;
+      uint32_t workgroup_size[3];
+      uint32_t workgroup_count[3];
+      iree_hal_buffer_ref_t workgroup_count_ref;
+      iree_hal_dispatch_flags_t flags;
+      const uint8_t* constants;
+      uint32_t constants_length;
+      const iree_hal_buffer_ref_t* bindings;
+      uint32_t binding_count;
+      iree_host_size_t staging_offset;
+    } dispatch;
+  };
+};
+
+iree_status_t iree_hal_metal_recording_initialize(iree_arena_block_pool_t* block_pool,
+                                                  bool retain_resources,
+                                                  iree_hal_metal_recording_t* out_recording) {
+  memset(out_recording, 0, sizeof(*out_recording));
+  iree_arena_initialize(block_pool, &out_recording->arena);
+  if (retain_resources) {
+    iree_status_t status = iree_hal_resource_set_allocate(block_pool, &out_recording->resource_set);
+    if (!iree_status_is_ok(status)) {
+      iree_arena_deinitialize(&out_recording->arena);
+      return status;
+    }
+  }
+  return iree_ok_status();
+}
+
+void iree_hal_metal_recording_deinitialize(iree_hal_metal_recording_t* recording) {
+  if (recording->resource_set) {
+    iree_hal_resource_set_free(recording->resource_set);
+    recording->resource_set = NULL;
+  }
+  iree_arena_deinitialize(&recording->arena);
+  recording->head = recording->tail = NULL;
+  recording->command_count = 0;
+  recording->staging_length = 0;
+}
+
+iree_status_t iree_hal_metal_recording_reset(iree_hal_metal_recording_t* recording) {
+  iree_arena_reset(&recording->arena);
+  recording->head = recording->tail = NULL;
+  recording->command_count = 0;
+  recording->staging_length = 0;
+  recording->pending_barrier = false;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_metal_recording_retain(iree_hal_metal_recording_t* recording,
+                                                     const void* resource) {
+  if (!recording->resource_set || !resource) {
+    return iree_ok_status();
+  }
+  return iree_hal_resource_set_insert(recording->resource_set, 1, &resource);
+}
+
+static iree_status_t iree_hal_metal_recording_append(iree_hal_metal_recording_t* recording,
+                                                     iree_hal_metal_command_type_t type,
+                                                     iree_hal_metal_command_t** out_command) {
+  iree_hal_metal_command_t* command = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate(&recording->arena, sizeof(*command), (void**)&command));
+  memset(command, 0, sizeof(*command));
+  command->type = type;
+  command->barrier_before = recording->pending_barrier;
+  recording->pending_barrier = false;
+  if (recording->tail) {
+    recording->tail->next = command;
+  } else {
+    recording->head = command;
+  }
+  recording->tail = command;
+  ++recording->command_count;
+  *out_command = command;
+  return iree_ok_status();
+}
+
+static iree_host_size_t iree_hal_metal_recording_reserve_staging(
+    iree_hal_metal_recording_t* recording, iree_host_size_t length, iree_host_size_t alignment) {
+  const iree_host_size_t offset = iree_host_align(recording->staging_length, alignment);
+  recording->staging_length = offset + length;
+  return offset;
+}
+
+void iree_hal_metal_recording_barrier(iree_hal_metal_recording_t* recording) {
+  if (recording->command_count) {
+    recording->pending_barrier = true;
+  }
+}
+
+iree_status_t iree_hal_metal_recording_fill(iree_hal_metal_recording_t* recording,
+                                            iree_hal_buffer_ref_t target_ref, const void* pattern,
+                                            iree_host_size_t pattern_length,
+                                            const iree_hal_fill_region_t* region) {
+  if (pattern_length != 1 && pattern_length != 2 && pattern_length != 4) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "fill pattern length %" PRIhsz " must be 1, 2, or 4 bytes",
+                            pattern_length);
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_retain(recording, target_ref.buffer));
+  iree_hal_metal_command_t* command = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_metal_recording_append(recording, IREE_HAL_METAL_COMMAND_FILL, &command));
+  command->fill.target_ref = target_ref;
+  command->fill.region = *region;
+  command->fill.pattern = iree_hal_metal_replicate_pattern(pattern, pattern_length);
+  command->fill.pattern_length = (uint32_t)pattern_length;
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_metal_recording_update(iree_hal_metal_recording_t* recording,
+                                              const void* source_buffer,
+                                              iree_host_size_t source_offset,
+                                              iree_hal_buffer_ref_t target_ref,
+                                              const iree_hal_transfer_region_t* region) {
+  const uint64_t length = iree_hal_transfer_region_length(region);
+  if (length > IREE_HOST_SIZE_MAX) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "update length exceeds the host address space");
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_retain(recording, target_ref.buffer));
+  uint8_t* data = NULL;
+  if (length) {
+    IREE_RETURN_IF_ERROR(
+        iree_arena_allocate(&recording->arena, (iree_host_size_t)length, (void**)&data));
+    iree_hal_transfer_gather_host((const uint8_t*)source_buffer + source_offset, region, 0,
+                                  (iree_host_size_t)length, data);
+  }
+  iree_hal_metal_command_t* command = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_metal_recording_append(recording, IREE_HAL_METAL_COMMAND_UPDATE, &command));
+  command->update.target_ref = target_ref;
+  command->update.region = *region;
+  command->update.region.source_strides.row_stride = region->row_length;
+  command->update.region.source_strides.slice_stride = region->row_length * region->row_count;
+  command->update.data = data;
+  command->update.length = (iree_host_size_t)length;
+  command->update.staging_offset =
+      iree_hal_metal_recording_reserve_staging(recording, (iree_host_size_t)length, 16);
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_metal_recording_copy(iree_hal_metal_recording_t* recording,
+                                            iree_hal_buffer_ref_t source_ref,
+                                            iree_hal_buffer_ref_t target_ref,
+                                            const iree_hal_transfer_region_t* region) {
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_retain(recording, source_ref.buffer));
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_retain(recording, target_ref.buffer));
+  iree_hal_metal_command_t* command = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_metal_recording_append(recording, IREE_HAL_METAL_COMMAND_COPY, &command));
+  command->copy.source_ref = source_ref;
+  command->copy.target_ref = target_ref;
+  command->copy.region = *region;
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_metal_validate_dispatch(const iree_hal_dispatch_config_t* config,
+                                               iree_hal_dispatch_flags_t flags) {
+  if (iree_hal_dispatch_uses_indirect_arguments(flags) ||
+      iree_any_bit_set(flags, IREE_HAL_DISPATCH_FLAG_CUSTOM_DIRECT_ARGUMENTS)) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "Metal dispatch custom dispatch arguments are unsupported");
+  }
+  if (iree_any_bit_set(flags, IREE_HAL_DISPATCH_FLAG_COOPERATIVE)) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal cooperative dispatch is unsupported");
+  }
+  if (iree_any_bit_set(flags, IREE_HAL_DISPATCH_FLAG_EXACT_WORKITEM_COUNT)) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "Metal exact work-item dispatch is unsupported");
+  }
+  if (config->dynamic_workgroup_local_memory != 0) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "Metal dispatch dynamic workgroup local memory is unsupported");
+  }
+  const iree_hal_dispatch_flags_t indirect_parameter_flags =
+      flags & (IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_PARAMETERS |
+               IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_PARAMETERS);
+  if (indirect_parameter_flags == (IREE_HAL_DISPATCH_FLAG_DYNAMIC_INDIRECT_PARAMETERS |
+                                   IREE_HAL_DISPATCH_FLAG_STATIC_INDIRECT_PARAMETERS)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "Metal dispatch cannot use both static and dynamic indirect workgroup "
+                            "parameters");
+  }
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_metal_recording_dispatch(iree_hal_metal_recording_t* recording,
+                                                iree_hal_executable_t* executable,
+                                                iree_hal_executable_function_t function,
+                                                const iree_hal_dispatch_config_t* config,
+                                                iree_const_byte_span_t constants,
+                                                iree_hal_buffer_ref_list_t bindings,
+                                                iree_hal_dispatch_flags_t flags) {
+  IREE_RETURN_IF_ERROR(iree_hal_metal_validate_dispatch(config, flags));
+  if (!iree_hal_metal_executable_isa(executable)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "executable was not created by the Metal driver");
+  }
+  if (iree_hal_dispatch_is_statically_empty(*config, flags)) {
+    return iree_ok_status();
+  }
+  const iree_hal_metal_pipeline_t* pipeline = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_metal_executable_lookup_pipeline(executable, function, &pipeline));
+  const iree_hal_metal_export_metadata_t* metadata = pipeline->metadata;
+
+  if (constants.data_length != metadata->constant_byte_length) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "Metal export '%.*s' expects %u constant bytes but %" PRIhsz
+                            " were provided",
+                            (int)metadata->name.size, metadata->name.data,
+                            metadata->constant_byte_length, constants.data_length);
+  }
+  if (pipeline->push_block_length > IREE_HAL_METAL_MAX_PUSH_BLOCK_LENGTH) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "Metal export '%.*s' push block of %u bytes exceeds %u",
+                            (int)metadata->name.size, metadata->name.data,
+                            pipeline->push_block_length, IREE_HAL_METAL_MAX_PUSH_BLOCK_LENGTH);
+  }
+  uint32_t binding_count = (uint32_t)bindings.count;
+  if (metadata->binding_count_known) {
+    if (bindings.count < metadata->binding_count) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "Metal export '%.*s' requires %u bindings but %" PRIhsz " were provided",
+          (int)metadata->name.size, metadata->name.data, metadata->binding_count, bindings.count);
+    }
+    binding_count = metadata->binding_count;
+  }
+
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_retain(recording, executable));
+  for (uint32_t i = 0; i < binding_count; ++i) {
+    IREE_RETURN_IF_ERROR(iree_hal_metal_recording_retain(recording, bindings.values[i].buffer));
+  }
+  IREE_RETURN_IF_ERROR(
+      iree_hal_metal_recording_retain(recording, config->workgroup_count_ref.buffer));
+
+  uint8_t* constants_copy = NULL;
+  if (constants.data_length) {
+    IREE_RETURN_IF_ERROR(
+        iree_arena_allocate(&recording->arena, constants.data_length, (void**)&constants_copy));
+    memcpy(constants_copy, constants.data, constants.data_length);
+  }
+  iree_hal_buffer_ref_t* bindings_copy = NULL;
+  if (binding_count) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(&recording->arena, binding_count,
+                                                   sizeof(*bindings_copy), (void**)&bindings_copy));
+    memcpy(bindings_copy, bindings.values, binding_count * sizeof(*bindings_copy));
+  }
+
+  iree_hal_metal_command_t* command = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_metal_recording_append(recording, IREE_HAL_METAL_COMMAND_DISPATCH, &command));
+  command->dispatch.pipeline = pipeline;
+  const bool has_workgroup_size =
+      config->workgroup_size[0] || config->workgroup_size[1] || config->workgroup_size[2];
+  for (int i = 0; i < 3; ++i) {
+    command->dispatch.workgroup_size[i] =
+        has_workgroup_size ? config->workgroup_size[i] : metadata->workgroup_size[i];
+    command->dispatch.workgroup_count[i] = config->workgroup_count[i];
+  }
+  command->dispatch.workgroup_count_ref = config->workgroup_count_ref;
+  command->dispatch.flags = flags;
+  command->dispatch.constants = constants_copy;
+  command->dispatch.constants_length = (uint32_t)constants.data_length;
+  command->dispatch.bindings = bindings_copy;
+  command->dispatch.binding_count = binding_count;
+  command->dispatch.staging_offset = iree_hal_metal_recording_reserve_staging(
+      recording, binding_count * sizeof(uint64_t), sizeof(uint64_t));
+  return iree_ok_status();
+}
+
+//===----------------------------------------------------------------------===//
+// Replay
+//===----------------------------------------------------------------------===//
+
+typedef struct iree_hal_metal_resolved_ref_t {
+  id<MTLBuffer> buffer;
+  uint64_t offset;
+  uint64_t length;
+  uint64_t address;
+} iree_hal_metal_resolved_ref_t;
+
+static iree_status_t iree_hal_metal_resolve_ref(const iree_hal_metal_resolver_t* resolver,
+                                                iree_hal_buffer_ref_t ref,
+                                                iree_hal_metal_resolved_ref_t* out_ref) {
+  iree_hal_buffer_t* buffer = ref.buffer;
+  iree_device_size_t offset = ref.offset;
+  iree_device_size_t length = ref.length;
+  if (!buffer) {
+    if (ref.buffer_slot >= resolver->binding_table.count) {
+      return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "binding slot %u exceeds binding table size %" PRIhsz,
+                              (uint32_t)ref.buffer_slot, resolver->binding_table.count);
+    }
+    const iree_hal_buffer_binding_t* binding = &resolver->binding_table.bindings[ref.buffer_slot];
+    if (!binding->buffer) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "binding slot %u has no buffer",
+                              (uint32_t)ref.buffer_slot);
+    }
+    buffer = binding->buffer;
+    offset = binding->offset + ref.offset;
+    if (ref.length == IREE_HAL_WHOLE_BUFFER && binding->length != IREE_HAL_WHOLE_BUFFER) {
+      if (ref.offset > binding->length) {
+        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "reference offset exceeds binding length");
+      }
+      length = binding->length - ref.offset;
+    }
+  }
+  iree_byte_span_t span = iree_byte_span_empty();
+  IREE_RETURN_IF_ERROR(iree_hal_buffer_native_host_span(buffer, offset, length, &span));
+  IREE_RETURN_IF_ERROR(iree_hal_metal_slab_provider_resolve(
+      resolver->slab_provider, span.data, span.data_length, &out_ref->buffer, &out_ref->offset));
+  out_ref->length = span.data_length;
+  out_ref->address = out_ref->buffer.gpuAddress + out_ref->offset;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_metal_encode_dispatch(const iree_hal_metal_command_t* command,
+                                                    const iree_hal_metal_resolver_t* resolver,
+                                                    id<MTLComputeCommandEncoder> encoder,
+                                                    id<MTLBuffer> staging,
+                                                    uint64_t staging_offset) {
+  const iree_hal_metal_pipeline_t* pipeline = command->dispatch.pipeline;
+  const iree_hal_metal_export_metadata_t* metadata = pipeline->metadata;
+
+  // Publish the binding table: one GPU address per binding.
+  const uint64_t table_offset = staging_offset + command->dispatch.staging_offset;
+  uint64_t* table = (uint64_t*)((uint8_t*)staging.contents + table_offset);
+  for (uint32_t i = 0; i < command->dispatch.binding_count; ++i) {
+    iree_hal_metal_resolved_ref_t resolved;
+    IREE_RETURN_IF_ERROR(
+        iree_hal_metal_resolve_ref(resolver, command->dispatch.bindings[i], &resolved));
+    if (i < metadata->binding_requirement_count) {
+      const iree_hal_metal_bda_binding_requirement_t* requirement =
+          &metadata->binding_requirements[i];
+      if ((resolved.address % requirement->minimum_alignment) != 0 ||
+          resolved.length < requirement->minimum_length) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "binding %u of export '%.*s' violates its alignment %u / minimum "
+                                "length %" PRIu64 " requirement",
+                                i, (int)metadata->name.size, metadata->name.data,
+                                requirement->minimum_alignment, requirement->minimum_length);
+      }
+    }
+    table[i] = resolved.address;
+  }
+
+  uint8_t push_block[IREE_HAL_METAL_MAX_PUSH_BLOCK_LENGTH];
+  memset(push_block, 0, pipeline->push_block_length);
+  const iree_hal_metal_bda_root_v1_t root = {
+      .binding_table_address =
+          command->dispatch.binding_count ? staging.gpuAddress + table_offset : 0,
+  };
+  memcpy(push_block + metadata->root_offset, &root, sizeof(root));
+  if (command->dispatch.constants_length) {
+    memcpy(push_block + metadata->constant_offset, command->dispatch.constants,
+           command->dispatch.constants_length);
+  }
+
+  [encoder setComputePipelineState:pipeline->pipeline_state];
+  [encoder setBytes:push_block length:pipeline->push_block_length atIndex:0];
+  const MTLSize threads_per_group =
+      MTLSizeMake(command->dispatch.workgroup_size[0], command->dispatch.workgroup_size[1],
+                  command->dispatch.workgroup_size[2]);
+  if (iree_hal_dispatch_uses_indirect_parameters(command->dispatch.flags)) {
+    iree_hal_buffer_ref_t count_ref = command->dispatch.workgroup_count_ref;
+    if (count_ref.length == IREE_HAL_WHOLE_BUFFER) {
+      count_ref.length = sizeof(uint32_t) * 3;
+    }
+    iree_hal_metal_resolved_ref_t resolved;
+    IREE_RETURN_IF_ERROR(iree_hal_metal_resolve_ref(resolver, count_ref, &resolved));
+    [encoder dispatchThreadgroupsWithIndirectBuffer:resolved.buffer
+                               indirectBufferOffset:(NSUInteger)resolved.offset
+                              threadsPerThreadgroup:threads_per_group];
+  } else {
+    [encoder dispatchThreadgroups:MTLSizeMake(command->dispatch.workgroup_count[0],
+                                              command->dispatch.workgroup_count[1],
+                                              command->dispatch.workgroup_count[2])
+            threadsPerThreadgroup:threads_per_group];
+  }
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_metal_recording_encode(const iree_hal_metal_recording_t* recording,
+                                              const iree_hal_metal_resolver_t* resolver,
+                                              const iree_hal_metal_builtins_t* builtins,
+                                              id<MTLComputeCommandEncoder> encoder,
+                                              id<MTLBuffer> staging, uint64_t staging_offset) {
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    if (command->barrier_before) {
+      [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+    switch (command->type) {
+      case IREE_HAL_METAL_COMMAND_FILL: {
+        iree_hal_metal_resolved_ref_t target;
+        IREE_RETURN_IF_ERROR(
+            iree_hal_metal_resolve_ref(resolver, command->fill.target_ref, &target));
+        iree_hal_fill_region_t region = command->fill.region;
+        if (region.row_length == IREE_HAL_WHOLE_BUFFER) {
+          region.row_length = target.length;
+          region.row_count = 1;
+          region.slice_count = 1;
+        }
+        if (!iree_hal_transfer_range_fits(0, region.row_length, region.row_count,
+                                          region.slice_count, &region.target_strides,
+                                          target.length)) {
+          return iree_make_status(IREE_STATUS_OUT_OF_RANGE, "fill region exceeds its target range");
+        }
+        iree_hal_metal_builtins_encode_fill(builtins, encoder, target.address, &region,
+                                            command->fill.pattern, command->fill.pattern_length);
+        break;
+      }
+      case IREE_HAL_METAL_COMMAND_UPDATE: {
+        if (!command->update.length) {
+          break;
+        }
+        iree_hal_metal_resolved_ref_t target;
+        IREE_RETURN_IF_ERROR(
+            iree_hal_metal_resolve_ref(resolver, command->update.target_ref, &target));
+        if (!iree_hal_transfer_range_fits(0, command->update.region.row_length,
+                                          command->update.region.row_count,
+                                          command->update.region.slice_count,
+                                          &command->update.region.target_strides, target.length)) {
+          return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                  "update region exceeds its target range");
+        }
+        const uint64_t data_offset = staging_offset + command->update.staging_offset;
+        memcpy((uint8_t*)staging.contents + data_offset, command->update.data,
+               command->update.length);
+        iree_hal_metal_builtins_encode_copy(builtins, encoder, staging.gpuAddress + data_offset,
+                                            target.address, &command->update.region);
+        break;
+      }
+      case IREE_HAL_METAL_COMMAND_COPY: {
+        iree_hal_metal_resolved_ref_t source;
+        iree_hal_metal_resolved_ref_t target;
+        IREE_RETURN_IF_ERROR(
+            iree_hal_metal_resolve_ref(resolver, command->copy.source_ref, &source));
+        IREE_RETURN_IF_ERROR(
+            iree_hal_metal_resolve_ref(resolver, command->copy.target_ref, &target));
+        iree_hal_transfer_region_t region = command->copy.region;
+        if (region.row_length == IREE_HAL_WHOLE_BUFFER) {
+          if (source.length != target.length) {
+            return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                    "recorded copy remaining ranges differ");
+          }
+          region.row_length = target.length;
+          region.row_count = 1;
+          region.slice_count = 1;
+          region.source_strides = (iree_hal_transfer_strides_t){target.length, target.length};
+          region.target_strides = region.source_strides;
+        }
+        if (!iree_hal_transfer_range_fits(0, region.row_length, region.row_count,
+                                          region.slice_count, &region.source_strides,
+                                          source.length) ||
+            !iree_hal_transfer_range_fits(0, region.row_length, region.row_count,
+                                          region.slice_count, &region.target_strides,
+                                          target.length)) {
+          return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                  "copy region exceeds its buffer ranges");
+        }
+        iree_hal_metal_builtins_encode_copy(builtins, encoder, source.address, target.address,
+                                            &region);
+        break;
+      }
+      case IREE_HAL_METAL_COMMAND_DISPATCH: {
+        IREE_RETURN_IF_ERROR(
+            iree_hal_metal_encode_dispatch(command, resolver, encoder, staging, staging_offset));
+        break;
+      }
+    }
+  }
+  return iree_ok_status();
+}
