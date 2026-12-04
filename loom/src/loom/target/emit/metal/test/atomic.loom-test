@@ -18,7 +18,7 @@ func.def target(@workgroup_mixed_alias_target) @workgroup_mixed_alias_atomics(%v
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[workgroup_mixed_alias_atomics].workgroup_size=1,1,1
 iree.metal.bda.v1[workgroup_mixed_alias_atomics].subgroup_size=32
 iree.metal.bda.v1[workgroup_mixed_alias_atomics].root=0,32
@@ -79,7 +79,7 @@ func.def target(@workgroup_native_float_target) @workgroup_native_float_atomics(
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[workgroup_native_float_atomics].workgroup_size=1,1,1
 iree.metal.bda.v1[workgroup_native_float_atomics].subgroup_size=32
 iree.metal.bda.v1[workgroup_native_float_atomics].root=0,32
@@ -137,7 +137,7 @@ func.def target(@workgroup_float_target) @workgroup_float_fallback(%value: f32) 
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[workgroup_float_fallback].workgroup_size=1,1,1
 iree.metal.bda.v1[workgroup_float_fallback].subgroup_size=32
 iree.metal.bda.v1[workgroup_float_fallback].root=0,32
@@ -179,3 +179,4 @@ kernel void workgroup_float_fallback(
   float v11 = as_type<float>(v10);
   return;
 }
+

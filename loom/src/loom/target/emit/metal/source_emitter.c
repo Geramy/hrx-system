@@ -36,6 +36,10 @@
 static const char kLoomMetalPrelude[] =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
+    // MSL contracts a*b+c by default, even in safe math mode. Operations whose
+    // packets permit contraction opt back in through loom_contract_* helpers,
+    // which fuse only when both the product and the sum allow it.
+    "#pragma METAL fp contract(off)\n"
     "#pragma clang diagnostic ignored \"-Wunused-function\"\n"
     "#pragma clang diagnostic ignored \"-Wunused-variable\"\n"
     "#pragma clang diagnostic ignored \"-Wunused-but-set-variable\"\n"
@@ -172,6 +176,18 @@ static const char kLoomMetalPrelude[] =
     "template <typename T>\n"
     "static inline T loom_fadd(T a, T b) {\n"
     "  return a + b;\n"
+    "}\n"
+    "template <typename A, typename B>\n"
+    "static inline auto loom_contract_add(A a, B b) {\n"
+    "  _Pragma(\"clang fp contract(fast)\") return a + b;\n"
+    "}\n"
+    "template <typename A, typename B>\n"
+    "static inline auto loom_contract_sub(A a, B b) {\n"
+    "  _Pragma(\"clang fp contract(fast)\") return a - b;\n"
+    "}\n"
+    "template <typename A, typename B>\n"
+    "static inline auto loom_contract_mul(A a, B b) {\n"
+    "  _Pragma(\"clang fp contract(fast)\") return a * b;\n"
     "}\n"
     "template <typename T>\n"
     "static inline T loom_fminimum(T a, T b) {\n"
@@ -596,6 +612,31 @@ static int64_t loom_metal_packet_immediate(
   return loom_metal_packet_attrs(packet).entries[0].value.i64;
 }
 
+// Mirrors the SPIR-V emitter's NoContraction decision for the same packet.
+static bool loom_metal_packet_allows_contraction(
+    const loom_metal_function_state_t* state,
+    const loom_low_descriptor_packet_t* packet,
+    const loom_spirv_packet_row_t* row) {
+  if (iree_any_bit_set(row->flags, LOOM_SPIRV_PACKET_FLAG_FP_FAST_MATH_NONE)) {
+    return false;
+  }
+  if (!iree_any_bit_set(row->flags, LOOM_SPIRV_PACKET_FLAG_NO_CONTRACTION)) {
+    return true;
+  }
+  if (!iree_any_bit_set(row->flags,
+                        LOOM_SPIRV_PACKET_FLAG_CONTRACTION_CONTROLLED)) {
+    return false;
+  }
+  const loom_named_attr_slice_t attrs = loom_metal_packet_attrs(packet);
+  if (attrs.count != 0) {
+    return attrs.entries[0].value.i64 != 0;
+  }
+  const loom_low_descriptor_set_t* descriptor_set = state->plan->descriptor_set;
+  const loom_low_descriptor_layout_t* layout =
+      loom_low_descriptor_layout(descriptor_set, packet->descriptor);
+  return descriptor_set->immediates[layout->immediate_start].default_value != 0;
+}
+
 static loom_value_id_t loom_metal_packet_result(
     const loom_low_descriptor_packet_t* packet) {
   return loom_op_const_results(packet->op)[0];
@@ -774,10 +815,30 @@ static iree_status_t loom_metal_emit_binary_lhs_type(
       op = "|";
     }
   }
+  const char* contract_call = NULL;
+  if (loom_metal_packet_allows_contraction(state, packet, row)) {
+    switch (row->opcode) {
+      case LOOM_SPIRV_OP_F_ADD:
+        contract_call = "loom_contract_add";
+        break;
+      case LOOM_SPIRV_OP_F_SUB:
+        contract_call = "loom_contract_sub";
+        break;
+      case LOOM_SPIRV_OP_F_MUL:
+      case LOOM_SPIRV_OP_VECTOR_TIMES_SCALAR:
+        contract_call = "loom_contract_mul";
+        break;
+      default:
+        break;
+    }
+  }
   IREE_RETURN_IF_ERROR(loom_metal_begin_value(
       state, loom_metal_packet_result(packet), type, NULL));
   if (fmod_call) {
     LOOM_METAL_APPEND(state, "fmod(v%u, v%u)", ops[0].id, ops[1].id);
+  } else if (contract_call) {
+    LOOM_METAL_APPEND(state, "%s(v%u, v%u)", contract_call, ops[0].id,
+                      ops[1].id);
   } else {
     IREE_RETURN_IF_ERROR(loom_metal_emit_binary_expression(
         state, type, ops[0], lhs_cast, op, ops[1], rhs_cast));
@@ -3246,7 +3307,7 @@ static iree_status_t loom_metal_emit_program(
   }
   if (iree_status_is_ok(status) && module_state.accepted) {
     status = iree_string_builder_append_cstring(
-        out_text, "// loom.metal.v1 language=3.2 math=relaxed\n");
+        out_text, "// loom.metal.v1 language=3.2 math=safe\n");
     if (iree_status_is_ok(status)) {
       status = iree_string_builder_append_string(
           out_text, iree_string_builder_view(&module_state.metadata));

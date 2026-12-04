@@ -17,7 +17,7 @@ kernel.def @subgroup_reductions() {
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[subgroup_reductions].workgroup_size=32,1,1
 iree.metal.bda.v1[subgroup_reductions].subgroup_size=32
 iree.metal.bda.v1[subgroup_reductions].root=0,32

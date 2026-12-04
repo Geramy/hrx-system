@@ -19,7 +19,7 @@ kernel.def export("copy_i32") @copy_i32() {
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[copy_i32].workgroup_size=4,1,1
 iree.metal.bda.v1[copy_i32].subgroup_size=32
 iree.metal.bda.v1[copy_i32].root=0,32

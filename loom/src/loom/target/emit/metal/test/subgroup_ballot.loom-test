@@ -16,7 +16,7 @@ kernel.def @subgroup_ballot_i64() {
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[subgroup_ballot_i64].workgroup_size=32,1,1
 iree.metal.bda.v1[subgroup_ballot_i64].subgroup_size=32
 iree.metal.bda.v1[subgroup_ballot_i64].root=0,32

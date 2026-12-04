@@ -21,7 +21,7 @@ kernel.def @subgroup_predicates() {
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[subgroup_predicates].workgroup_size=32,1,1
 iree.metal.bda.v1[subgroup_predicates].subgroup_size=32
 iree.metal.bda.v1[subgroup_predicates].root=0,32

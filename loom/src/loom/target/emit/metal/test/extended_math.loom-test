@@ -16,7 +16,7 @@ low.func.def target<spirv.logical.core>(@target) abi(shader_entry_point) @spirv_
 }
 
 // ----
-loom.metal.v1 language=3.2 math=relaxed
+loom.metal.v1 language=3.2 math=safe
 iree.metal.bda.v1[spirv_extended_math].workgroup_size=1,1,1
 iree.metal.bda.v1[spirv_extended_math].subgroup_size=32
 iree.metal.bda.v1[spirv_extended_math].root=0,32
