@@ -89,10 +89,10 @@ _LOGIC_ELEMENTS = ("i1", *_INTEGER_ELEMENTS)
 _FLOAT_ELEMENTS = ("f16", "bf16", "f32")
 _MEMORY_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
 
-# Metal vector types have one to four lanes, matching the metal.value register
-# carrier in lower/registry.c. Wider values stay in shared vector legalization,
-# which splits them into native packets before target-low lowering.
-_MAXIMUM_VECTOR_LANES = 4
+# AIR is LLVM IR: the Apple backend legalizes 8- and 16-lane vectors, so the
+# metal.value register carrier (lower/registry.c) holds up to 16 lanes. This
+# keeps wide matrix fragment payloads and their facts intact as vectors.
+_MAXIMUM_VECTOR_LANES = 16
 
 _I1 = Scalar("i1")
 _I32 = Scalar("i32")
@@ -1001,7 +1001,7 @@ def _access_rule(
     )
 
 
-_VECTOR_ACCESS_LANES = (2, 3, 4)
+_VECTOR_ACCESS_LANES = (2, 3, 4, 8, 16)
 
 # simdgroup_matrix element types and the per-lane share of one 8x8 tile.
 _SIMDGROUP_MATRIX_ELEMENTS = ("f16", "f32")

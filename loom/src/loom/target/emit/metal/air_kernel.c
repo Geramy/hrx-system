@@ -2227,7 +2227,9 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_shuffle_valid(state, packet,
                                                LOOM_METAL_AIR_SHUFFLE_DOWN);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BROADCAST:
-      return loom_metal_air_emit_simd_lane(state, packet, "broadcast");
+      // The source lane may differ per lane; simd_broadcast requires a
+      // SIMD-group-uniform lane, simd_shuffle does not.
+      return loom_metal_air_emit_simd_lane(state, packet, "shuffle");
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BROADCAST_FIRST:
       return loom_metal_air_emit_simd(state, packet, "broadcast_first", true);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BALLOT:

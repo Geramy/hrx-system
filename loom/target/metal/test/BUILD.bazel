@@ -40,3 +40,31 @@ loom_test(
     benchmark_smoke = False,
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
+
+loom_test(
+    name = "subgroup_broadcast_tests",
+    srcs = ["subgroup_broadcast.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
+    name = "vector_interleave_tests",
+    srcs = ["vector_interleave.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
+    name = "wave32_fragment_tests",
+    srcs = ["wave32_fragment.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
+    name = "wide_vector_tests",
+    srcs = ["wide_vector.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)

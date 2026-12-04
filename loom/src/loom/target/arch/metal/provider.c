@@ -10,6 +10,7 @@
 #include "loom/ops/vector/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/descriptors/low_registry.h"
+#include "loom/target/arch/metal/fragment_legalization.h"
 #include "loom/target/arch/metal/low_verify.h"
 #include "loom/target/arch/metal/lower/lower.h"
 #include "loom/target/arch/metal/math_policy.h"
@@ -135,9 +136,9 @@ static loom_target_call_policy_t loom_metal_select_call_policy(
   return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
 }
 
-// AIR has no lane-permutation descriptor. Slices and concats project into
-// retained packets where the shared shape rewrite can; the rest become lane
-// extracts and vector construction once legalization is final.
+// AIR has no lane-permutation descriptor. Slices, concats and permutations
+// project into retained packets where the shared shape rewrite can; the rest
+// become lane extracts and vector construction once legalization is final.
 static iree_status_t loom_metal_legalize_vector_structure(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
@@ -174,6 +175,34 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_CONCAT,
         .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_TRANSPOSE,
+        .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_SHUFFLE,
+        .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_INTERLEAVE,
+        .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_DEINTERLEAVE,
+        .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_FRAGMENT,
+        .legalize = loom_metal_legalize_wave32_fragment_memory,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_FRAGMENT_LOAD,
+        .legalize = loom_metal_legalize_wave32_fragment_memory,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_FRAGMENT_STORE,
+        .legalize = loom_metal_legalize_wave32_fragment_memory,
     },
 };
 

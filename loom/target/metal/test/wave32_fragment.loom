@@ -1,0 +1,134 @@
+// 16x16x16 vector.mma fragments in the wave32 layout (lane L holds lhs row
+// L%16 and rhs column L%16 over K; result element e at row 2*e + L/16, column
+// L%16), built from lane-dependent vector loads and from fragment memory ops.
+kernel.def @mma16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %lr = index.rem %lane, %c16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x16xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<16x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %a = vector.load %xv[%lr, %c0] : view<16x16xf16> -> vector<16xf16>
+  %af = vector.fragment<lhs> %a shape [%c16, %c16] : vector<16xf16>
+  %b = vector.load %wv[%lr, %c0] : view<16x16xf16> -> vector<16xf16>
+  %bf = vector.fragment<rhs> %b shape [%c16, %c16] : vector<16xf16>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %af, %bf, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  vector.fragment.store<result> %d, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_oracle(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x16xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<16x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %c = [%c0 to %c16 step %c1] {
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %k = [%c0 to %c16 step %c1](%acc = %zero : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<16x16xf16> -> f16
+        %wb = view.load %wv[%c, %k] : view<16x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %n = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %n : f32
+      }
+      view.store %sum, %yv[%r, %c] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x16xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x16xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16, @mma16_oracle>(%x, %w, %y) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(1.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+kernel.def @mma16b() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %lr = index.rem %lane, %c16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x16xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<16x16xf16>
+  %sv = buffer.view %s[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %af = vector.fragment.load<lhs> %xv[%c0, %c0] shape [%c16, %c16] : view<16x16xf16> -> vector<16xf16>
+  %b = vector.load %wv[%lr, %c0] : view<16x16xf16> -> vector<16xf16>
+  %bf = vector.fragment<rhs> %b shape [%c16, %c16] : vector<16xf16>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %af, %bf, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %scale = vector.fragment.load<result> %sv[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<8xf32>
+  %v = vector.mulf %d, %scale : vector<8xf32>
+  vector.fragment.store<result> %v, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16b_oracle(%x: buffer, %w: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x16xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<16x16xf16>
+  %sv = buffer.view %s[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %c = [%c0 to %c16 step %c1] {
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %k = [%c0 to %c16 step %c1](%acc = %zero : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<16x16xf16> -> f16
+        %wb = view.load %wv[%c, %k] : view<16x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %n = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %n : f32
+      }
+      %sc = view.load %sv[%r, %c] : view<16x16xf32> -> f32
+      %out = scalar.mulf %sum, %sc : f32
+      view.store %out, %yv[%r, %c] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16b_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x16xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x16xf16>
+    %s = check.generate.random.uniform seed(%seed) range(0.5 to 2.0) : tensor<16x16xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16b, @mma16b_oracle>(%x, %w, %s, %y) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(2.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}

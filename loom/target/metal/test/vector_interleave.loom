@@ -1,0 +1,56 @@
+// vector.interleave of two 4-lane halves into an 8-lane vector, which is wider
+// than an AIR vector carrier, lowers to lane moves.
+kernel.def @interleave_halves() {
+  %unit = index.constant 1 : index
+  %width = index.constant 4 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%even: buffer, %odd: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 3)] : index
+  %in_at = index.mul %lane, %c4 : index
+  %out_at = index.mul %lane, %c8 : index
+  %e = buffer.view %even[%origin] : buffer -> view<16xf16>
+  %o = buffer.view %odd[%origin] : buffer -> view<16xf16>
+  %out = buffer.view %output[%origin] : buffer -> view<32xf16>
+  %ev = vector.load %e[%in_at] : view<16xf16> -> vector<4xf16>
+  %ov = vector.load %o[%in_at] : view<16xf16> -> vector<4xf16>
+  %mixed = vector.interleave<0> %ev, %ov : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  vector.store %mixed, %out[%out_at] : vector<8xf16>, view<32xf16>
+  kernel.return
+}
+
+func.def @interleave_halves_oracle(%even: buffer, %odd: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %e = buffer.view %even[%origin] : buffer -> view<16xf16>
+  %o = buffer.view %odd[%origin] : buffer -> view<16xf16>
+  %out = buffer.view %output[%origin] : buffer -> view<32xf16>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.mul %i, %c2 : index
+    %next = index.add %at, %c1 : index
+    %ve = view.load %e[%i] : view<16xf16> -> f16
+    %vo = view.load %o[%i] : view<16xf16> -> f16
+    view.store %ve, %out[%at] : f16, view<32xf16>
+    view.store %vo, %out[%next] : f16, view<32xf16>
+  }
+  func.return
+}
+
+check.scenario @interleave_halves_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %even = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16xf16>
+    %odd = check.generate.random.uniform seed(%seed) range(2.0 to 3.0) : tensor<16xf16>
+    %output = check.generate.fill value(0.0) : tensor<32xf16>
+    check.compare<@interleave_halves, @interleave_halves_oracle>(%even, %odd, %output) : (tensor<16xf16>, tensor<16xf16>, tensor<32xf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<32xf16>
+    }
+  }
+  check.return
+}

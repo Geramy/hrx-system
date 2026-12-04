@@ -79,14 +79,24 @@ loom_cc_library(
 
 loom_cc_library(
     name = "provider",
-    srcs = ["provider.c"],
-    hdrs = ["provider.h"],
+    srcs = [
+        "fragment_legalization.c",
+        "provider.c",
+    ],
+    hdrs = [
+        "fragment_legalization.h",
+        "provider.h",
+    ],
     visibility = _METAL_PROVIDER_VISIBILITY,
     deps = [
         ":low_verify",
         ":math_policy",
         "//loom/src/loom/ir",
+        "//loom/src/loom/ops:op_defs",
+        "//loom/src/loom/ops/index",
+        "//loom/src/loom/ops/kernel",
         "//loom/src/loom/ops/vector",
+        "//loom/src/loom/ops/view",
         "//loom/src/loom/target:legalization",
         "//loom/src/loom/target:provider",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",

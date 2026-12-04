@@ -1,0 +1,77 @@
+// 8- and 16-lane vectors are AIR values: loads, arithmetic, conversions and
+// stores at widths MSL does not spell.
+kernel.def @wide() {
+  %unit = index.constant 1 : index
+  %width = index.constant 4 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a: buffer, %b: buffer, %h: buffer, %y: buffer, %hy: buffer) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 3)] : index
+  %at8 = index.mul %lane, %c8 : index
+  %at16 = index.mul %lane, %c16 : index
+  %av = buffer.view %a[%origin] : buffer -> view<32xf32>
+  %bv = buffer.view %b[%origin] : buffer -> view<32xf32>
+  %hv = buffer.view %h[%origin] : buffer -> view<64xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<32xf32>
+  %hyv = buffer.view %hy[%origin] : buffer -> view<64xf16>
+  %x = vector.load %av[%at8] : view<32xf32> -> vector<8xf32>
+  %z = vector.load %bv[%at8] : view<32xf32> -> vector<8xf32>
+  %p = vector.mulf %x, %z : vector<8xf32>
+  %q = vector.fmaf %x, %z, %p : vector<8xf32>
+  %r = vector.maxnumf %q, %x : vector<8xf32>
+  vector.store %r, %yv[%at8] : vector<8xf32>, view<32xf32>
+  %hh = vector.load %hv[%at16] : view<64xf16> -> vector<16xf16>
+  %hw = vector.extf %hh : vector<16xf16> to vector<16xf32>
+  %hs = vector.mulf %hw, %hw : vector<16xf32>
+  %hn = vector.fptrunc %hs : vector<16xf32> to vector<16xf16>
+  vector.store %hn, %hyv[%at16] : vector<16xf16>, view<64xf16>
+  kernel.return
+}
+
+func.def @wide_oracle(%a: buffer, %b: buffer, %h: buffer, %y: buffer, %hy: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %av = buffer.view %a[%origin] : buffer -> view<32xf32>
+  %bv = buffer.view %b[%origin] : buffer -> view<32xf32>
+  %hv = buffer.view %h[%origin] : buffer -> view<64xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<32xf32>
+  %hyv = buffer.view %hy[%origin] : buffer -> view<64xf16>
+  scf.for %i = [%c0 to %c32 step %c1] {
+    %x = view.load %av[%i] : view<32xf32> -> f32
+    %z = view.load %bv[%i] : view<32xf32> -> f32
+    %p = scalar.mulf %x, %z : f32
+    %q = scalar.fmaf %x, %z, %p : f32
+    %r = scalar.maxnumf %q, %x : f32
+    view.store %r, %yv[%i] : f32, view<32xf32>
+  }
+  scf.for %i = [%c0 to %c64 step %c1] {
+    %hh = view.load %hv[%i] : view<64xf16> -> f16
+    %hw = scalar.extf %hh : f16 to f32
+    %hs = scalar.mulf %hw, %hw : f32
+    %hn = scalar.fptrunc %hs : f32 to f16
+    view.store %hn, %hyv[%i] : f16, view<64xf16>
+  }
+  func.return
+}
+
+check.scenario @wide_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %a = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32xf32>
+    %b = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32xf32>
+    %h = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<64xf16>
+    %y = check.generate.fill value(0.0) : tensor<32xf32>
+    %hy = check.generate.fill value(0.0) : tensor<64xf16>
+    check.compare<@wide, @wide_oracle>(%a, %b, %h, %y, %hy) : (tensor<32xf32>, tensor<32xf32>, tensor<64xf16>, tensor<32xf32>, tensor<64xf16>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(1.0e-5) rtol(1.0e-5) nan(different) : tensor<32xf32>, tensor<32xf32>
+      check.expect.bitwise actual(%hy) expected(%hy) : tensor<64xf16>
+    }
+  }
+  check.return
+}

@@ -16,9 +16,9 @@
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/util/fact_extensions.h"
 
-// Metal vector types have one to four lanes; wider source vectors are split
-// into native packets by the shared vector legalization.
-#define LOOM_METAL_MAX_VECTOR_LANES 4
+// AIR vectors up to 16 lanes: MSL spells at most four, but the Apple backend
+// legalizes wider LLVM vectors. Matches _MAXIMUM_VECTOR_LANES in contracts.py.
+#define LOOM_METAL_MAX_VECTOR_LANES 16
 
 static bool loom_metal_scalar_type_is_value(loom_scalar_type_t scalar_type) {
   switch (scalar_type) {
