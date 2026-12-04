@@ -88,6 +88,7 @@ _ARTIFACT_FORMAT_CASES = [
     EnumCase("spirv_binary", 4, doc="SPIR-V binary artifact."),
     EnumCase("wasm_binary", 6, doc="WebAssembly binary module artifact."),
     EnumCase("vm_binary", 9, doc="Portable VM bytecode module artifact."),
+    EnumCase("metal_source", 10, doc="Metal Shading Language source artifact."),
 ]
 
 ArtifactFormatAttr = EnumDef(

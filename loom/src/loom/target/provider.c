@@ -703,6 +703,20 @@ loom_target_environment_lookup_canonical_kernel_emitter(
   return NULL;
 }
 
+const loom_target_emitter_t*
+loom_target_environment_lookup_artifact_format_emitter(
+    const loom_target_environment_t* environment,
+    loom_target_artifact_format_t artifact_format) {
+  IREE_ASSERT_ARGUMENT(environment);
+  for (iree_host_size_t i = 0; i < environment->emitter_count; ++i) {
+    const loom_target_emitter_t* emitter = environment->emitters[i];
+    if (emitter->target_artifact_format == artifact_format) {
+      return emitter;
+    }
+  }
+  return NULL;
+}
+
 iree_status_t loom_target_environment_contribute_pipeline(
     const loom_target_environment_t* environment,
     loom_target_pipeline_phase_t phase,

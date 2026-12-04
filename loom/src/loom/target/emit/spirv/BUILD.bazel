@@ -74,6 +74,7 @@ loom_cc_library(
     name = "module_values",
     srcs = ["module_values.c"],
     hdrs = ["module_values.h"],
+    visibility = ["//loom/src/loom/target/emit/metal:__pkg__"],
     deps = [
         ":module_builder",
         "//loom/src/loom/ir",
@@ -86,6 +87,7 @@ loom_cc_library(
 loom_cc_library(
     name = "program",
     hdrs = ["program.h"],
+    visibility = ["//loom/src/loom/target/emit/metal:__pkg__"],
     deps = [
         "//loom/src/loom/codegen/low:descriptors",
         "//loom/src/loom/ir",
@@ -246,6 +248,7 @@ loom_cc_library(
     name = "module_compiler",
     srcs = ["module_compiler.c"],
     hdrs = ["module_compiler.h"],
+    visibility = ["//loom/src/loom/target/emit/metal:__pkg__"],
     target_compatible_with = _SPIRV_COMPILE_COMPATIBLE_WITH,
     deps = [
         ":module_builder",

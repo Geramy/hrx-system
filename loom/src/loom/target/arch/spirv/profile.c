@@ -305,6 +305,26 @@ static const loom_spirv_target_profile_t kSpirvSubgroup32ReductionHalProfile = {
         },
 };
 
+static const loom_spirv_target_profile_t kSpirvMetalProfile = {
+    .base =
+        {
+            .type = &loom_spirv_target_profile_type,
+            .target_bundle = &loom_spirv_low_target_bundle_metal,
+            .explicit_fields =
+                (UINT64_C(1) << LOOM_TARGET_FACT_FIELD_ARTIFACT_FORMAT) |
+                (UINT64_C(1) << LOOM_TARGET_FACT_FIELD_SUBGROUP_SIZE) |
+                (UINT64_C(1) << LOOM_TARGET_FACT_FIELD_ABI) |
+                (UINT64_C(1) << LOOM_TARGET_FACT_FIELD_CONTRACT_FEATURE_BITS),
+        },
+    .subgroup =
+        {
+            .default_size = 32,
+            .minimum_size = 32,
+            .maximum_size = 32,
+            .maximum_workgroup_subgroup_count = 32,
+        },
+};
+
 void loom_spirv_target_profile_initialize(
     const loom_target_bundle_t* target_bundle,
     loom_target_fact_field_set_t explicit_fields,
@@ -347,14 +367,16 @@ iree_status_t loom_spirv_target_profile_select(
                  selector,
                  IREE_SV("vulkan1.3+bda+subgroup32+reductions+hal"))) {
     *out_profile = &kSpirvSubgroup32ReductionHalProfile;
+  } else if (iree_string_view_equal(selector, IREE_SV("msl3.2+bda"))) {
+    *out_profile = &kSpirvMetalProfile;
   } else {
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
         "unknown SPIR-V target selector '%.*s'; expected vulkan1.3+bda, "
         "vulkan1.3+bda+extended-types, vulkan1.3+bda+hal, "
         "vulkan1.3+bda+subgroup32+ballot+hal, "
-        "vulkan1.3+bda+subgroup32+ballot+vote+hal, or "
-        "vulkan1.3+bda+subgroup32+reductions+hal",
+        "vulkan1.3+bda+subgroup32+ballot+vote+hal, "
+        "vulkan1.3+bda+subgroup32+reductions+hal, or msl3.2+bda",
         (int)selector.size, selector.data);
   }
   return iree_ok_status();

@@ -711,6 +711,14 @@ loom_target_environment_lookup_canonical_kernel_emitter(
     const loom_target_environment_t* environment,
     const loom_target_fact_type_t* fact_type);
 
+// Returns the first configured emitter producing |artifact_format|, or NULL.
+// Target families whose profiles select among several artifact formats of
+// one Low representation use this to honor the profile's format.
+const loom_target_emitter_t*
+loom_target_environment_lookup_artifact_format_emitter(
+    const loom_target_environment_t* environment,
+    loom_target_artifact_format_t artifact_format);
+
 // Invokes target-provider pass-pipeline contributions for |phase|. The caller
 // owns phase ordering, surrounding pass.for/pass.where scopes, and global
 // cleanup insertion.

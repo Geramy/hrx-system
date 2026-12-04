@@ -546,6 +546,7 @@ static iree_status_t loom_compile_request_select_named_format(
 }
 
 static iree_status_t loom_compile_request_select_canonical_kernel_emitter(
+    const loom_target_profile_t* target_profile,
     const loom_target_fact_type_t* target_fact_type,
     const loom_target_environment_t* target_environment,
     const loom_target_emitter_t** out_target_emitter) {
@@ -559,12 +560,35 @@ static iree_status_t loom_compile_request_select_canonical_kernel_emitter(
         "no canonical kernel format is configured for target family '%.*s'",
         (int)target_fact_type->name.size, target_fact_type->name.data);
   }
+  // A profile may select another artifact format of the family's Low
+  // representation, such as Metal source for logical SPIR-V.
+  const loom_target_bundle_t* target_bundle =
+      target_profile != NULL ? target_profile->target_bundle : NULL;
+  const loom_target_artifact_format_t artifact_format =
+      target_bundle != NULL ? target_bundle->snapshot->artifact_format
+                            : LOOM_TARGET_ARTIFACT_FORMAT_UNKNOWN;
+  if (artifact_format != LOOM_TARGET_ARTIFACT_FORMAT_UNKNOWN &&
+      artifact_format != canonical_emitter->target_artifact_format) {
+    const loom_target_emitter_t* format_emitter =
+        loom_target_environment_lookup_artifact_format_emitter(
+            target_environment, artifact_format);
+    if (format_emitter == NULL) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "artifact format %d selected by target bundle '%.*s' has no "
+          "configured emitter",
+          (int)artifact_format, (int)target_bundle->name.size,
+          target_bundle->name.data);
+    }
+    canonical_emitter = format_emitter;
+  }
   *out_target_emitter = canonical_emitter;
   return iree_ok_status();
 }
 
 static iree_status_t loom_compile_request_select_emitter(
     loom_compile_entry_kind_t kind, iree_string_view_t explicit_format,
+    const loom_target_profile_t* target_profile,
     const loom_target_fact_type_t* target_fact_type,
     const loom_target_environment_t* target_environment,
     const loom_target_emitter_t** out_target_emitter) {
@@ -576,7 +600,8 @@ static iree_status_t loom_compile_request_select_emitter(
   switch (kind) {
     case LOOM_COMPILE_ENTRY_KIND_KERNEL:
       return loom_compile_request_select_canonical_kernel_emitter(
-          target_fact_type, target_environment, out_target_emitter);
+          target_profile, target_fact_type, target_environment,
+          out_target_emitter);
     case LOOM_COMPILE_ENTRY_KIND_MODULE: {
       const loom_target_emitter_t* canonical_emitter =
           target_fact_type != NULL
@@ -662,7 +687,8 @@ iree_status_t loom_compile_request_resolve(
         (int)target_fact_type->name.size, target_fact_type->name.data);
   }
   IREE_RETURN_IF_ERROR(loom_compile_request_select_emitter(
-      request.selection.kind, options->format, target_fact_type,
+      request.selection.kind, options->format, request.target_profile,
+      target_fact_type,
       target_environment, &request.target_emitter));
   *out_request = request;
   return iree_ok_status();
