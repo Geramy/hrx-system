@@ -58,9 +58,11 @@ static bool metal_registered_ =
           {
               {"PoolTest.ImportHostAllocation*",
                "the Metal slab provider does not import host allocations"},
+              {"FileTest.MemoryFileUsesExplicitStoragePool*",
+               "the Metal slab provider does not import host allocations"},
           },
           /*expected_failures=*/{}},
-         {"async_queue", "host_calls", "indirect", "metal"},
+         {"async_queue", "file_io", "host_calls", "indirect", "metal"},
      }),
      true);
 

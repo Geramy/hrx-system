@@ -20,6 +20,7 @@
 #include "iree/hal/memory/cpu_slab_provider.h"
 #include "iree/hal/memory/host_memory_backend.h"
 #include "iree/hal/utils/device_spec_builder.h"
+#include "iree/hal/utils/file_registry.h"
 
 // Alignment of buffers within slabs that dispatches may address.
 #define IREE_HAL_METAL_BUFFER_ALIGNMENT 64
@@ -463,7 +464,13 @@ static iree_status_t iree_hal_metal_device_import_file(
     iree_hal_queue_family_affinity_t queue_family_affinity, iree_hal_memory_access_t access,
     iree_io_file_handle_t* handle, iree_hal_external_file_flags_t flags,
     iree_hal_file_t** out_file) {
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal devices do not support file import");
+  (void)queue_family_affinity;
+  (void)flags;
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  // Queue file transfers run on the host against shared buffer storage, so any
+  // synchronous file representation the registry produces is sufficient.
+  return iree_hal_file_from_handle(storage_pool, access, handle, device->proactor,
+                                   device->host_allocator, out_file);
 }
 
 static iree_status_t iree_hal_metal_device_create_semaphore(

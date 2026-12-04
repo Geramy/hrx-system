@@ -20,6 +20,7 @@
 #include "iree/hal/driver/metal/semaphore.h"
 #include "iree/hal/driver/metal/transient_buffer.h"
 #include "iree/hal/pool_wait.h"
+#include "iree/hal/utils/file_transfer.h"
 #include "iree/hal/utils/resource_set.h"
 
 //===----------------------------------------------------------------------===//
@@ -33,6 +34,7 @@ typedef enum iree_hal_metal_queue_op_type_e {
   IREE_HAL_METAL_QUEUE_OP_HOST_CALL,
   IREE_HAL_METAL_QUEUE_OP_ALLOCA,
   IREE_HAL_METAL_QUEUE_OP_DEALLOCA,
+  IREE_HAL_METAL_QUEUE_OP_HOST_FILE,
 } iree_hal_metal_queue_op_type_t;
 
 typedef struct iree_hal_metal_queue_op_t {
@@ -106,6 +108,13 @@ typedef struct iree_hal_metal_queue_op_t {
       // Deallocation captures were taken and must be aborted if unissued.
       bool marks_owned;
     } dealloca;
+    struct {
+      // Captured bindings and descriptions stored in |arena|; files, buffers
+      // and indirect metadata buffers are retained by |resource_set|.
+      iree_hal_file_transfer_batch_t batch;
+      // READ moves file bytes into buffers; WRITE moves buffers into files.
+      iree_hal_memory_access_t access;
+    } file;
   };
 } iree_hal_metal_queue_op_t;
 
@@ -467,6 +476,64 @@ static iree_status_t iree_hal_metal_queue_execute_host_transfer(iree_hal_metal_q
   return iree_ok_status();
 }
 
+// Moves one range between a file and the host-visible storage that backs every
+// Metal buffer. Apple GPUs share memory with the host, so no staging is needed.
+static iree_status_t iree_hal_metal_queue_transfer_file_range(
+    iree_hal_metal_queue_op_t* op, const iree_hal_file_transfer_range_t* range,
+    uint64_t* out_length) {
+  const iree_hal_file_binding_t* file = &op->file.batch.files.bindings[range->file_binding];
+  const iree_hal_buffer_binding_t* buffer = &op->file.batch.buffers.bindings[range->buffer_binding];
+  const uint64_t length = iree_min(range->length, (uint64_t)(UINT32_C(1) << 30));
+  iree_byte_span_t span = iree_byte_span_empty();
+  IREE_RETURN_IF_ERROR(iree_hal_buffer_native_host_span(
+      buffer->buffer, buffer->offset + range->buffer_offset, (iree_device_size_t)length, &span));
+  const uint64_t file_offset = file->offset + range->file_offset;
+  if (op->file.access == IREE_HAL_MEMORY_ACCESS_READ) {
+    IREE_RETURN_IF_ERROR(iree_hal_file_read(file->file, file_offset, span));
+  } else {
+    IREE_RETURN_IF_ERROR(
+        iree_hal_file_write(file->file, file_offset, iree_const_cast_byte_span(span)));
+  }
+  *out_length = length;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_metal_queue_execute_host_file(iree_hal_metal_queue_op_t* op) {
+  const iree_hal_file_transfer_list_t* list = &op->file.batch.transfers;
+  uint64_t count = 0;
+  if (list->type == IREE_HAL_FILE_TRANSFER_LIST_TYPE_INDIRECT) {
+    iree_byte_span_t count_span = iree_byte_span_empty();
+    IREE_RETURN_IF_ERROR(iree_hal_buffer_native_host_span(
+        list->indirect.count_buffer, list->indirect.count_offset, 8, &count_span));
+    count = iree_unaligned_load_le_u64(count_span.data);
+  } else {
+    count = list->host.count;
+  }
+  iree_hal_file_transfer_iterator_t iterator;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_file_transfer_iterator_initialize(&op->file.batch, count, NULL, &iterator));
+  if (count && list->type == IREE_HAL_FILE_TRANSFER_LIST_TYPE_INDIRECT) {
+    const iree_hal_buffer_binding_t binding = list->indirect.records;
+    iree_byte_span_t record_span = iree_byte_span_empty();
+    IREE_RETURN_IF_ERROR(iree_hal_buffer_native_host_span(
+        binding.buffer, binding.offset,
+        (iree_device_size_t)(count * sizeof(iree_hal_file_transfer_record_t)), &record_span));
+    iree_hal_file_transfer_iterator_acquire(
+        &iterator, (const iree_hal_file_transfer_record_t*)record_span.data,
+        (iree_host_size_t)count);
+  }
+  for (;;) {
+    iree_hal_file_transfer_range_t range;
+    IREE_RETURN_IF_ERROR(iree_hal_file_transfer_iterator_peek(&iterator, &range));
+    if (!range.length) {
+      return iree_ok_status();
+    }
+    uint64_t length = 0;
+    IREE_RETURN_IF_ERROR(iree_hal_metal_queue_transfer_file_range(op, &range, &length));
+    iree_hal_file_transfer_iterator_advance(&iterator, length);
+  }
+}
+
 static iree_status_t iree_hal_metal_queue_issue_host_call(iree_hal_metal_queue_op_t* op) {
   iree_hal_metal_queue_t* queue = op->queue;
   iree_async_single_frontier_t frontier_storage;
@@ -738,6 +805,11 @@ static iree_status_t iree_hal_metal_queue_issue(iree_hal_metal_queue_op_t* op) {
     }
     case IREE_HAL_METAL_QUEUE_OP_HOST_CALL:
       return iree_hal_metal_queue_issue_host_call(op);
+    case IREE_HAL_METAL_QUEUE_OP_HOST_FILE: {
+      iree_status_t status = iree_hal_metal_queue_execute_host_file(op);
+      iree_hal_metal_queue_op_complete(op, iree_status_clone(status));
+      return status;
+    }
     case IREE_HAL_METAL_QUEUE_OP_ALLOCA:
       iree_hal_metal_queue_issue_alloca(op);
       return iree_ok_status();
@@ -1324,12 +1396,61 @@ static iree_status_t iree_hal_metal_queue_transfer(
   return iree_hal_metal_queue_submit(op);
 }
 
+static iree_status_t iree_hal_metal_queue_submit_file(
+    iree_hal_queue_t* base, iree_hal_semaphore_list_t waits, iree_hal_semaphore_list_t signals,
+    iree_hal_file_binding_table_t files, iree_hal_buffer_binding_table_t buffers,
+    const iree_hal_file_transfer_list_t* transfers, const iree_hal_queue_barriers_t* barriers,
+    iree_hal_memory_access_t file_access) {
+  iree_hal_metal_queue_t* queue = iree_hal_metal_queue_cast(base);
+  IREE_RETURN_IF_ERROR(iree_hal_metal_queue_validate_barriers(barriers));
+  iree_host_size_t storage_size = 0;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_file_transfer_batch_storage_size(files, buffers, transfers, &storage_size));
+  iree_hal_metal_queue_op_t* op = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_metal_queue_op_allocate(queue, IREE_HAL_METAL_QUEUE_OP_HOST_FILE,
+                                                        waits, signals, &op));
+  op->file.access = file_access;
+  void* storage = NULL;
+  iree_status_t status = iree_ok_status();
+  if (storage_size) {
+    status = iree_arena_allocate_aligned(&op->arena, storage_size, iree_max_align_t, &storage);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_file_transfer_batch_capture(base, file_access, files, buffers, transfers,
+                                                  storage, &op->file.batch);
+  }
+  const iree_hal_file_transfer_batch_t* batch = &op->file.batch;
+  if (iree_status_is_ok(status) && batch->files.count) {
+    status = iree_hal_resource_set_insert_strided(
+        op->resource_set, batch->files.count, batch->files.bindings,
+        offsetof(iree_hal_file_binding_t, file), sizeof(*batch->files.bindings));
+  }
+  if (iree_status_is_ok(status) && batch->buffers.count) {
+    status = iree_hal_resource_set_insert_strided(
+        op->resource_set, batch->buffers.count, batch->buffers.bindings,
+        offsetof(iree_hal_buffer_binding_t, buffer), sizeof(*batch->buffers.bindings));
+  }
+  if (iree_status_is_ok(status) &&
+      batch->transfers.type == IREE_HAL_FILE_TRANSFER_LIST_TYPE_INDIRECT) {
+    const void* metadata[2] = {batch->transfers.indirect.records.buffer,
+                               batch->transfers.indirect.count_buffer};
+    status = iree_hal_resource_set_insert(op->resource_set, IREE_ARRAYSIZE(metadata), metadata);
+  }
+  if (!iree_status_is_ok(status)) {
+    iree_hal_metal_queue_op_free(op);
+    return status;
+  }
+  return iree_hal_metal_queue_submit(op);
+}
+
 static iree_status_t iree_hal_metal_queue_read(
     iree_hal_queue_t* base, iree_hal_semaphore_list_t waits, iree_hal_semaphore_list_t signals,
     iree_hal_file_binding_table_t files, iree_hal_buffer_binding_table_t buffers,
     const iree_hal_file_transfer_list_t* transfers, const iree_hal_queue_barriers_t* barriers,
     iree_hal_read_flags_t flags) {
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal queues do not implement file reads");
+  (void)flags;
+  return iree_hal_metal_queue_submit_file(base, waits, signals, files, buffers, transfers, barriers,
+                                          IREE_HAL_MEMORY_ACCESS_READ);
 }
 
 static iree_status_t iree_hal_metal_queue_write(
@@ -1337,7 +1458,9 @@ static iree_status_t iree_hal_metal_queue_write(
     iree_hal_buffer_binding_table_t buffers, iree_hal_file_binding_table_t files,
     const iree_hal_file_transfer_list_t* transfers, const iree_hal_queue_barriers_t* barriers,
     iree_hal_write_flags_t flags) {
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal queues do not implement file writes");
+  (void)flags;
+  return iree_hal_metal_queue_submit_file(base, waits, signals, files, buffers, transfers, barriers,
+                                          IREE_HAL_MEMORY_ACCESS_WRITE);
 }
 
 static const iree_hal_queue_vtable_t iree_hal_metal_queue_vtable = {

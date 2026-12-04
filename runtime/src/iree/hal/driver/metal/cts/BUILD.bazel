@@ -240,3 +240,16 @@ iree_runtime_cc_test(
         "//runtime/src/iree/testing:gtest",
     ],
 )
+
+iree_runtime_cc_test(
+    name = "file_tests",
+    deps = [
+        ":backends",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal/cts/file:file_test",
+        "//runtime/src/iree/hal/cts/util:registry",
+        "//runtime/src/iree/hal/cts/util:test_base",
+        "//runtime/src/iree/hal/cts/util:test_main",
+        "//runtime/src/iree/testing:gtest",
+    ],
+)

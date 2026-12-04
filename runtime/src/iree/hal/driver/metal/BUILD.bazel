@@ -60,6 +60,8 @@ objc_library(
         "//runtime/src/iree/hal/memory:host_memory_backend",
         "//runtime/src/iree/hal/memory:slab_provider",
         "//runtime/src/iree/hal/utils:device_spec_builder",
+        "//runtime/src/iree/hal/utils:file_transfer",
+        "//runtime/src/iree/hal/utils:files",
         "//runtime/src/iree/hal/utils:resource_set",
         "@iree_macos_toolchain//:CoreGraphics",
         "@iree_macos_toolchain//:Foundation",
