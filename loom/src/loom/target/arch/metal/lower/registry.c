@@ -12,6 +12,7 @@
 #include "loom/target/arch/metal/lower/abi.h"
 #include "loom/target/arch/metal/lower/lower.h"
 #include "loom/target/arch/metal/records/target_records.h"
+#include "loom/util/fact_extensions.h"
 
 // Metal vector types have one to four lanes; wider source vectors are split
 // into native packets by the shared vector legalization.
@@ -123,7 +124,60 @@ static const loom_target_vector_packet_policy_t kMetalVectorPacketPolicy = {
         IREE_ARRAYSIZE(kMetalVectorPacketStructuralLaneLimits),
 };
 
+// Workgroup allocations become threadgroup storage reservations; the shared
+// Low verifier enforces the profile's threadgroup memory limit.
+static const loom_low_lower_function_storage_mapping_t kMetalFunctionStorage[] =
+    {
+        {LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP, LOOM_STORAGE_SPACE_WORKGROUP,
+         METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP},
+        {LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP, LOOM_STORAGE_SPACE_WORKGROUP,
+         METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP,
+         LOOM_LOW_LOWER_FUNCTION_STORAGE_SOURCE_SCALAR_VIEW},
+};
+
+// Buffers and views rooted in workgroup storage are threadgroup pointers;
+// every other buffer or view is a device pointer (see loom_metal_map_type).
+static iree_status_t loom_metal_map_value(void* user_data,
+                                          loom_low_lower_context_t* context,
+                                          const loom_op_t* source_op,
+                                          loom_value_id_t source_value_id,
+                                          loom_type_t source_type,
+                                          loom_type_t* out_low_type) {
+  const bool is_buffer = loom_type_is_buffer(source_type);
+  if (is_buffer || loom_type_is_view(source_type)) {
+    const loom_value_fact_table_t* fact_table =
+        loom_low_lower_context_fact_table(context);
+    uint8_t memory_space = LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN;
+    if (fact_table != NULL) {
+      const loom_value_facts_t facts =
+          loom_value_fact_table_lookup(fact_table, source_value_id);
+      if (is_buffer) {
+        loom_value_fact_buffer_reference_t reference = {0};
+        if (loom_value_facts_query_buffer_reference(&fact_table->context,
+                                                    facts, &reference)) {
+          memory_space = reference.memory_space;
+        }
+      } else {
+        loom_value_fact_view_reference_t reference = {0};
+        if (loom_value_facts_query_view_reference(&fact_table->context, facts,
+                                                  &reference)) {
+          memory_space = reference.memory_space;
+        }
+      }
+    }
+    if (memory_space == LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP) {
+      return loom_low_lower_make_register_type(
+          context, METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP, 1,
+          out_low_type);
+    }
+  }
+  return loom_metal_map_type(user_data, context, source_op, source_type,
+                             out_low_type);
+}
+
 static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
+    .function_storage = {kMetalFunctionStorage,
+                         IREE_ARRAYSIZE(kMetalFunctionStorage)},
     .bulk_memory_policy = {.memory_spaces =
                                (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN) |
                                (1u << LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL) |
@@ -136,6 +190,7 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
     .error_catalog = &loom_error_catalog_core,
     .vector_packet_policy = &kMetalVectorPacketPolicy,
     .map_type = {.fn = loom_metal_map_type, .user_data = NULL},
+    .map_value = {.fn = loom_metal_map_value, .user_data = NULL},
     .map_argument = {.fn = loom_metal_map_argument, .user_data = NULL},
     .map_abi_layout = {.fn = loom_metal_map_abi_layout, .user_data = NULL},
     .source_vector_carrier_supported =

@@ -552,6 +552,11 @@ def _simdgroup_descriptors() -> tuple[Descriptor, ...]:
             _convergent(f"simd.{operation}", ("value", "lane"), CATEGORY_SIMDGROUP)
             for operation in SIMDGROUP_SHUFFLES
         ),
+        # Whether the source lane a shuffle named is in range and active.
+        *(
+            _convergent(f"simd.{operation}_valid", ("lane", "width"), CATEGORY_SIMDGROUP)
+            for operation in SIMDGROUP_SHUFFLES
+        ),
         _convergent("simd.broadcast", ("value", "lane"), CATEGORY_SIMDGROUP),
         _convergent("simd.broadcast_first", ("value",), CATEGORY_SIMDGROUP),
         _convergent("simd.ballot", ("value",), CATEGORY_SIMDGROUP),

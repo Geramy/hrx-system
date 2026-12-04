@@ -1276,6 +1276,39 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                         Guard.value_i64_equals_target_subgroup_size("width"),
                         Guard.value_no_uses("valid"),
                     ),
+                    priority=1,
+                )
+            )
+            rules.append(
+                DescriptorRule(
+                    source_op=kernel.kernel_subgroup_shuffle,
+                    descriptor=_descriptor(key),
+                    guards=(
+                        Guard.value_type("value", value_type),
+                        Guard.value_type("offset", _I32),
+                        Guard.value_type("width", _I32),
+                        Guard.value_type("result", value_type),
+                        Guard.enum_attr_equals("mode", mode),
+                        Guard.value_i64_equals_target_subgroup_size("width"),
+                    ),
+                    emit=(
+                        _emit(
+                            key,
+                            operands={
+                                "value": ValueRef.operand("value"),
+                                "lane": ValueRef.operand("offset"),
+                            },
+                            results={"dst": ValueRef.result("result")},
+                        ),
+                        _emit(
+                            f"{key}_valid",
+                            operands={
+                                "lane": ValueRef.operand("offset"),
+                                "width": ValueRef.operand("width"),
+                            },
+                            results={"dst": ValueRef.result("valid")},
+                        ),
+                    ),
                 )
             )
     for value_type in _COLLECTIVE_VALUE_TYPES:

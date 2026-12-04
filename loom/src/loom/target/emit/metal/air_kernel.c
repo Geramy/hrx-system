@@ -113,8 +113,15 @@ typedef struct loom_metal_air_kernel_state_t {
   loom_local_value_domain_t value_domain;
   // AIR value of every local value ordinal; NONE until defined.
   loom_metal_air_value_t* values;
+  // Phi of every low block argument, by value ordinal; NONE elsewhere. An i1
+  // argument is carried by an i8 phi and redefined by a trunc in its block.
+  loom_metal_air_value_t* phis;
   // AIR block of every low block, by region index.
   loom_metal_air_block_t* blocks;
+  // True for blocks entered by a back edge.
+  bool* loop_headers;
+  // Number of threadgroup globals emitted, for unique names.
+  uint32_t threadgroup_global_count;
   const loom_region_t* body;
 
   loom_metal_air_value_t function;
@@ -839,10 +846,11 @@ static iree_status_t loom_metal_air_emit_float_to_int(
 
 static iree_status_t loom_metal_air_emit_const(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet) {
-  const loom_metal_air_type_t result_type = packet->result_type;
-  if (result_type == LOOM_METAL_AIR_NONE) {
-    return loom_metal_air_reject(state, packet->op, "typed constants");
-  }
+  // Untyped constants are address arithmetic from the shared memory-address
+  // materializer and use the 64-bit offset carrier.
+  const loom_metal_air_type_t result_type =
+      packet->result_type != LOOM_METAL_AIR_NONE ? packet->result_type
+                                                 : state->i64_type;
   const uint64_t bits =
       (uint64_t)loom_metal_air_core_const__bits(packet->attrs).i64;
   const loom_metal_air_type_t scalar_type =
@@ -1060,6 +1068,93 @@ static iree_status_t loom_metal_air_emit_ballot(
         result_type, &value));
   }
   return loom_metal_air_finish(state, packet, value);
+}
+
+typedef enum loom_metal_air_shuffle_mode_e {
+  LOOM_METAL_AIR_SHUFFLE_INDEX = 0,
+  LOOM_METAL_AIR_SHUFFLE_XOR,
+  LOOM_METAL_AIR_SHUFFLE_UP,
+  LOOM_METAL_AIR_SHUFFLE_DOWN,
+} loom_metal_air_shuffle_mode_t;
+
+// True when the source lane a shuffle of |mode| reads is below the active
+// width and is an active lane of the SIMD-group.
+static iree_status_t loom_metal_air_emit_shuffle_valid(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    loom_metal_air_shuffle_mode_t mode) {
+  const loom_metal_air_block_t block = packet->block;
+  const loom_metal_air_value_t offset = packet->operands[0];
+  const loom_metal_air_value_t width = packet->operands[1];
+  if (loom_metal_air_value_type(state->air, offset) != state->i32_type ||
+      loom_metal_air_value_type(state->air, width) != state->i32_type) {
+    return loom_metal_air_reject(state, packet->op, "i32 shuffle lanes");
+  }
+  const loom_metal_air_value_t lane = loom_metal_air_function_parameter(
+      state->air, state->function, LOOM_METAL_AIR_PARAM_THREAD_INDEX_IN_SIMDGROUP);
+  loom_metal_air_value_t source = offset;
+  switch (mode) {
+    case LOOM_METAL_AIR_SHUFFLE_XOR: {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+          state->air, block, LOOM_METAL_AIR_BINOP_XOR, 0, lane, offset,
+          &source));
+      break;
+    }
+    case LOOM_METAL_AIR_SHUFFLE_UP: {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+          state->air, block, LOOM_METAL_AIR_BINOP_SUB, 0, lane, offset,
+          &source));
+      break;
+    }
+    case LOOM_METAL_AIR_SHUFFLE_DOWN: {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+          state->air, block, LOOM_METAL_AIR_BINOP_ADD, 0, lane, offset,
+          &source));
+      break;
+    }
+    default:
+      break;
+  }
+  loom_metal_air_value_t in_range = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      state->air, block, LOOM_METAL_AIR_ICMP_ULT, 0, offset, width, &in_range));
+  if (source != offset) {
+    loom_metal_air_value_t source_in_range = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, block,
+                                                  LOOM_METAL_AIR_ICMP_ULT, 0,
+                                                  source, width,
+                                                  &source_in_range));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+        state->air, block, LOOM_METAL_AIR_BINOP_AND, 0, in_range,
+        source_in_range, &in_range));
+  }
+  // Out-of-range sources test the current lane's bit, which the range check
+  // already rejects.
+  loom_metal_air_value_t safe_source = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
+      state->air, block, 0, in_range, source, lane, &safe_source));
+  loom_metal_air_value_t active = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i1_type, 1, &active));
+  loom_metal_air_value_t mask = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(
+      state, block, "air.simd_ballot.i64", state->i64_type, &active, 1,
+      LOOM_METAL_AIR_ATTRS_CONVERGENT, &mask));
+  loom_metal_air_value_t shift = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_ZEXT, safe_source,
+      state->i64_type, &shift));
+  loom_metal_air_value_t bits = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_LSHR, 0, mask, shift, &bits));
+  loom_metal_air_value_t source_active = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_TRUNC, bits, state->i1_type,
+      &source_active));
+  loom_metal_air_value_t valid = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_AND, 0, in_range, source_active,
+      &valid));
+  return loom_metal_air_finish(state, packet, valid);
 }
 
 static iree_status_t loom_metal_air_emit_barrier(
@@ -1502,6 +1597,18 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_simd_lane(state, packet, "shuffle_up");
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE_DOWN:
       return loom_metal_air_emit_simd_lane(state, packet, "shuffle_down");
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE_VALID:
+      return loom_metal_air_emit_shuffle_valid(state, packet,
+                                               LOOM_METAL_AIR_SHUFFLE_INDEX);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE_XOR_VALID:
+      return loom_metal_air_emit_shuffle_valid(state, packet,
+                                               LOOM_METAL_AIR_SHUFFLE_XOR);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE_UP_VALID:
+      return loom_metal_air_emit_shuffle_valid(state, packet,
+                                               LOOM_METAL_AIR_SHUFFLE_UP);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_SHUFFLE_DOWN_VALID:
+      return loom_metal_air_emit_shuffle_valid(state, packet,
+                                               LOOM_METAL_AIR_SHUFFLE_DOWN);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BROADCAST:
       return loom_metal_air_emit_simd_lane(state, packet, "broadcast");
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BROADCAST_FIRST:
@@ -1563,13 +1670,16 @@ static iree_status_t loom_metal_air_block_arg(
     uint16_t arg_index, loom_metal_air_type_t type,
     loom_metal_air_value_t* out_phi) {
   const loom_value_id_t arg_id = loom_block_arg_id(target, arg_index);
-  loom_metal_air_value_t phi = loom_metal_air_lookup(state, arg_id);
-  if (phi == LOOM_METAL_AIR_NONE) {
+  const loom_value_ordinal_t ordinal = loom_metal_air_ordinal(state, arg_id);
+  if (state->phis[ordinal] == LOOM_METAL_AIR_NONE) {
+    // Apple's GPU compiler loses copies among i1 values rotated across a loop
+    // back edge; booleans cross block boundaries as i8.
+    if (type == state->i1_type) type = state->i8_type;
     IREE_RETURN_IF_ERROR(loom_metal_air_build_phi(
-        state->air, state->blocks[target->region_index], type, &phi));
-    loom_metal_air_define(state, arg_id, phi);
+        state->air, state->blocks[target->region_index], type,
+        &state->phis[ordinal]));
   }
-  *out_phi = phi;
+  *out_phi = state->phis[ordinal];
   return iree_ok_status();
 }
 
@@ -1587,7 +1697,7 @@ static iree_status_t loom_metal_air_emit_branch(
                                  "branches forwarding every block argument");
   }
   for (uint16_t i = 0; i < args.count; ++i) {
-    const loom_metal_air_value_t value = loom_metal_air_lookup(state, args.values[i]);
+    loom_metal_air_value_t value = loom_metal_air_lookup(state, args.values[i]);
     if (value == LOOM_METAL_AIR_NONE) {
       return loom_metal_air_reject(
           state, op, "branch operands defined before the branch");
@@ -1595,6 +1705,11 @@ static iree_status_t loom_metal_air_emit_branch(
     loom_metal_air_value_t phi = LOOM_METAL_AIR_NONE;
     IREE_RETURN_IF_ERROR(loom_metal_air_block_arg(
         state, target, i, loom_metal_air_value_type(state->air, value), &phi));
+    if (loom_metal_air_value_type(state->air, value) == state->i1_type) {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+          state->air, block, LOOM_METAL_AIR_CAST_ZEXT, value, state->i8_type,
+          &value));
+    }
     IREE_RETURN_IF_ERROR(
         loom_metal_air_phi_add_incoming(state->air, phi, value, block));
   }
@@ -1602,10 +1717,79 @@ static iree_status_t loom_metal_air_emit_branch(
                                  state->blocks[target->region_index]);
 }
 
+// Workgroup storage is an internal addrspace(3) byte array, as Apple spells
+// threadgroup arrays.
+static iree_status_t loom_metal_air_emit_storage_reserve(
+    loom_metal_air_kernel_state_t* state, const loom_op_t* op) {
+  const loom_value_id_t storage_id = loom_low_storage_reserve_storage(op);
+  if (loom_type_storage_space(loom_module_value_type(
+          state->module, storage_id)) != LOOM_STORAGE_SPACE_WORKGROUP) {
+    return loom_metal_air_reject(state, op, "workgroup storage reservations");
+  }
+  const int64_t byte_length = loom_low_storage_reserve_byte_length(op);
+  const int64_t byte_alignment = loom_low_storage_reserve_byte_alignment(op);
+  loom_metal_air_type_t array_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_array(
+      state->air, state->i8_type, (uint64_t)iree_max(1, byte_length),
+      &array_type));
+  loom_metal_air_value_t initializer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_undef(state->air, array_type, &initializer));
+  char name[160];
+  snprintf(name, sizeof(name), "%.*s.threadgroup.%u",
+           (int)state->options->export_name.size,
+           state->options->export_name.data, state->threadgroup_global_count++);
+  const loom_metal_air_global_options_t options = {
+      .name = iree_make_cstring_view(name),
+      .value_type = array_type,
+      .address_space = LOOM_METAL_AIR_ADDRESS_SPACE_THREADGROUP,
+      .initializer = initializer,
+      .alignment = byte_alignment > 0 ? (uint32_t)byte_alignment : 1,
+      .is_constant = false,
+      .linkage = LOOM_METAL_AIR_LINKAGE_INTERNAL,
+  };
+  loom_metal_air_value_t global = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_module_add_global(state->air, &options, &global));
+  loom_metal_air_define(state, storage_id, global);
+  return iree_ok_status();
+}
+
+static iree_status_t loom_metal_air_emit_storage_address(
+    loom_metal_air_kernel_state_t* state, const loom_op_t* op,
+    loom_metal_air_block_t block) {
+  const loom_metal_air_value_t global =
+      loom_metal_air_lookup(state, loom_low_storage_address_storage(op));
+  if (global == LOOM_METAL_AIR_NONE) {
+    return loom_metal_air_reject(state, op,
+                                 "storage reserved before its addresses");
+  }
+  loom_metal_air_value_t pointer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, global,
+      state->threadgroup_pointer_type, &pointer));
+  const int64_t offset = loom_low_storage_address_offset(op);
+  if (offset != 0) {
+    loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_const_int(state->air, state->i64_type,
+                                                  (uint64_t)offset, &index));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_gep(
+        state->air, block, /*inbounds=*/true, pointer, &index, 1, &pointer));
+  }
+  loom_metal_air_define(state, loom_low_storage_address_result(op), pointer);
+  return iree_ok_status();
+}
+
 static iree_status_t loom_metal_air_emit_op(loom_metal_air_kernel_state_t* state,
                                             const loom_op_t* op,
                                             loom_metal_air_block_t block) {
   if (loom_traits_are_compile_time_only(op->traits)) return iree_ok_status();
+  if (loom_low_storage_reserve_isa(op)) {
+    return loom_metal_air_emit_storage_reserve(state, op);
+  }
+  if (loom_low_storage_address_isa(op)) {
+    return loom_metal_air_emit_storage_address(state, op, block);
+  }
   if (loom_low_resource_isa(op)) {
     if (state->binding_table == LOOM_METAL_AIR_NONE) {
       return loom_metal_air_reject(state, op,
@@ -1784,9 +1968,29 @@ static iree_status_t loom_metal_air_emit_body(
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       state->arena, block_count, sizeof(*state->blocks),
       (void**)&state->blocks));
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+      state->arena, block_count, sizeof(*state->loop_headers),
+      (void**)&state->loop_headers));
+  memset(state->loop_headers, 0, block_count * sizeof(*state->loop_headers));
   for (uint16_t i = 0; i < block_count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_air_function_append_block(
         state->air, state->function, &state->blocks[i]));
+    // A branch to a block at or before its own is a loop back edge.
+    const loom_op_t* terminator =
+        loom_block_const_last_op(loom_region_const_block(state->body, i));
+    if (terminator == NULL) continue;
+    if (loom_low_br_isa(terminator)) {
+      const uint16_t target = loom_low_br_dest(terminator)->region_index;
+      if (target <= i) state->loop_headers[target] = true;
+    } else if (loom_low_cond_br_isa(terminator)) {
+      const uint16_t targets[2] = {
+          loom_low_cond_br_true_dest(terminator)->region_index,
+          loom_low_cond_br_false_dest(terminator)->region_index,
+      };
+      for (int j = 0; j < 2; ++j) {
+        if (targets[j] <= i) state->loop_headers[targets[j]] = true;
+      }
+    }
   }
   IREE_RETURN_IF_ERROR(
       loom_metal_air_emit_prologue(state, state->blocks[0], metadata));
@@ -1798,19 +2002,40 @@ static iree_status_t loom_metal_air_emit_body(
       // untyped arguments take the type of their first incoming value.
       for (uint16_t j = 0; j < block->arg_count; ++j) {
         const loom_value_id_t arg_id = loom_block_arg_id(block, j);
-        if (loom_metal_air_lookup(state, arg_id) != LOOM_METAL_AIR_NONE) {
-          continue;
-        }
         loom_metal_air_type_t type = LOOM_METAL_AIR_NONE;
         IREE_RETURN_IF_ERROR(loom_metal_air_low_value_type(state, arg_id, &type));
-        if (type == LOOM_METAL_AIR_NONE) {
-          return loom_metal_air_reject(
-              state, state->function_op,
-              "block arguments typed before their first use");
+        loom_metal_air_value_t phi =
+            state->phis[loom_metal_air_ordinal(state, arg_id)];
+        if (phi == LOOM_METAL_AIR_NONE) {
+          if (type == LOOM_METAL_AIR_NONE) {
+            return loom_metal_air_reject(
+                state, state->function_op,
+                "block arguments typed before their first use");
+          }
+          IREE_RETURN_IF_ERROR(
+              loom_metal_air_block_arg(state, block, j, type, &phi));
         }
-        loom_metal_air_value_t phi = LOOM_METAL_AIR_NONE;
-        IREE_RETURN_IF_ERROR(loom_metal_air_block_arg(state, block, j, type, &phi));
+        loom_metal_air_value_t value = phi;
+        if (type == state->i1_type &&
+            loom_metal_air_value_type(state->air, phi) == state->i8_type) {
+          IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+              state->air, air_block, LOOM_METAL_AIR_CAST_TRUNC, phi,
+              state->i1_type, &value));
+        }
+        loom_metal_air_define(state, arg_id, value);
       }
+    }
+    if (state->loop_headers[i]) {
+      // Apple's GPU compiler miscompiles some loops (stale loads of storage
+      // written by an earlier iteration, wrong 64-bit loop-carried offsets);
+      // a thread-scope fence ordering no memory blocks those transformations.
+      loom_metal_air_value_t args[3];
+      for (int j = 0; j < 3; ++j) {
+        IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0, &args[j]));
+      }
+      IREE_RETURN_IF_ERROR(loom_metal_air_call(
+          state, air_block, "air.atomic.fence", LOOM_METAL_AIR_NONE, args, 3,
+          LOOM_METAL_AIR_ATTRS_ATOMIC, NULL));
     }
     for (const loom_op_t* op = block->first_op; op && state->accepted;
          op = op->next_op) {
@@ -1859,6 +2084,13 @@ iree_status_t loom_metal_air_emit_kernel(
   if (iree_status_is_ok(status)) {
     memset(state.values, 0,
            state.value_domain.value_count * sizeof(*state.values));
+    status = iree_arena_allocate_array(arena, state.value_domain.value_count,
+                                       sizeof(*state.phis),
+                                       (void**)&state.phis);
+  }
+  if (iree_status_is_ok(status)) {
+    memset(state.phis, 0,
+           state.value_domain.value_count * sizeof(*state.phis));
     status = loom_metal_air_define_kernel(&state, max_threads);
   }
   if (iree_status_is_ok(status)) {
