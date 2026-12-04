@@ -2263,8 +2263,8 @@ static iree_status_t loom_metal_storage_address(
     const uint64_t count =
         element_bytes ? (byte_length + element_bytes - 1) / element_bytes : 1;
     IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
-        &state->prologue, "  %s alignas(%" PRIu64 ") ",
-        workgroup ? "threadgroup" : "thread", alignment));
+        &state->prologue, "  alignas(%" PRIu64 ") %s ", alignment,
+        workgroup ? "threadgroup" : "thread"));
     IREE_RETURN_IF_ERROR(loom_metal_append_pointee(&state->prologue, type));
     IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
         &state->prologue, " s%u[%" PRIu64 "];\n", binding->variable,
@@ -2332,17 +2332,18 @@ static bool loom_metal_is_identifier(iree_string_view_t name) {
 static iree_status_t loom_metal_append_internal_name(
     iree_string_builder_t* builder, const loom_module_t* module,
     loom_symbol_ref_t ref) {
-  IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
-      builder, "loom_f%u_", (unsigned)ref.symbol_id));
   const iree_string_view_t name = loom_metal_symbol_name(module, ref);
-  for (iree_host_size_t i = 0; i < name.size && i < 48; ++i) {
-    const char c = name.data[i];
+  char sanitized[49];
+  iree_host_size_t length = 0;
+  for (; length < name.size && length + 1 < sizeof(sanitized); ++length) {
+    const char c = name.data[length];
     const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                       (c >= '0' && c <= '9') || c == '_';
-    IREE_RETURN_IF_ERROR(iree_string_builder_append_inline(builder, 1, NULL));
-    builder->buffer[builder->size - 1] = keep ? c : '_';
+    sanitized[length] = keep ? c : '_';
   }
-  return iree_ok_status();
+  return iree_string_builder_append_format(builder, "loom_f%u_%.*s",
+                                           (unsigned)ref.symbol_id,
+                                           (int)length, sanitized);
 }
 
 static iree_status_t loom_metal_emit_op(loom_metal_function_state_t* state,
