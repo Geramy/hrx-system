@@ -13,6 +13,7 @@
 #include "loom/ops/index/ops.h"
 #include "loom/ops/kernel/launch_config.h"
 #include "loom/ops/kernel/ops.h"
+#include "loom/ops/op_defs.h"
 #include "loom/ops/scalar/combining.h"
 #include "loom/ops/scalar/ops.h"
 #include "loom/ops/scf/ops.h"
@@ -79,6 +80,10 @@ typedef struct loom_kernel_workgroup_collective_state_t {
   loom_value_id_t lane_id;
   // Predicate selecting each subgroup's publication leader.
   loom_value_id_t lane_is_zero;
+  // Function entry operation for a collective that may repeat, or NULL.
+  // Scratch is allocated before it, so every execution addresses one
+  // allocation.
+  const loom_op_t* scratch_anchor;
 } loom_kernel_workgroup_collective_state_t;
 
 static loom_kernel_subgroup_scan_mode_t
@@ -240,6 +245,20 @@ static iree_status_t loom_kernel_workgroup_build_index_constant(
   return iree_ok_status();
 }
 
+// Returns the function's first operation when |op| may execute repeatedly, or
+// NULL when its scratch can stay beside it. Repetition comes from the retained
+// fact table; a missing table is treated as repeating.
+static const loom_op_t* loom_kernel_workgroup_scratch_anchor(
+    const loom_target_legalization_context_t* context, const loom_op_t* op) {
+  if (context->fact_table &&
+      !loom_value_fact_table_block_may_repeat(context->fact_table,
+                                              op->parent_block)) {
+    return NULL;
+  }
+  return loom_region_entry_block(loom_func_like_body(context->function))
+      ->first_op;
+}
+
 static iree_status_t loom_kernel_workgroup_collective_state_initialize_base(
     loom_target_legalization_context_t* context, const loom_op_t* op,
     loom_combining_kind_t kind, uint8_t math_flags,
@@ -257,6 +276,7 @@ static iree_status_t loom_kernel_workgroup_collective_state_initialize_base(
       .subgroup_id = LOOM_VALUE_ID_INVALID,
       .lane_id = LOOM_VALUE_ID_INVALID,
       .lane_is_zero = LOOM_VALUE_ID_INVALID,
+      .scratch_anchor = loom_kernel_workgroup_scratch_anchor(context, op),
   };
   return loom_kernel_workgroup_build_index_constant(
       out_state, 0, out_state->index_type, &out_state->zero_index);
@@ -382,7 +402,7 @@ static iree_status_t loom_kernel_workgroup_build_logical_value(
   return iree_ok_status();
 }
 
-static iree_status_t loom_kernel_workgroup_build_scratch(
+static iree_status_t loom_kernel_workgroup_build_scratch_at_insertion(
     loom_kernel_workgroup_collective_state_t* state,
     loom_kernel_workgroup_payload_t* payload) {
   loom_value_id_t byte_count = LOOM_VALUE_ID_INVALID;
@@ -406,6 +426,25 @@ static iree_status_t loom_kernel_workgroup_build_scratch(
       view_type, state->location, &view_op));
   payload->scratch_view = loom_buffer_view_result(view_op);
   return iree_ok_status();
+}
+
+// A collective that may repeat reuses one scratch allocation across
+// executions. Its slot discipline already orders that reuse: partial slots are
+// rewritten only after the previous publication barrier, and the result slot
+// only after the next execution's partial barrier. An allocation per execution
+// would instead require proving every earlier instance dead at a fixed slot.
+static iree_status_t loom_kernel_workgroup_build_scratch(
+    loom_kernel_workgroup_collective_state_t* state,
+    loom_kernel_workgroup_payload_t* payload) {
+  if (state->scratch_anchor == NULL) {
+    return loom_kernel_workgroup_build_scratch_at_insertion(state, payload);
+  }
+  const loom_builder_ip_t saved = loom_builder_save(state->builder);
+  loom_builder_set_before(state->builder, state->scratch_anchor);
+  iree_status_t status =
+      loom_kernel_workgroup_build_scratch_at_insertion(state, payload);
+  loom_builder_restore(state->builder, saved);
+  return status;
 }
 
 static iree_status_t loom_kernel_workgroup_build_element_index(

@@ -1076,3 +1076,91 @@ kernel.def target(@logical) @preserved_logical() {
   test.use %total, %prefix : f32, f32
   kernel.return
 }
+
+// ====
+// RUN: pass target-legalize{mode=eager,policy=reference-only},canonicalize,cse,dce
+
+// A collective that may repeat allocates its scratch at function entry, so
+// every iteration reuses one allocation under its own slot discipline.
+test.target<dense_subgroups> @target {subgroup_size = 2}
+
+kernel.def target(@target) @loop_reduction() {
+  %unit = index.constant 1 : index
+  %items = index.constant 4 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%items, %unit, %unit) : index
+} launch(%value: i32, %count: index) {
+  %zero = index.constant 0 : index
+  %step = index.constant 1 : index
+  %result = scf.for %i = [%zero to %count step %step](%partial = %value : i32) -> (i32) {
+    %total = kernel.workgroup.reduce<addi> %partial : i32
+    scf.yield %total : i32
+  }
+  test.use %result : i32
+  kernel.return
+}
+
+// ----
+test.target<dense_subgroups> @target {subgroup_size = 2}
+
+kernel.def target(@target) @loop_reduction() {
+  %unit = index.constant 1 : index
+  %items = index.constant 4 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%items, %unit, %unit) : index
+} launch(%value: i32, %count: index) {
+  %15 = index.constant 12 : offset
+  %16 = buffer.alloca<workgroup> align(4) %15 : buffer
+  %17 = index.constant 0 : offset
+  %18 = buffer.view %16[%17] : buffer -> view<3xi32>
+  %zero = index.constant 0 : index
+  %step = index.constant 1 : index
+  %result = scf.for %i = [%zero to %count step %step](%partial = %value : i32) -> (i32) {
+    %11 = kernel.subgroup.id : index
+    %12 = kernel.subgroup.lane.id : index
+    %13 = index.cmp eq, %12, %zero : index
+    %65 = scalar.constant 2 : i32
+    %66 = kernel.subgroup.active.mask : i32
+    %67 = scalar.ctpopi %66 : i32
+    %87 = index.cast %12 : index to i32
+    %106 = scalar.constant 0 : i32
+    %124 = scalar.constant -1 : i32
+    %125 = scalar.addi %87, %124 : i32
+    %122 = scalar.constant 1 : i32
+    %123 = scalar.shrui %125, %122 : i32
+    %92 = scalar.cmpi eq, %123, %106 : i32
+    %93 = scalar.cmpi ult, %125, %65 : i32
+    %95 = scalar.andi %92, %93 : i1
+    %96 = scf.select %95, %125, %87 : i32
+    %121 = scalar.andi %96, %122 : i32
+    %98, %99 = kernel.subgroup.shuffle<index> %partial, %121, %65 : i32, i32, i32
+    %100 = scalar.andi %95, %99 : i1
+    %71 = scalar.addi %98, %partial : i32
+    %72 = scf.select %100, %71, %partial : i32
+    %119 = scalar.addi %67, %124 : i32
+    %74, %75 = kernel.subgroup.shuffle<index> %72, %119, %65 : i32, i32, i32
+    scf.if %13 {
+      view.store %74, %18[%11] : i32, view<3xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %19 = index.cmp eq, %11, %zero : index
+    %23 = index.constant 2 : index
+    scf.if %19 {
+      %24 = view.load %18[%12] : view<3xi32> -> i32
+      %29 = kernel.subgroup.active.mask : i32
+      %30 = scalar.ctpopi %29 : i32
+      %61, %62 = kernel.subgroup.shuffle<index> %24, %121, %65 : i32, i32, i32
+      %63 = scalar.andi %95, %62 : i1
+      %34 = scalar.addi %61, %24 : i32
+      %35 = scf.select %63, %34, %24 : i32
+      %111 = scalar.addi %30, %124 : i32
+      %37, %38 = kernel.subgroup.shuffle<index> %35, %111, %65 : i32, i32, i32
+      scf.if %13 {
+        view.store %37, %18[%23] : i32, view<3xi32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %total = view.load %18[%23] : view<3xi32> -> i32
+    scf.yield %total : i32
+  }
+  test.use %result : i32
+  kernel.return
+}
