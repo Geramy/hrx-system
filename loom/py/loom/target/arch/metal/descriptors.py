@@ -340,6 +340,13 @@ def _float_descriptors() -> tuple[Descriptor, ...]:
             _pure(operation, ("lhs", "rhs"), category=CATEGORY_FLOAT)
             for operation in FLOAT_BINARY_OPERATIONS
         ),
+        # air.fmin/air.fmax leave the sign of a zero result unspecified; the
+        # ordered forms resolve equal operands by combining their sign bits so
+        # -0 orders below +0.
+        *(
+            _pure(f"{operation}.ordered", ("lhs", "rhs"), category=CATEGORY_FLOAT)
+            for operation in ("fmin", "fmax")
+        ),
         *(
             _pure(operation, ("input",), category=CATEGORY_FLOAT)
             for operation in FLOAT_UNARY_OPERATIONS

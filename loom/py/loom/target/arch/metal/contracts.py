@@ -63,6 +63,7 @@ from loom.target.contracts import (
     SourceMemoryRootKind,
     SourceOpProject,
     TypePattern,
+    UnsupportedRule,
     ValueAliasRule,
     ValueProject,
     ValueRef,
@@ -385,6 +386,14 @@ _FLOAT_BINARY = (
     ("mulf", "fmul"),
     ("divf", "fdiv"),
     ("remf", "frem"),
+    ("minnumf", "fmin.ordered"),
+    ("maxnumf", "fmax.ordered"),
+)
+
+# Number-preferring extrema order -0 below +0 and return a quiet NaN when both
+# operands are NaN. With nnan and nsz neither case is observable, so the bare
+# AIR intrinsic suffices.
+_FLOAT_NUMBER_EXTREMA_NSZ = (
     ("minnumf", "fmin"),
     ("maxnumf", "fmax"),
 )
@@ -435,6 +444,27 @@ def _arithmetic_rules() -> tuple[DescriptorRule, ...]:
         source_op = _vector_op(name)
         if source_op is not None:
             rules.append(_binary(source_op, f"metal.{operation}", _FLOAT_VECTOR))
+    nsz = (
+        Guard.instance_flags_has_all("fastmath", "nnan"),
+        Guard.instance_flags_has_all("fastmath", "nsz"),
+    )
+    for name, operation in _FLOAT_NUMBER_EXTREMA_NSZ:
+        rules.append(
+            _binary(
+                _scalar_op(name), f"metal.{operation}", _FLOAT, guards=nsz, priority=1
+            )
+        )
+        source_op = _vector_op(name)
+        if source_op is not None:
+            rules.append(
+                _binary(
+                    source_op,
+                    f"metal.{operation}",
+                    _FLOAT_VECTOR,
+                    guards=nsz,
+                    priority=1,
+                )
+            )
     for name, operation in _FLOAT_UNARY:
         rules.append(_unary(_scalar_op(name), f"metal.{operation}", _FLOAT))
         source_op = _vector_op(name)
@@ -1553,6 +1583,25 @@ def _atomic_rules() -> tuple[DescriptorRule, ...]:
 
 
 # ============================================================================
+# Reference fallbacks
+# ============================================================================
+
+# AIR fmin/fmax have minnum/maxnum semantics. NaN-propagating minimum and
+# maximum are rejected so the shared IEEE extrema recipes compose them from
+# comparisons, selects and the native minnum/maxnum forms.
+_IEEE_EXTREMA_OPS = (
+    scalar_arithmetic.scalar_minimumf,
+    scalar_arithmetic.scalar_maximumf,
+    vector.vector_minimumf,
+    vector.vector_maximumf,
+)
+
+
+def _reference_fallback_rules() -> tuple[UnsupportedRule, ...]:
+    return tuple(UnsupportedRule(source_op=op) for op in _IEEE_EXTREMA_OPS)
+
+
+# ============================================================================
 # Fragment
 # ============================================================================
 
@@ -1586,5 +1635,6 @@ METAL_AIR_CORE_CONTRACT_FRAGMENT = ContractFragment(
         *_subgroup_rules(),
         *_barrier_rules(),
         *_atomic_rules(),
+        *_reference_fallback_rules(),
     ),
 )
