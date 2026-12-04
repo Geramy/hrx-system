@@ -4,9 +4,11 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+from loom.dialect.globals import defs as globals_defs
 from loom.dialect.index import defs as index
 from loom.dialect.kernel import defs as kernel
 from loom.dialect.scalar import conversion
+from loom.dialect.scf import defs as scf
 from loom.dialect.vector import defs as vector
 from loom.dialect.view import defs as view
 from loom.target.arch.metal.contracts import (
@@ -18,6 +20,7 @@ from loom.target.contracts import (
     DescriptorMatrixRule,
     DescriptorRule,
     GuardKind,
+    RecipeRule,
     SourceMemoryAddressBase,
     SourceMemoryAddressLayout,
     SourceMemoryOperation,
@@ -64,6 +67,7 @@ def test_fragment_publishes_the_air_core_header():
     )
     assert sorted(METAL_AIR_CORE_CONTRACT_DIALECT_OPS) == [
         "buffer",
+        "global",
         "index",
         "kernel",
         "scalar",
@@ -220,3 +224,18 @@ def test_simdgroup_matrix_memory_covers_spaces_elements_and_layouts():
         for byte_count in (2, 4)
         for transpose in (0, 1)
     }
+
+
+def test_read_only_global_loads_lower_through_the_target_recipe():
+    recipes = [
+        case
+        for case in _CASES
+        if isinstance(case, RecipeRule) and case.source_op is globals_defs.global_load
+    ]
+    assert len(recipes) == 1
+    assert "global" in METAL_AIR_CORE_CONTRACT_DIALECT_OPS
+
+
+def test_buffer_select_uses_the_device_pointer_select():
+    keys = [_emitted_keys(rule) for rule in _rules(scf.scf_select)]
+    assert ["metal.select.device"] in keys

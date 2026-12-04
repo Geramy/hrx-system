@@ -268,6 +268,15 @@ _ALIGNMENT_IMMEDIATE = Immediate(
     default_value=1,
 )
 
+# Read-only data symbol whose bytes back a constant-address-space global.
+_DATA_SYMBOL_IMMEDIATE = Immediate(
+    "symbol",
+    ImmediateKind.ORDINAL,
+    flags=(ImmediateFlag.SYMBOLIC, ImmediateFlag.DATA_SYMBOL),
+    bit_width=32,
+    unsigned_max=(2**32) - 1,
+)
+
 _TRANSPOSE_IMMEDIATE = Immediate(
     "transpose",
     ImmediateKind.UNSIGNED,
@@ -378,6 +387,23 @@ def _compare_descriptors() -> tuple[Descriptor, ...]:
             ("condition", "true_value", "false_value"),
             category=CATEGORY_COMPARE,
         ),
+        Descriptor(
+            key="metal.select.device",
+            mnemonic="select.device",
+            semantic_tag="metal.select.device",
+            operands=(
+                Operand("dst", OperandRole.RESULT, _DEVICE_POINTER_ALT),
+                _operand("condition"),
+                Operand("true_value", OperandRole.OPERAND, _DEVICE_POINTER_ALT),
+                Operand("false_value", OperandRole.OPERAND, _DEVICE_POINTER_ALT),
+            ),
+            asm_forms=_asm(
+                results=("dst",), operands=("condition", "true_value", "false_value")
+            ),
+            schedule_class=_SCHEDULE_ALU,
+            flags=(DescriptorFlag.DEAD_REMOVABLE, DescriptorFlag.SAFE_TO_SPECULATE),
+            category=CATEGORY_COMPARE,
+        ),
     )
 
 
@@ -428,6 +454,24 @@ def _pointer_descriptor(
         schedule_class=_SCHEDULE_ALU,
         flags=(DescriptorFlag.DEAD_REMOVABLE, DescriptorFlag.SAFE_TO_SPECULATE),
         category=CATEGORY_MEMORY,
+    )
+
+
+def _global_descriptors() -> tuple[Descriptor, ...]:
+    # The address of a read-only data symbol. Loads through it use the
+    # ordinary device load descriptors; AIR keeps the constant address space.
+    return (
+        Descriptor(
+            key="metal.global_address",
+            mnemonic="global_address",
+            semantic_tag="metal.global_address",
+            operands=(Operand("dst", OperandRole.RESULT, _DEVICE_POINTER_ALT),),
+            immediates=(_DATA_SYMBOL_IMMEDIATE,),
+            asm_forms=_asm(results=("dst",), immediates=("symbol",)),
+            schedule_class=_SCHEDULE_CONST,
+            flags=(DescriptorFlag.DEAD_REMOVABLE, DescriptorFlag.SAFE_TO_SPECULATE),
+            category=CATEGORY_MEMORY,
+        ),
     )
 
 
@@ -754,6 +798,7 @@ METAL_AIR_CORE_DESCRIPTOR_SET = DescriptorSet(
         *_memory_descriptors(
             "threadgroup", MemorySpace.WORKGROUP, _THREADGROUP_POINTER_ALT
         ),
+        *_global_descriptors(),
         *_simdgroup_matrix_memory_descriptors(
             "device", MemorySpace.GLOBAL, _DEVICE_POINTER_ALT
         ),

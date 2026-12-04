@@ -17,7 +17,7 @@ from loom.target.arch.metal.descriptors import (
     REG_THREADGROUP_POINTER,
     REG_VALUE,
 )
-from loom.target.low_descriptors import ImmediateKind
+from loom.target.low_descriptors import ImmediateFlag, ImmediateKind
 
 _DESCRIPTORS = {
     descriptor.key: descriptor for descriptor in METAL_AIR_CORE_DESCRIPTOR_SET.descriptors
@@ -124,3 +124,17 @@ def test_simdgroup_matrix_descriptors_take_space_pointers_and_lane_values():
         "rhs",
         "acc",
     ]
+
+
+def test_global_address_names_a_read_only_data_symbol():
+    descriptor = _DESCRIPTORS["metal.global_address"]
+    assert _classes("metal.global_address", "dst") == {REG_DEVICE_POINTER}
+    (symbol,) = descriptor.immediates
+    assert symbol.field_name == "symbol"
+    assert ImmediateFlag.DATA_SYMBOL in symbol.flags
+
+
+def test_device_select_chooses_between_device_pointers():
+    for field in ("dst", "true_value", "false_value"):
+        assert _classes("metal.select.device", field) == {REG_DEVICE_POINTER}
+    assert _classes("metal.select.device", "condition") == {REG_VALUE}

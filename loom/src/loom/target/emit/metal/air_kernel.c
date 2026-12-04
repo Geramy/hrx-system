@@ -14,6 +14,7 @@
 #include "loom/codegen/low/representation_binding.h"
 #include "loom/ir/local_value_domain.h"
 #include "loom/ir/module.h"
+#include "loom/ops/global/ops.h"
 #include "loom/ops/low/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/records/target_records.h"
@@ -147,6 +148,8 @@ typedef struct loom_metal_air_kernel_state_t {
   loom_metal_air_type_t device_pointer_type;
   loom_metal_air_type_t threadgroup_pointer_type;
   loom_metal_air_type_t push_pointer_type;
+  // Number of read-only data globals emitted, for unique names.
+  uint32_t rodata_global_count;
 
   loom_metal_air_attribute_list_t attrs[LOOM_METAL_AIR_ATTRS_COUNT_];
 } loom_metal_air_kernel_state_t;
@@ -1037,6 +1040,34 @@ static iree_status_t loom_metal_air_emit_math(
                                         LOOM_METAL_AIR_ATTRS_PURE);
 }
 
+static bool loom_metal_air_type_is_bfloat(loom_metal_air_kernel_state_t* state,
+                                          loom_metal_air_type_t type) {
+  return loom_metal_air_type_kind(state->air,
+                                  loom_metal_air_scalar_of(state, type)) ==
+         LOOM_METAL_AIR_TYPE_BFLOAT;
+}
+
+// Converts between bfloat and wider floats with air.convert, as the Metal
+// compiler does. The Metal backend folds an fptrunc of an fpext from bfloat to
+// half into a reinterpretation of the bfloat bits, so bfloat never reaches
+// fpext/fptrunc.
+static iree_status_t loom_metal_air_emit_bfloat_convert(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    loom_metal_air_type_t result_type) {
+  char name[96] = "air.convert.f.";
+  loom_metal_air_append_type_suffix(state, result_type, name, sizeof(name));
+  const size_t length = strlen(name);
+  snprintf(name + length, sizeof(name) - length, ".f.");
+  loom_metal_air_append_type_suffix(
+      state, loom_metal_air_value_type(state->air, packet->operands[0]), name,
+      sizeof(name));
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(state, packet->block, name,
+                                           result_type, packet->operands, 1,
+                                           LOOM_METAL_AIR_ATTRS_PURE, &value));
+  return loom_metal_air_finish(state, packet, value);
+}
+
 static iree_status_t loom_metal_air_emit_cast(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     loom_metal_air_cast_op_t cast_op) {
@@ -1057,6 +1088,12 @@ static iree_status_t loom_metal_air_emit_cast(
   }
   if (result_type == input_type) {
     return loom_metal_air_finish(state, packet, input);
+  }
+  if ((cast_op == LOOM_METAL_AIR_CAST_FPEXT ||
+       cast_op == LOOM_METAL_AIR_CAST_FPTRUNC) &&
+      (loom_metal_air_type_is_bfloat(state, input_type) ||
+       loom_metal_air_type_is_bfloat(state, result_type))) {
+    return loom_metal_air_emit_bfloat_convert(state, packet, result_type);
   }
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
@@ -1659,6 +1696,67 @@ static iree_status_t loom_metal_air_emit_simdgroup_matrix_store(
                              LOOM_METAL_AIR_ATTRS_CONVERGENT, NULL);
 }
 
+// Read-only data becomes a program-scope global in the constant address space,
+// where Metal places program-scope data. Loads take the address space from the
+// pointer, so the global is used directly rather than cast to device memory.
+static iree_status_t loom_metal_air_emit_global_address(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  const loom_symbol_ref_t ref =
+      loom_attr_as_symbol(loom_low_immediate_attr(packet->attrs, 0));
+  const loom_op_t* definition =
+      state->module->symbols.entries[ref.symbol_id].defining_op;
+  if (!definition || !loom_global_rodata_def_isa(definition)) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "read-only data defined in the module");
+  }
+  const iree_const_byte_span_t contents =
+      loom_global_rodata_def_contents(definition);
+  const uint64_t byte_length = iree_max(1, contents.data_length);
+  loom_metal_air_type_t array_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_array(state->air, state->i8_type,
+                                                 byte_length, &array_type));
+  loom_metal_air_value_t* bytes = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate(
+      state->arena, byte_length * sizeof(*bytes), (void**)&bytes));
+  for (uint64_t i = 0; i < byte_length; ++i) {
+    const uint8_t byte = i < contents.data_length ? contents.data[i] : 0;
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_const_int(state->air, state->i8_type, byte, &bytes[i]));
+  }
+  loom_metal_air_value_t initializer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_aggregate(
+      state->air, array_type, bytes, byte_length, &initializer));
+  char name[160];
+  snprintf(name, sizeof(name), "%.*s.rodata.%u",
+           (int)state->options->export_name.size,
+           state->options->export_name.data, state->rodata_global_count++);
+  const int64_t alignment = loom_global_rodata_def_has_alignment(definition)
+                                ? loom_global_rodata_def_alignment(definition)
+                                : 1;
+  const loom_metal_air_global_options_t options = {
+      .name = iree_make_cstring_view(name),
+      .value_type = array_type,
+      .address_space = LOOM_METAL_AIR_ADDRESS_SPACE_CONSTANT,
+      .initializer = initializer,
+      .alignment = alignment > 0 ? (uint32_t)alignment : 1,
+      .is_constant = true,
+      .linkage = LOOM_METAL_AIR_LINKAGE_INTERNAL,
+  };
+  loom_metal_air_value_t global = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_module_add_global(state->air, &options, &global));
+  loom_metal_air_type_t pointer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      state->air, state->i8_type, LOOM_METAL_AIR_ADDRESS_SPACE_CONSTANT,
+      &pointer_type));
+  loom_metal_air_value_t pointer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, packet->block, LOOM_METAL_AIR_CAST_BITCAST, global,
+      pointer_type, &pointer));
+  return loom_metal_air_finish(state, packet, pointer);
+}
+
 static iree_status_t loom_metal_air_emit_simdgroup_matrix_mma(
     loom_metal_air_kernel_state_t* state,
     const loom_metal_air_packet_t* packet) {
@@ -1894,7 +1992,8 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_cmp(state, packet, LOOM_METAL_AIR_FCMP_UNO);
     case METAL_AIR_CORE_DESCRIPTOR_REF_FCMP_TRUE:
       return loom_metal_air_emit_cmp(state, packet, LOOM_METAL_AIR_FCMP_TRUE);
-    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT: {
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT_DEVICE: {
       loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
       IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
           state->air, packet->block, 0, in[0], in[1], in[2], &value));
@@ -1995,6 +2094,8 @@ static iree_status_t loom_metal_air_emit_packet(
           state, packet, loom_low_immediate_attr(packet->attrs, 0).i64 != 0);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA:
       return loom_metal_air_emit_simdgroup_matrix_mma(state, packet);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_GLOBAL_ADDRESS:
+      return loom_metal_air_emit_global_address(state, packet);
 
 #define LOOM_METAL_AIR_ATOMIC_CASES(SPACE, IS_THREADGROUP)          \
   case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_ADD_##SPACE:            \

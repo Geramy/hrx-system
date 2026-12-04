@@ -18,6 +18,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 
 from loom.dialect.buffer import ALL_BUFFER_OPS
+from loom.dialect.globals import ALL_GLOBAL_OPS
+from loom.dialect.globals import defs as globals_defs
 from loom.dialect.buffer import defs as buffer
 from loom.dialect.index import ALL_INDEX_OPS
 from loom.dialect.index import defs as index
@@ -44,6 +46,7 @@ from loom.target.arch.metal.descriptors import (
 )
 from loom.target.contracts import (
     AttrProject,
+    Buffer,
     ContractFragment,
     DescriptorEmitForm,
     DescriptorMatrixRule,
@@ -51,6 +54,7 @@ from loom.target.contracts import (
     EmitDescriptorOp,
     Guard,
     OrdinalValueAliasRule,
+    RecipeRule,
     ReductionDescriptorCase,
     Scalar,
     SourceMemoryAddressBase,
@@ -697,6 +701,20 @@ def _compare_rules() -> tuple[DescriptorRule, ...]:
                 operands=select_fields,
             )
         )
+    # Buffers are device pointers; LLVM selects between pointers directly.
+    rules.append(
+        _direct(
+            scf.scf_select,
+            "metal.select.device",
+            {
+                "condition": _I1,
+                "true_value": Buffer(),
+                "false_value": Buffer(),
+                "result": Buffer(),
+            },
+            operands=select_fields,
+        )
+    )
     for condition_type, value_type in (
         (_I1, _LOGIC_VECTOR),
         (_I1, _FLOAT_VECTOR),
@@ -1696,6 +1714,7 @@ def _reference_fallback_rules() -> tuple[UnsupportedRule, ...]:
 
 METAL_AIR_CORE_CONTRACT_DIALECT_OPS = {
     "buffer": ALL_BUFFER_OPS,
+    "global": ALL_GLOBAL_OPS,
     "index": ALL_INDEX_OPS,
     "kernel": ALL_KERNEL_OPS,
     "scalar": ALL_SCALAR_OPS,
@@ -1725,6 +1744,8 @@ METAL_AIR_CORE_CONTRACT_FRAGMENT = ContractFragment(
         *_barrier_rules(),
         *_atomic_rules(),
         *_simdgroup_matrix_rules(),
+        # Read-only data symbols lower in lower/global.c to metal.global_address.
+        RecipeRule(source_op=globals_defs.global_load),
         DescriptorMatrixRule(source_op=vector.vector_mma, source="vector_mma"),
         *_reference_fallback_rules(),
     ),

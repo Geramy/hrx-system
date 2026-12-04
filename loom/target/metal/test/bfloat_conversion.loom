@@ -1,0 +1,48 @@
+// A bfloat widened to f32 and immediately rounded to f16 is a value
+// conversion, not a reinterpretation of the bfloat bits as half.
+kernel.def @bfloat_to_half() {
+  %unit = index.constant 1 : index
+  %width = index.constant 8 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %rounded: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 7)] : index
+  %at = index.mul %lane, %c4 : index
+  %in = buffer.view %input[%origin] : buffer -> view<32xbf16>
+  %out = buffer.view %rounded[%origin] : buffer -> view<32xf16>
+  %raw = vector.load %in[%at] : view<32xbf16> -> vector<4xbf16>
+  %wide = vector.extf %raw : vector<4xbf16> to vector<4xf32>
+  %half = vector.fptrunc %wide : vector<4xf32> to vector<4xf16>
+  vector.store %half, %out[%at] : vector<4xf16>, view<32xf16>
+  kernel.return
+}
+
+func.def @bfloat_to_half_oracle(%input: buffer, %rounded: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %in = buffer.view %input[%origin] : buffer -> view<32xbf16>
+  %out = buffer.view %rounded[%origin] : buffer -> view<32xf16>
+  scf.for %i = [%c0 to %c32 step %c1] {
+    %v = view.load %in[%i] : view<32xbf16> -> bf16
+    %wide = scalar.extf %v : bf16 to f32
+    %half = scalar.fptrunc %wide : f32 to f16
+    view.store %half, %out[%i] : f16, view<32xf16>
+  }
+  func.return
+}
+
+check.scenario @bfloat_to_half_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-0.5 to 0.5) : tensor<32xbf16>
+    %rounded = check.generate.fill value(0.0) : tensor<32xf16>
+    check.compare<@bfloat_to_half, @bfloat_to_half_oracle>(%input, %rounded) : (tensor<32xbf16>, tensor<32xf16>) -> () {
+      check.expect.bitwise actual(%rounded) expected(%rounded) : tensor<32xf16>
+    }
+  }
+  check.return
+}

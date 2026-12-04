@@ -137,6 +137,7 @@ loom_cc_library(
         "//loom/src/loom/codegen/low:function",
         "//loom/src/loom/codegen/low:representation_binding",
         "//loom/src/loom/ir",
+        "//loom/src/loom/ops/global",
         "//loom/src/loom/ops/low",
         "//loom/src/loom/target:artifact_diagnostics",
         "//loom/src/loom/target:registers",
