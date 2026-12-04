@@ -104,14 +104,15 @@ def test_global_and_workgroup_accesses_address_from_distinct_roots():
             memory = emit.source_memory
             materializer = emit.source_memory_address_materializer
             space = emit.descriptor.key.rsplit(".", 1)[1]
+            # Byte coordinates are root-relative in both spaces, so a view at
+            # a nonzero offset into threadgroup storage is not offset twice.
+            assert materializer.base is SourceMemoryAddressBase.ROOT
             if space == "device":
                 assert memory.root_kind is SourceMemoryRootKind.ANY
-                assert materializer.base is SourceMemoryAddressBase.ROOT
                 assert "global" in memory.memory_spaces
             else:
                 assert space == "threadgroup"
                 assert memory.root_kind is SourceMemoryRootKind.ALLOCA
-                assert materializer.base is SourceMemoryAddressBase.BASE_VIEW
                 assert memory.memory_spaces == ("workgroup",)
             assert materializer.address.key == f"metal.ptr.offset.{space}"
             assert emit.immediates["alignment"] == memory.element_byte_count

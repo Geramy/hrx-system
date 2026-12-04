@@ -902,9 +902,7 @@ def _address_materializer(space: str) -> SourceMemoryAddressMaterializer:
         index_to_coordinate=_descriptor("metal.sext"),
         integer_conversions=_byte_offset_conversions(),
         address=_descriptor(f"metal.ptr.offset.{space}"),
-        base=SourceMemoryAddressBase.ROOT
-        if space == "device"
-        else SourceMemoryAddressBase.BASE_VIEW,
+        base=SourceMemoryAddressBase.ROOT,
         coordinate_type=SourceMemoryAddressCoordinateType.OFFSET,
         const_coordinate_immediate="bits",
     )
