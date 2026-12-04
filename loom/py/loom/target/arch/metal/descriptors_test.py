@@ -102,3 +102,25 @@ def test_simdgroup_collectives_cover_source_reduction_and_broadcast_forms():
     assert [
         operand.field_name for operand in _DESCRIPTORS["metal.simd.broadcast_first"].operands
     ] == ["dst", "value"]
+
+
+def test_simdgroup_matrix_descriptors_take_space_pointers_and_lane_values():
+    for space, pointer_class in _POINTER_CLASSES.items():
+        load = f"metal.simdgroup_matrix_load.{space}"
+        store = f"metal.simdgroup_matrix_store.{space}"
+        assert _classes(load, "address") == {pointer_class}
+        assert _classes(load, "stride") == {REG_VALUE}
+        assert _classes(load, "dst") == {REG_VALUE}
+        assert _classes(store, "address") == {pointer_class}
+        assert _classes(store, "value") == {REG_VALUE}
+        for key in (load, store):
+            (transpose,) = _DESCRIPTORS[key].immediates
+            assert transpose.field_name == "transpose"
+            assert transpose.unsigned_max == 1
+    mma = _DESCRIPTORS["metal.simdgroup_matrix_mma"]
+    assert [operand.field_name for operand in mma.operands] == [
+        "dst",
+        "lhs",
+        "rhs",
+        "acc",
+    ]

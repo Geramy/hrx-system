@@ -15,9 +15,11 @@ from loom.target.arch.metal.contracts import (
 )
 from loom.target.contracts import (
     DescriptorEmitForm,
+    DescriptorMatrixRule,
     DescriptorRule,
     GuardKind,
     SourceMemoryAddressBase,
+    SourceMemoryAddressLayout,
     SourceMemoryOperation,
     SourceMemoryRootKind,
     compile_lower_rule_set,
@@ -175,3 +177,46 @@ def test_vector_construction_inserts_each_lane_after_the_first():
     assert four_lane
     for rule in four_lane:
         assert _emitted_keys(rule) == ["metal.splat"] + ["metal.insertelement"] * 3
+
+
+def test_vector_mma_selects_through_the_descriptor_matrix_query():
+    rules = [
+        case
+        for case in _CASES
+        if isinstance(case, DescriptorMatrixRule)
+        and case.source_op is vector.vector_mma
+    ]
+    assert len(rules) == 1
+
+
+def test_simdgroup_matrix_memory_covers_spaces_elements_and_layouts():
+    seen = set()
+    for source_op, operation in (
+        (vector.vector_fragment_load, "load"),
+        (vector.vector_fragment_store, "store"),
+    ):
+        for rule in _rules(source_op):
+            (emit,) = rule.emit
+            space = emit.descriptor.key.rsplit(".", 1)[1]
+            assert emit.descriptor.key == (
+                f"metal.simdgroup_matrix_{operation}.{space}"
+            )
+            memory = emit.source_memory
+            transpose = emit.immediates["transpose"]
+            assert memory.address_layout is (
+                SourceMemoryAddressLayout.COLUMN_MAJOR
+                if transpose
+                else SourceMemoryAddressLayout.ROW_MAJOR
+            )
+            assert memory.require_subgroup_uniform
+            assert emit.source_memory_address_materializer.base is (
+                SourceMemoryAddressBase.ROOT
+            )
+            seen.add((operation, space, memory.element_byte_count, transpose))
+    assert seen == {
+        (operation, space, byte_count, transpose)
+        for operation in ("load", "store")
+        for space in ("device", "threadgroup")
+        for byte_count in (2, 4)
+        for transpose in (0, 1)
+    }

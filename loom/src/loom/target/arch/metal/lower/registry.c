@@ -11,6 +11,7 @@
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/lower/abi.h"
 #include "loom/target/arch/metal/lower/lower.h"
+#include "loom/target/arch/metal/lower/matrix.h"
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/util/fact_extensions.h"
 
@@ -202,6 +203,11 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
         {
             .fn = loom_metal_source_vector_carrier_supported,
             .user_data = NULL,
+        },
+    .descriptor_matrix =
+        {
+            .options = loom_metal_descriptor_matrix_options,
+            .query = loom_metal_descriptor_matrix_query,
         },
     .contract = LOOM_METAL_CONTRACT,
 };

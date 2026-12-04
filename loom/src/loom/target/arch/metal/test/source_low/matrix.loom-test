@@ -1,0 +1,53 @@
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def target(@target) @f16_f32_mma(%lhs_data: vector<2xf16>, %rhs_data: vector<2xf16>, %init_data: vector<2xf32>) -> (vector<2xf32>) {
+  %m = index.constant 8 : index
+  %n = index.constant 8 : index
+  %k = index.constant 8 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%m, %k] : vector<2xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%k, %n] : vector<2xf16>
+  %init = vector.fragment<init> %init_data shape [%m, %n] : vector<2xf32>
+  %result = vector.mma %lhs, %rhs, %init : vector<2xf16>, vector<2xf16>, vector<2xf32>
+  func.return %result : vector<2xf32>
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @f16_f32_mma(%lhs: reg<metal.value : vector<2xf16>>, %rhs: reg<metal.value : vector<2xf16>>, %init: reg<metal.value : vector<2xf32>>) -> (reg<metal.value : vector<2xf32>>) asm {
+  %result = simdgroup_matrix_mma %lhs, %rhs, %init : reg<metal.value : vector<2xf32>>
+  return %result
+}
+
+// ====
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @fragment_memory() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %eight = index.constant 8 : index
+  %column = encoding.layout.strided [1, %eight] : encoding<layout>
+  %row_view = buffer.view %input[%origin] : buffer -> view<8x16xf16>
+  %column_view = buffer.view %output[%origin] : buffer -> view<8x8xf16, %column>
+  %tile = vector.fragment.load<lhs> %row_view[0, 8] shape [%eight, %eight] : view<8x16xf16> -> vector<2xf16>
+  vector.fragment.store<result> %tile, %column_view[0, 0] shape [%eight, %eight] : vector<2xf16>, view<8x8xf16, %column>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @fragment_memory() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %12 = const 16 : reg<metal.value : offset>
+  %13 = ptr.offset.device %input, %12
+  %tile = simdgroup_matrix_load.device %13, %12, 0 : reg<metal.value : vector<2xf16>>
+  %16 = const 0 : reg<metal.value : offset>
+  %17 = ptr.offset.device %output, %16
+  %18 = const 8 : reg<metal.value : offset>
+  simdgroup_matrix_store.device %17, %18, %tile, 1
+  return
+}

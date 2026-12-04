@@ -268,6 +268,13 @@ _ALIGNMENT_IMMEDIATE = Immediate(
     default_value=1,
 )
 
+_TRANSPOSE_IMMEDIATE = Immediate(
+    "transpose",
+    ImmediateKind.UNSIGNED,
+    bit_width=1,
+    unsigned_max=1,
+)
+
 _LANE_IMMEDIATE = Immediate(
     "lane",
     ImmediateKind.UNSIGNED,
@@ -424,6 +431,53 @@ def _pointer_descriptor(
     )
 
 
+def _simdgroup_matrix_memory_descriptors(
+    space_name: str, space: MemorySpace, alternatives: tuple[RegClassAlt, ...]
+) -> tuple[Descriptor, ...]:
+    # One 8x8 simdgroup_matrix tile: an element stride between rows (columns
+    # when transposed) and the lane's two fragment elements.
+    address = Operand("address", OperandRole.RESOURCE, alternatives)
+    return (
+        Descriptor(
+            key=f"metal.simdgroup_matrix_load.{space_name}",
+            mnemonic=f"simdgroup_matrix_load.{space_name}",
+            semantic_tag=f"metal.simdgroup_matrix_load.{space_name}",
+            operands=(_result(), address, _operand("stride")),
+            immediates=(_TRANSPOSE_IMMEDIATE,),
+            asm_forms=_asm(
+                results=("dst",),
+                operands=("address", "stride"),
+                immediates=("transpose",),
+            ),
+            effects=(
+                _memory_effect(EffectKind.READ, space),
+                Effect(EffectKind.CONVERGENT, flags=(EffectFlag.ORDERED,)),
+            ),
+            schedule_class=_SCHEDULE_LOAD,
+            flags=(DescriptorFlag.SIDE_EFFECTING,),
+            category=CATEGORY_MEMORY,
+        ),
+        Descriptor(
+            key=f"metal.simdgroup_matrix_store.{space_name}",
+            mnemonic=f"simdgroup_matrix_store.{space_name}",
+            semantic_tag=f"metal.simdgroup_matrix_store.{space_name}",
+            operands=(address, _operand("stride"), _operand("value")),
+            immediates=(_TRANSPOSE_IMMEDIATE,),
+            asm_forms=_asm(
+                operands=("address", "stride", "value"),
+                immediates=("transpose",),
+            ),
+            effects=(
+                _memory_effect(EffectKind.WRITE, space),
+                Effect(EffectKind.CONVERGENT, flags=(EffectFlag.ORDERED,)),
+            ),
+            schedule_class=_SCHEDULE_STORE,
+            flags=(DescriptorFlag.SIDE_EFFECTING,),
+            category=CATEGORY_MEMORY,
+        ),
+    )
+
+
 def _memory_descriptors(
     space_name: str, space: MemorySpace, alternatives: tuple[RegClassAlt, ...]
 ) -> tuple[Descriptor, ...]:
@@ -570,6 +624,11 @@ def _simdgroup_descriptors() -> tuple[Descriptor, ...]:
         _convergent("simd.active_mask", (), CATEGORY_SIMDGROUP),
         _convergent("simd.any", ("value",), CATEGORY_SIMDGROUP),
         _convergent("simd.all", ("value",), CATEGORY_SIMDGROUP),
+        # One 8x8x8 simdgroup_matrix multiply-accumulate; each lane carries its
+        # two elements of every operand and of the result.
+        _convergent(
+            "simdgroup_matrix_mma", ("lhs", "rhs", "acc"), CATEGORY_SIMDGROUP
+        ),
     )
 
 
@@ -693,6 +752,12 @@ METAL_AIR_CORE_DESCRIPTOR_SET = DescriptorSet(
         *_vector_descriptors(),
         *_memory_descriptors("device", MemorySpace.GLOBAL, _DEVICE_POINTER_ALT),
         *_memory_descriptors(
+            "threadgroup", MemorySpace.WORKGROUP, _THREADGROUP_POINTER_ALT
+        ),
+        *_simdgroup_matrix_memory_descriptors(
+            "device", MemorySpace.GLOBAL, _DEVICE_POINTER_ALT
+        ),
+        *_simdgroup_matrix_memory_descriptors(
             "threadgroup", MemorySpace.WORKGROUP, _THREADGROUP_POINTER_ALT
         ),
         *_builtin_descriptors(),

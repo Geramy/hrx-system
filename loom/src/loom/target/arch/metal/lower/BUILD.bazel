@@ -19,11 +19,13 @@ loom_cc_library(
     name = "lower",
     srcs = [
         "abi.c",
+        "matrix.c",
         "registry.c",
     ],
     hdrs = [
         "abi.h",
         "lower.h",
+        "matrix.h",
     ],
     textual_hdrs = ["//loom/src/loom/target/arch/metal/contracts:tables.inl"],
     visibility = [

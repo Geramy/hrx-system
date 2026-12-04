@@ -1462,6 +1462,213 @@ static iree_status_t loom_metal_air_emit_dot4(
   return loom_metal_air_finish(state, packet, sum);
 }
 
+//===----------------------------------------------------------------------===//
+// simdgroup_matrix
+//===----------------------------------------------------------------------===//
+
+// AIR simdgroup_matrix intrinsics take a <64 x T> value whose lanes 0 and 1
+// are the calling lane's two elements of the 8x8 tile; the rest is unused.
+#define LOOM_METAL_AIR_SIMDGROUP_MATRIX_VALUE_LANES 64u
+#define LOOM_METAL_AIR_SIMDGROUP_MATRIX_LANE_ELEMENTS 2u
+#define LOOM_METAL_AIR_SIMDGROUP_MATRIX_SIZE 8u
+
+static iree_status_t loom_metal_air_simdgroup_matrix_type(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_type_t fragment_type,
+    loom_metal_air_type_t* out_type) {
+  return loom_metal_air_type_vector(
+      state->air, loom_metal_air_scalar_of(state, fragment_type),
+      LOOM_METAL_AIR_SIMDGROUP_MATRIX_VALUE_LANES, out_type);
+}
+
+// Copies lanes [0, 2) of |source| into a new undefined value of |type|.
+static iree_status_t loom_metal_air_simdgroup_matrix_copy_lanes(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t source, loom_metal_air_type_t type,
+    loom_metal_air_value_t* out_value) {
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_undef(state->air, type, &value));
+  for (uint32_t lane = 0; lane < LOOM_METAL_AIR_SIMDGROUP_MATRIX_LANE_ELEMENTS;
+       ++lane) {
+    loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, lane, &index));
+    loom_metal_air_value_t element = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
+        state->air, block, source, index, &element));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_insert_element(
+        state->air, block, value, element, index, &value));
+  }
+  *out_value = value;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_metal_air_simdgroup_matrix_widen(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t fragment, loom_metal_air_value_t* out_matrix) {
+  loom_metal_air_type_t matrix_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_type(
+      state, loom_metal_air_value_type(state->air, fragment), &matrix_type));
+  return loom_metal_air_simdgroup_matrix_copy_lanes(state, block, fragment,
+                                                    matrix_type, out_matrix);
+}
+
+static bool loom_metal_air_simdgroup_matrix_fragment(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_type_t type) {
+  return loom_metal_air_type_kind(state->air, type) ==
+             LOOM_METAL_AIR_TYPE_VECTOR &&
+         loom_metal_air_type_count(state->air, type) ==
+             LOOM_METAL_AIR_SIMDGROUP_MATRIX_LANE_ELEMENTS;
+}
+
+// Builds the {extent, stride} argument pairs of one 8x8 tile whose rows (or
+// columns when |transpose|) are |stride| elements apart, then the origin.
+static iree_status_t loom_metal_air_simdgroup_matrix_geometry(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t stride, bool transpose,
+    loom_metal_air_value_t out_args[3]) {
+  if (loom_metal_air_value_type(state->air, stride) != state->i64_type) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+        state->air, block, LOOM_METAL_AIR_CAST_ZEXT, stride, state->i64_type,
+        &stride));
+  }
+  loom_metal_air_type_t pair_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_vector(state->air, state->i64_type, 2, &pair_type));
+  loom_metal_air_value_t size = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
+      state->air, state->i64_type, LOOM_METAL_AIR_SIMDGROUP_MATRIX_SIZE,
+      &size));
+  loom_metal_air_value_t unit = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, 1, &unit));
+  const loom_metal_air_value_t pairs[2][2] = {
+      {transpose ? size : stride, transpose ? stride : size},
+      {transpose ? stride : unit, transpose ? unit : stride},
+  };
+  for (int pair = 0; pair < 2; ++pair) {
+    loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_const_undef(state->air, pair_type, &value));
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
+      IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, lane, &index));
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_insert_element(
+          state->air, block, value, pairs[pair][lane], index, &value));
+    }
+    out_args[pair] = value;
+  }
+  return loom_metal_air_const_null(state->air, pair_type, &out_args[2]);
+}
+
+// Appends `.v64<T>.p<space><T>` for a tile of |fragment_type| at |pointer|.
+static void loom_metal_air_simdgroup_matrix_memory_name(
+    loom_metal_air_kernel_state_t* state, const char* prefix,
+    loom_metal_air_type_t matrix_type, loom_metal_air_value_t pointer,
+    char* name, size_t capacity) {
+  snprintf(name, capacity, "%s.", prefix);
+  loom_metal_air_append_type_suffix(state, matrix_type, name, capacity);
+  const size_t length = strlen(name);
+  snprintf(name + length, capacity - length, ".p%u",
+           (unsigned)loom_metal_air_type_count(
+               state->air, loom_metal_air_value_type(state->air, pointer)));
+  loom_metal_air_append_type_suffix(
+      state, loom_metal_air_type_element(state->air, matrix_type), name,
+      capacity);
+}
+
+static iree_status_t loom_metal_air_emit_simdgroup_matrix_load(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    bool transpose) {
+  if (!loom_metal_air_simdgroup_matrix_fragment(state, packet->result_type)) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "two-element simdgroup_matrix fragments");
+  }
+  loom_metal_air_type_t matrix_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_type(
+      state, packet->result_type, &matrix_type));
+  loom_metal_air_value_t args[4];
+  IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+      state, packet->block, packet->operands[0],
+      loom_metal_air_scalar_of(state, packet->result_type), &args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_geometry(
+      state, packet->block, packet->operands[1], transpose, &args[1]));
+  char name[96];
+  loom_metal_air_simdgroup_matrix_memory_name(
+      state, "air.simdgroup_matrix_8x8_load", matrix_type, args[0], name,
+      sizeof(name));
+  loom_metal_air_value_t matrix = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(state, packet->block, name,
+                                           matrix_type, args,
+                                           IREE_ARRAYSIZE(args),
+                                           LOOM_METAL_AIR_ATTRS_CONVERGENT,
+                                           &matrix));
+  loom_metal_air_value_t fragment = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_copy_lanes(
+      state, packet->block, matrix, packet->result_type, &fragment));
+  return loom_metal_air_finish(state, packet, fragment);
+}
+
+static iree_status_t loom_metal_air_emit_simdgroup_matrix_store(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    bool transpose) {
+  const loom_metal_air_value_t fragment = packet->operands[2];
+  const loom_metal_air_type_t fragment_type =
+      loom_metal_air_value_type(state->air, fragment);
+  if (!loom_metal_air_simdgroup_matrix_fragment(state, fragment_type)) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "two-element simdgroup_matrix fragments");
+  }
+  loom_metal_air_value_t args[5];
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_widen(
+      state, packet->block, fragment, &args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+      state, packet->block, packet->operands[0],
+      loom_metal_air_scalar_of(state, fragment_type), &args[1]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_geometry(
+      state, packet->block, packet->operands[1], transpose, &args[2]));
+  char name[96];
+  loom_metal_air_simdgroup_matrix_memory_name(
+      state, "air.simdgroup_matrix_8x8_store",
+      loom_metal_air_value_type(state->air, args[0]), args[1], name,
+      sizeof(name));
+  return loom_metal_air_call(state, packet->block, name, LOOM_METAL_AIR_NONE,
+                             args, IREE_ARRAYSIZE(args),
+                             LOOM_METAL_AIR_ATTRS_CONVERGENT, NULL);
+}
+
+static iree_status_t loom_metal_air_emit_simdgroup_matrix_mma(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet) {
+  loom_metal_air_value_t args[3];
+  for (int i = 0; i < 3; ++i) {
+    if (!loom_metal_air_simdgroup_matrix_fragment(
+            state, loom_metal_air_value_type(state->air, packet->operands[i]))) {
+      return loom_metal_air_reject(state, packet->op,
+                                   "two-element simdgroup_matrix fragments");
+    }
+    IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_widen(
+        state, packet->block, packet->operands[i], &args[i]));
+  }
+  const loom_metal_air_type_t result_type =
+      loom_metal_air_value_type(state->air, args[2]);
+  char name[128] = "air.simdgroup_matrix_8x8_multiply_accumulate.";
+  loom_metal_air_append_type_suffix(state, result_type, name, sizeof(name));
+  for (int i = 0; i < 3; ++i) {
+    const size_t length = strlen(name);
+    snprintf(name + length, sizeof(name) - length, ".");
+    loom_metal_air_append_type_suffix(
+        state, loom_metal_air_value_type(state->air, args[i]), name,
+        sizeof(name));
+  }
+  loom_metal_air_value_t matrix = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(
+      state, packet->block, name, result_type, args, IREE_ARRAYSIZE(args),
+      LOOM_METAL_AIR_ATTRS_CONVERGENT, &matrix));
+  loom_metal_air_value_t fragment = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_copy_lanes(
+      state, packet->block, matrix,
+      loom_metal_air_value_type(state->air, packet->operands[2]), &fragment));
+  return loom_metal_air_finish(state, packet, fragment);
+}
+
 static iree_status_t loom_metal_air_emit_bit_count(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     const char* prefix) {
@@ -1738,6 +1945,16 @@ static iree_status_t loom_metal_air_emit_packet(
           state, packet,
           loom_metal_air_alignment(
               loom_low_optional_immediate_attr(packet->attrs, 0)));
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_LOAD_DEVICE:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_LOAD_THREADGROUP:
+      return loom_metal_air_emit_simdgroup_matrix_load(
+          state, packet, loom_low_immediate_attr(packet->attrs, 0).i64 != 0);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_STORE_DEVICE:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_STORE_THREADGROUP:
+      return loom_metal_air_emit_simdgroup_matrix_store(
+          state, packet, loom_low_immediate_attr(packet->attrs, 0).i64 != 0);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA:
+      return loom_metal_air_emit_simdgroup_matrix_mma(state, packet);
 
 #define LOOM_METAL_AIR_ATOMIC_CASES(SPACE, IS_THREADGROUP)                   \
   case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_ADD_##SPACE:                     \

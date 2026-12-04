@@ -46,6 +46,7 @@ from loom.target.contracts import (
     AttrProject,
     ContractFragment,
     DescriptorEmitForm,
+    DescriptorMatrixRule,
     DescriptorRule,
     EmitDescriptorOp,
     Guard,
@@ -53,6 +54,7 @@ from loom.target.contracts import (
     ReductionDescriptorCase,
     Scalar,
     SourceMemoryAddressBase,
+    SourceMemoryAddressLayout,
     SourceMemoryAddressCoordinateType,
     SourceMemoryAddressMaterializer,
     SourceMemoryByteOffsetMaterializer,
@@ -983,6 +985,95 @@ def _access_rule(
 
 _VECTOR_ACCESS_LANES = (2, 3, 4)
 
+# simdgroup_matrix element types and the per-lane share of one 8x8 tile.
+_SIMDGROUP_MATRIX_ELEMENTS = ("f16", "f32")
+_SIMDGROUP_MATRIX_SIZE = 8
+_SIMDGROUP_MATRIX_LANE_ELEMENTS = 2
+
+
+def _simdgroup_matrix_rule(
+    operation: SourceMemoryOperation,
+    space: str,
+    element: str,
+    leading_axis: int,
+) -> DescriptorRule:
+    # Every fragment role holds its tile in the same native distribution, so
+    # lhs, rhs and accumulator tiles share one load and one store. A
+    # column-major source is the transposed form of the same instruction.
+    byte_width = _BYTE_WIDTH[element]
+    is_load = operation is SourceMemoryOperation.LOAD
+    key = f"metal.simdgroup_matrix_{'load' if is_load else 'store'}.{space}"
+    if space == "device":
+        spaces = _GLOBAL_READ_SPACES if is_load else _GLOBAL_WRITE_SPACES
+        root_kind = SourceMemoryRootKind.ANY
+    else:
+        spaces = _WORKGROUP_SPACES
+        root_kind = SourceMemoryRootKind.ALLOCA
+    source_memory = SourceMemoryConstraint(
+        operation=operation,
+        root_kind=root_kind,
+        address_layout=(
+            SourceMemoryAddressLayout.ROW_MAJOR
+            if leading_axis == 0
+            else SourceMemoryAddressLayout.COLUMN_MAJOR
+        ),
+        memory_spaces=spaces,
+        element_byte_count=byte_width,
+        vector_lane_count=1,
+        vector_lane_byte_stride=byte_width,
+        static_byte_offset_minimum=0,
+        static_byte_offset_maximum=(2**63) - 1,
+        minimum_alignment=byte_width,
+        element_stride_unsigned_bit_count=32,
+        dynamic_term_count=None,
+        dynamic_index_source=SourceMemoryDynamicIndexSource.NONE,
+        require_subgroup_uniform=True,
+    )
+    operands = {
+        "address": ValueRef.source_memory_address(),
+        "stride": ValueRef.source_memory_element_stride(axis=leading_axis),
+    }
+    if not is_load:
+        operands["value"] = ValueRef.operand("value")
+    fragment = Vector(element, lanes=_SIMDGROUP_MATRIX_LANE_ELEMENTS)
+    return DescriptorRule(
+        source_op=vector.vector_fragment_load
+        if is_load
+        else vector.vector_fragment_store,
+        descriptor=_descriptor(key),
+        guards=(
+            Guard.value_type("view", View(element)),
+            Guard.value_type("result" if is_load else "value", fragment),
+            Guard.value_memory_space("view", spaces),
+            Guard.value_i64_range(
+                "rows", _SIMDGROUP_MATRIX_SIZE, _SIMDGROUP_MATRIX_SIZE
+            ),
+            Guard.value_i64_range(
+                "columns", _SIMDGROUP_MATRIX_SIZE, _SIMDGROUP_MATRIX_SIZE
+            ),
+        ),
+        emit=(
+            _emit(
+                key,
+                operands=operands,
+                results={"dst": ValueRef.result("result")} if is_load else {},
+                immediates={"transpose": leading_axis},
+                source_memory=source_memory,
+                source_memory_address_materializer=_address_materializer(space),
+            ),
+        ),
+    )
+
+
+def _simdgroup_matrix_rules() -> tuple[DescriptorRule, ...]:
+    return tuple(
+        _simdgroup_matrix_rule(operation, space, element, leading_axis)
+        for space in ("device", "threadgroup")
+        for element in _SIMDGROUP_MATRIX_ELEMENTS
+        for operation in (SourceMemoryOperation.LOAD, SourceMemoryOperation.STORE)
+        for leading_axis in (0, 1)
+    )
+
 
 def _memory_rules() -> tuple[DescriptorRule | ValueAliasRule, ...]:
     rules: list[DescriptorRule | ValueAliasRule] = []
@@ -1633,6 +1724,8 @@ METAL_AIR_CORE_CONTRACT_FRAGMENT = ContractFragment(
         *_subgroup_rules(),
         *_barrier_rules(),
         *_atomic_rules(),
+        *_simdgroup_matrix_rules(),
+        DescriptorMatrixRule(source_op=vector.vector_mma, source="vector_mma"),
         *_reference_fallback_rules(),
     ),
 )

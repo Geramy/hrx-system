@@ -49,6 +49,7 @@ _LOW_REPRESENTATION_BINDING_VISIBILITY = [
     "//loom/src/loom/target/arch/amdgpu/hal:__pkg__",
     "//loom/src/loom/target/arch/cmd/lower:__pkg__",
     "//loom/src/loom/target/arch/wasm:__pkg__",
+    "//loom/src/loom/target/emit/metal:__pkg__",
     "//loom/src/loom/target/emit/spirv:__pkg__",
     "//loom/src/loom/target/emit/wasm:__pkg__",
 ]

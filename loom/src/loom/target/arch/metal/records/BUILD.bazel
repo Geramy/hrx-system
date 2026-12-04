@@ -18,6 +18,7 @@ package(
 _METAL_TARGET_RECORDS_VISIBILITY = [
     "//loom/src/loom/target/arch/metal:__pkg__",
     "//loom/src/loom/target/arch/metal/descriptors:__pkg__",
+    "//loom/src/loom/target/arch/metal/lower:__pkg__",
     "//loom/src/loom/target/arch/metal/ops:__pkg__",
     "//loom/src/loom/target/emit/metal:__pkg__",
 ]
