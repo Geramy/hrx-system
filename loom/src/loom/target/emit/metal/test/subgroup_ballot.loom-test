@@ -1,0 +1,64 @@
+// RUN: emit msl target=spirv:msl3.2+bda input=source-low
+
+kernel.def @subgroup_ballot_i64() {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%output: buffer) {
+  %lane = kernel.subgroup.lane.id : index
+  %limit = index.constant 16 : index
+  %predicate = index.cmp ult, %lane, %limit : index
+  %mask = kernel.subgroup.vote.ballot %predicate : i1 -> i64
+  %base = index.constant 0 : offset
+  %output_view = buffer.view %output[%base] : buffer -> view<32xi64>
+  view.store %mask, %output_view[%lane] : i64, view<32xi64>
+  kernel.return
+}
+
+// ----
+loom.metal.v1 language=3.2 math=relaxed
+iree.metal.bda.v1[subgroup_ballot_i64].workgroup_size=32,1,1
+iree.metal.bda.v1[subgroup_ballot_i64].subgroup_size=32
+iree.metal.bda.v1[subgroup_ballot_i64].root=0,32
+iree.metal.bda.v1[subgroup_ballot_i64].constant_offset=32
+iree.metal.bda.v1[subgroup_ballot_i64].constant_length=0
+iree.metal.bda.v1[subgroup_ballot_i64].bindings=1
+iree.metal.bda.parameters.v1[subgroup_ballot_i64]=b0
+[[max_total_threads_per_threadgroup(32)]]
+kernel void subgroup_ballot_i64(
+    constant uchar* iree_push [[buffer(0)]],
+    uint3 loom_workgroup_id [[threadgroup_position_in_grid]],
+    uint3 loom_local_id [[thread_position_in_threadgroup]],
+    uint3 loom_global_id [[thread_position_in_grid]],
+    uint3 loom_workgroup_count [[threadgroups_per_grid]],
+    uint loom_lane [[thread_index_in_simdgroup]],
+    uint loom_subgroup_size [[threads_per_simdgroup]],
+    uint loom_subgroup_id [[simdgroup_index_in_threadgroup]],
+    uint loom_subgroup_count [[simdgroups_per_threadgroup]]) {
+  const loom_builtins_t lb = {loom_workgroup_id, loom_local_id,
+      loom_global_id, loom_workgroup_count, loom_lane,
+      loom_subgroup_size, loom_subgroup_id, loom_subgroup_count};
+  constant iree_hal_metal_bda_root_v1& root =
+      *reinterpret_cast<constant iree_hal_metal_bda_root_v1*>(iree_push);
+  device const ulong* loom_table =
+      reinterpret_cast<device const ulong*>(root.binding_table_address);
+  ulong v0 = loom_table[root.binding_base + 0u];
+  int v1 = as_type<int>(lb.lane);
+  int v2 = as_type<int>(uint(0x10ul));
+  uint v3 = as_type<uint>(v1);
+  uint v4 = as_type<uint>(v2);
+  bool v5 = uint(v3) < uint(v4);
+  uint4 v6 = loom_ballot(v5);
+  uint v7 = v6[0];
+  uint v8 = v6[1];
+  uint2 v9 = uint2(v7, v8);
+  ulong v10 = as_type<ulong>(v9);
+  long v11 = as_type<long>(v10);
+  ulong v12 = ulong(int(v1));
+  ulong v13 = ulong(0x8ul);
+  ulong v14 = ulong(ulong(v12) * ulong(v13));
+  device long* v15 = reinterpret_cast<device long*>(v0 + ulong(v14));
+  (*v15) = v11;
+  return;
+}
+

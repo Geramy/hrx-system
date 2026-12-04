@@ -1,0 +1,53 @@
+// RUN: emit msl target=spirv:msl3.2+bda
+
+spirv.target<vulkan1_3> @target {artifact_format = metal_source, subgroup_size = 32}
+
+low.func.def target<spirv.logical.core>(@target) abi(shader_entry_point) @spirv_workgroup_storage_i32_roundtrip() asm {
+  %storage = storage {byte_alignment = 4, byte_length = 16} : low.storage<workgroup>
+  %base = storage_address %storage : low.storage<workgroup> -> reg<spirv.ptr.workgroup.array.i32>
+  %index = OpConstant.i32 0
+  %value = OpConstant.i32 7
+  %ptr = OpAccessChain.workgroup.i32.element_index %base, %index
+  OpStore.workgroup.i32 %ptr, %value
+  OpControlBarrier.workgroup.workgroup.acq_rel
+  %loaded = OpLoad.workgroup.i32 %ptr
+  return
+}
+
+// ----
+loom.metal.v1 language=3.2 math=relaxed
+iree.metal.bda.v1[spirv_workgroup_storage_i32_roundtrip].workgroup_size=1,1,1
+iree.metal.bda.v1[spirv_workgroup_storage_i32_roundtrip].subgroup_size=32
+iree.metal.bda.v1[spirv_workgroup_storage_i32_roundtrip].root=0,32
+iree.metal.bda.v1[spirv_workgroup_storage_i32_roundtrip].constant_offset=32
+iree.metal.bda.v1[spirv_workgroup_storage_i32_roundtrip].constant_length=0
+iree.metal.bda.v1[spirv_workgroup_storage_i32_roundtrip].bindings=0
+[[max_total_threads_per_threadgroup(1)]]
+kernel void spirv_workgroup_storage_i32_roundtrip(
+    constant uchar* iree_push [[buffer(0)]],
+    uint3 loom_workgroup_id [[threadgroup_position_in_grid]],
+    uint3 loom_local_id [[thread_position_in_threadgroup]],
+    uint3 loom_global_id [[thread_position_in_grid]],
+    uint3 loom_workgroup_count [[threadgroups_per_grid]],
+    uint loom_lane [[thread_index_in_simdgroup]],
+    uint loom_subgroup_size [[threads_per_simdgroup]],
+    uint loom_subgroup_id [[simdgroup_index_in_threadgroup]],
+    uint loom_subgroup_count [[simdgroups_per_threadgroup]]) {
+  const loom_builtins_t lb = {loom_workgroup_id, loom_local_id,
+      loom_global_id, loom_workgroup_count, loom_lane,
+      loom_subgroup_size, loom_subgroup_id, loom_subgroup_count};
+  constant iree_hal_metal_bda_root_v1& root =
+      *reinterpret_cast<constant iree_hal_metal_bda_root_v1*>(iree_push);
+  device const ulong* loom_table =
+      reinterpret_cast<device const ulong*>(root.binding_table_address);
+  alignas(4) threadgroup int s0[4];
+  threadgroup int* v1 = reinterpret_cast<threadgroup int*>(s0);
+  int v2 = as_type<int>(uint(0x0ul));
+  int v3 = as_type<int>(uint(0x7ul));
+  threadgroup int* v4 = reinterpret_cast<threadgroup int*>(v1 + v2);
+  (*v4) = v3;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int v5 = (*v4);
+  return;
+}
+

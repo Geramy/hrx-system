@@ -283,6 +283,117 @@ static iree_status_t loom_spirv_loom_check_emit_provider_append_names(
   return iree_string_builder_append_cstring(builder, "spirv-dis");
 }
 
+//===----------------------------------------------------------------------===//
+// Metal Shading Language source
+//===----------------------------------------------------------------------===//
+
+static bool loom_spirv_loom_check_msl_emit_provider_matches(
+    const loom_check_emit_provider_t* provider,
+    iree_string_view_t target_name) {
+  return iree_string_view_equal(target_name, IREE_SV("msl"));
+}
+
+static iree_status_t loom_spirv_loom_check_msl_emit_provider_check_requirements(
+    const loom_check_emit_provider_t* provider,
+    const loom_test_case_t* test_case, iree_string_view_t target_options,
+    loom_check_result_t* result, bool* out_continue_execution) {
+  *out_continue_execution = true;
+  loom_spirv_loom_check_emit_request_t request = {0};
+  IREE_RETURN_IF_ERROR(
+      loom_spirv_loom_check_parse_emit_request(target_options, &request));
+  if (request.validate) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "msl does not accept option 'validate'");
+  }
+  return iree_ok_status();
+}
+
+// Appends the dispatch metadata header and the module's own functions of an
+// MSL artifact, omitting the fixed support code before the module marker.
+static iree_status_t loom_spirv_loom_check_append_msl_module(
+    iree_string_view_t input, iree_string_builder_t* output) {
+  iree_string_view_t remaining = input;
+  bool in_header = true;
+  bool in_module = false;
+  while (!iree_string_view_is_empty(remaining)) {
+    iree_string_view_t line = iree_string_view_empty();
+    iree_string_view_split(remaining, '\n', &line, &remaining);
+    if (in_header && !iree_string_view_starts_with(line, IREE_SV("//"))) {
+      in_header = false;
+    }
+    if (!in_header && !in_module) {
+      in_module = iree_string_view_equal(line, IREE_SV("// loom.metal.module"));
+      continue;
+    }
+    // Fixture expectations treat `//` lines as comments; print the metadata
+    // records themselves.
+    if (in_header) {
+      iree_string_view_consume_prefix(&line, IREE_SV("// "));
+    }
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_string(output, line));
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(output, "\n"));
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_spirv_loom_check_msl_emit_provider_execute(
+    const loom_check_emit_provider_t* provider,
+    const loom_check_emit_provider_request_t* request) {
+  loom_spirv_loom_check_emit_request_t emit_request = {0};
+  IREE_RETURN_IF_ERROR(loom_spirv_loom_check_parse_emit_request(
+      request->target_options, &emit_request));
+
+  loomc_target_profile_t* target_profile = NULL;
+  iree_status_t status = loom_spirv_check_profile_select(
+      request,
+      iree_string_view_is_empty(emit_request.target_specification)
+          ? IREE_SV("spirv:msl3.2+bda")
+          : emit_request.target_specification,
+      emit_request.features, emit_request.limits, &target_profile);
+  const loom_check_compile_artifact_options_t compile_options = {
+      .artifact_format = IREE_SV("metal"),
+      .root = emit_request.function_name,
+      .target_profile = target_profile,
+      .lower_source_to_low = emit_request.lower_source_to_low,
+      // MSL is printed from structured Low regions only.
+      .control_flow_lowering =
+          LOOMC_TARGET_CONTROL_FLOW_LOWERING_STRUCTURED_LOW,
+  };
+  loomc_result_t* compile_result = NULL;
+  if (iree_status_is_ok(status) && target_profile != NULL) {
+    status =
+        loom_check_compile_artifact(request, &compile_options, &compile_result);
+  }
+  loomc_target_profile_release(target_profile);
+  const loomc_artifact_t* artifact = NULL;
+  if (iree_status_is_ok(status) && compile_result != NULL) {
+    status = loom_check_compile_select_artifact(
+        compile_result, LOOMC_ARTIFACT_KIND_EXECUTABLE,
+        compile_options.artifact_format, &artifact);
+  }
+  loomc_source_t* artifact_source = NULL;
+  if (iree_status_is_ok(status) && artifact != NULL) {
+    status = iree_status_from_loomc(loomc_artifact_create_source(
+        artifact, LOOMC_SOURCE_FORMAT_UNKNOWN,
+        loomc_allocator_from_iree(request->host_allocator), &artifact_source));
+  }
+  loomc_result_release(compile_result);
+  if (iree_status_is_ok(status) && artifact_source != NULL) {
+    const loomc_byte_span_t contents = loomc_source_contents(artifact_source);
+    status = loom_spirv_loom_check_append_msl_module(
+        iree_make_string_view((const char*)contents.data, contents.data_length),
+        &request->result->actual_output);
+  }
+  loomc_source_release(artifact_source);
+  return status;
+}
+
+static iree_status_t loom_spirv_loom_check_msl_emit_provider_append_names(
+    const loom_check_emit_provider_t* provider,
+    iree_string_builder_t* builder) {
+  return iree_string_builder_append_cstring(builder, "msl");
+}
+
 static bool loom_spirv_loom_check_requirement_provider_matches(
     const loom_check_requirement_provider_t* provider,
     iree_string_view_t requirement) {
@@ -337,6 +448,15 @@ const loom_check_emit_provider_t loom_spirv_loom_check_emit_provider = {
         loom_spirv_loom_check_emit_provider_check_requirements,
     .execute = loom_spirv_loom_check_emit_provider_execute,
     .append_names = loom_spirv_loom_check_emit_provider_append_names,
+};
+
+const loom_check_emit_provider_t loom_spirv_loom_check_msl_emit_provider = {
+    .name = IREE_SVL("msl"),
+    .match = loom_spirv_loom_check_msl_emit_provider_matches,
+    .check_requirements =
+        loom_spirv_loom_check_msl_emit_provider_check_requirements,
+    .execute = loom_spirv_loom_check_msl_emit_provider_execute,
+    .append_names = loom_spirv_loom_check_msl_emit_provider_append_names,
 };
 
 const loom_check_requirement_provider_t

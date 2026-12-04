@@ -170,6 +170,10 @@ static const char kLoomMetalPrelude[] =
     "}\n"
     "\n"
     "template <typename T>\n"
+    "static inline T loom_fadd(T a, T b) {\n"
+    "  return a + b;\n"
+    "}\n"
+    "template <typename T>\n"
     "static inline T loom_fminimum(T a, T b) {\n"
     "  if (isnan(a) || isnan(b)) return T(NAN);\n"
     "  if (a == b) return signbit(a) ? a : b;\n"
@@ -1825,6 +1829,13 @@ static iree_status_t loom_metal_emit_atomic_fence(
   return iree_ok_status();
 }
 
+static iree_status_t loom_metal_emit_float_cas_loop(
+    loom_metal_function_state_t* state,
+    const loom_low_descriptor_packet_t* packet,
+    const loom_spirv_packet_row_t* row,
+    const loom_spirv_module_value_ref_t* ops, const char* combine,
+    bool has_result);
+
 static iree_status_t loom_metal_emit_atomic(
     loom_metal_function_state_t* state,
     const loom_low_descriptor_packet_t* packet,
@@ -1875,6 +1886,15 @@ static iree_status_t loom_metal_emit_atomic(
     default:
       return loom_metal_reject(state, packet->op,
                                "a supported atomic SPIR-V opcode");
+  }
+  if (row->opcode == LOOM_SPIRV_OP_ATOMIC_F_ADD_EXT &&
+      scalar == LOOM_SPIRV_SCALAR_TYPE_F32 &&
+      ops[0].value_type.value_class !=
+          LOOM_SPIRV_VALUE_CLASS_PTR_PHYSICAL_STORAGE_BUFFER) {
+    // MSL provides atomic_float addition only in device memory.
+    return loom_metal_emit_float_cas_loop(
+        state, packet, row, ops, "loom_fadd",
+        row->result_type_ref != LOOM_SPIRV_PACKET_VALUE_TYPE_REF_UNKNOWN);
   }
   const char* atomic_type =
       loom_metal_atomic_type_name(scalar, force_signed, force_unsigned);
@@ -2021,56 +2041,15 @@ static iree_status_t loom_metal_emit_atomic_float_bitcast(
   return loom_metal_end_statement(state);
 }
 
-static iree_status_t loom_metal_emit_atomic_float_cas(
+// Emits a 32-bit float read-modify-write as a compare-exchange loop on the
+// word's bits. |combine| names `T f(T observed, T operand)`, or NULL for an
+// exchange.
+static iree_status_t loom_metal_emit_float_cas_loop(
     loom_metal_function_state_t* state,
     const loom_low_descriptor_packet_t* packet,
-    const loom_spirv_packet_row_t* row) {
-  loom_spirv_module_value_ref_t ops[2];
-  loom_metal_load_operands(state, packet->op, ops);
-  const loom_spirv_scalar_type_t scalar = ops[1].value_type.scalar_type;
-  const uint8_t operation =
-      loom_spirv_packet_row_payload(row)->atomic.float_operation;
-  if (scalar != LOOM_SPIRV_SCALAR_TYPE_F32) {
-    return loom_metal_reject(state, packet->op,
-                             "32-bit floating-point atomic read-modify-write");
-  }
-  const bool has_result =
-      row->result_type_ref != LOOM_SPIRV_PACKET_VALUE_TYPE_REF_UNKNOWN;
-  if (operation == LOOM_METAL_ATOMIC_FLOAT_ADD) {
-    if (has_result) {
-      IREE_RETURN_IF_ERROR(
-          loom_metal_begin_value(state, loom_metal_packet_result(packet),
-                                 loom_spirv_packet_row_result_type(row), NULL));
-    } else {
-      IREE_RETURN_IF_ERROR(loom_metal_indent(state));
-    }
-    LOOM_METAL_APPEND(state, "atomic_fetch_add_explicit(");
-    IREE_RETURN_IF_ERROR(
-        loom_metal_append_atomic_pointer(state, ops[0], "atomic_float"));
-    LOOM_METAL_APPEND(state, ", v%u, memory_order_relaxed)", ops[1].id);
-    return loom_metal_end_statement(state);
-  }
-  const char* combine = NULL;
-  switch (operation) {
-    case LOOM_METAL_ATOMIC_FLOAT_EXCHANGE:
-      combine = "";
-      break;
-    case LOOM_METAL_ATOMIC_FLOAT_MINIMUM:
-      combine = "loom_fminimum";
-      break;
-    case LOOM_METAL_ATOMIC_FLOAT_MAXIMUM:
-      combine = "loom_fmaximum";
-      break;
-    case LOOM_METAL_ATOMIC_FLOAT_MINNUM:
-      combine = "fmin";
-      break;
-    case LOOM_METAL_ATOMIC_FLOAT_MAXNUM:
-      combine = "fmax";
-      break;
-    default:
-      return loom_metal_reject(state, packet->op,
-                               "a supported floating-point atomic operation");
-  }
+    const loom_spirv_packet_row_t* row,
+    const loom_spirv_module_value_ref_t* ops, const char* combine,
+    bool has_result) {
   const uint32_t observed = loom_metal_new_variable(state);
   IREE_RETURN_IF_ERROR(loom_metal_indent(state));
   LOOM_METAL_APPEND(state, "uint v%u = atomic_load_explicit(", observed);
@@ -2078,7 +2057,7 @@ static iree_status_t loom_metal_emit_atomic_float_cas(
       loom_metal_append_atomic_pointer(state, ops[0], "atomic_uint"));
   LOOM_METAL_APPEND(state, ", memory_order_relaxed);\n");
   IREE_RETURN_IF_ERROR(loom_metal_indent(state));
-  if (operation == LOOM_METAL_ATOMIC_FLOAT_EXCHANGE) {
+  if (combine == NULL) {
     LOOM_METAL_APPEND(state, "while (!atomic_compare_exchange_weak_explicit(");
     IREE_RETURN_IF_ERROR(
         loom_metal_append_atomic_pointer(state, ops[0], "atomic_uint"));
@@ -2103,6 +2082,67 @@ static iree_status_t loom_metal_emit_atomic_float_cas(
                              loom_spirv_packet_row_result_type(row), NULL));
   LOOM_METAL_APPEND(state, "as_type<float>(v%u)", observed);
   return loom_metal_end_statement(state);
+}
+
+static iree_status_t loom_metal_emit_atomic_float_cas(
+    loom_metal_function_state_t* state,
+    const loom_low_descriptor_packet_t* packet,
+    const loom_spirv_packet_row_t* row) {
+  loom_spirv_module_value_ref_t ops[2];
+  loom_metal_load_operands(state, packet->op, ops);
+  const loom_spirv_scalar_type_t scalar = ops[1].value_type.scalar_type;
+  const uint8_t operation =
+      loom_spirv_packet_row_payload(row)->atomic.float_operation;
+  if (scalar != LOOM_SPIRV_SCALAR_TYPE_F32) {
+    return loom_metal_reject(state, packet->op,
+                             "32-bit floating-point atomic read-modify-write");
+  }
+  const bool has_result =
+      row->result_type_ref != LOOM_SPIRV_PACKET_VALUE_TYPE_REF_UNKNOWN;
+  const bool device_memory = ops[0].value_type.value_class ==
+                             LOOM_SPIRV_VALUE_CLASS_PTR_PHYSICAL_STORAGE_BUFFER;
+  if (operation == LOOM_METAL_ATOMIC_FLOAT_ADD && !device_memory) {
+    // MSL provides atomic_float addition only in device memory.
+    return loom_metal_emit_float_cas_loop(state, packet, row, ops, "loom_fadd",
+                                          has_result);
+  }
+  if (operation == LOOM_METAL_ATOMIC_FLOAT_ADD) {
+    if (has_result) {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_begin_value(state, loom_metal_packet_result(packet),
+                                 loom_spirv_packet_row_result_type(row), NULL));
+    } else {
+      IREE_RETURN_IF_ERROR(loom_metal_indent(state));
+    }
+    LOOM_METAL_APPEND(state, "atomic_fetch_add_explicit(");
+    IREE_RETURN_IF_ERROR(
+        loom_metal_append_atomic_pointer(state, ops[0], "atomic_float"));
+    LOOM_METAL_APPEND(state, ", v%u, memory_order_relaxed)", ops[1].id);
+    return loom_metal_end_statement(state);
+  }
+  const char* combine = NULL;
+  switch (operation) {
+    case LOOM_METAL_ATOMIC_FLOAT_EXCHANGE:
+      combine = NULL;
+      break;
+    case LOOM_METAL_ATOMIC_FLOAT_MINIMUM:
+      combine = "loom_fminimum";
+      break;
+    case LOOM_METAL_ATOMIC_FLOAT_MAXIMUM:
+      combine = "loom_fmaximum";
+      break;
+    case LOOM_METAL_ATOMIC_FLOAT_MINNUM:
+      combine = "fmin";
+      break;
+    case LOOM_METAL_ATOMIC_FLOAT_MAXNUM:
+      combine = "fmax";
+      break;
+    default:
+      return loom_metal_reject(state, packet->op,
+                               "a supported floating-point atomic operation");
+  }
+  return loom_metal_emit_float_cas_loop(state, packet, row, ops, combine,
+                                        has_result);
 }
 
 static iree_status_t loom_metal_emit_packet(
@@ -2342,8 +2382,8 @@ static iree_status_t loom_metal_append_internal_name(
     sanitized[length] = keep ? c : '_';
   }
   return iree_string_builder_append_format(builder, "loom_f%u_%.*s",
-                                           (unsigned)ref.symbol_id,
-                                           (int)length, sanitized);
+                                           (unsigned)ref.symbol_id, (int)length,
+                                           sanitized);
 }
 
 static iree_status_t loom_metal_emit_op(loom_metal_function_state_t* state,
@@ -3213,6 +3253,11 @@ static iree_status_t loom_metal_emit_program(
     }
     if (iree_status_is_ok(status)) {
       status = iree_string_builder_append_cstring(out_text, kLoomMetalPrelude);
+    }
+    if (iree_status_is_ok(status)) {
+      // Divides the fixed support code from the module's own functions.
+      status = iree_string_builder_append_cstring(out_text,
+                                                  "// loom.metal.module\n");
     }
     if (iree_status_is_ok(status)) {
       status = iree_string_builder_append_string(

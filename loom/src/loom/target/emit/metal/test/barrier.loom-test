@@ -1,0 +1,53 @@
+// RUN: emit msl target=spirv:msl3.2+bda
+
+spirv.target<vulkan1_3> @target {artifact_format = metal_source, subgroup_size = 32}
+
+low.func.def target<spirv.logical.core>(@target) abi(shader_entry_point) @spirv_barriers() asm {
+  OpControlBarrier.subgroup.workgroup.acq_rel
+  OpControlBarrier.workgroup.workgroup.acq_rel
+  OpControlBarrier.subgroup.global.acquire
+  OpControlBarrier.workgroup.global.acquire
+  OpControlBarrier.subgroup.global.release
+  OpControlBarrier.workgroup.global.release
+  OpControlBarrier.subgroup.global.acq_rel
+  OpControlBarrier.workgroup.global.acq_rel
+  return
+}
+
+// ----
+loom.metal.v1 language=3.2 math=relaxed
+iree.metal.bda.v1[spirv_barriers].workgroup_size=1,1,1
+iree.metal.bda.v1[spirv_barriers].subgroup_size=32
+iree.metal.bda.v1[spirv_barriers].root=0,32
+iree.metal.bda.v1[spirv_barriers].constant_offset=32
+iree.metal.bda.v1[spirv_barriers].constant_length=0
+iree.metal.bda.v1[spirv_barriers].bindings=0
+[[max_total_threads_per_threadgroup(1)]]
+kernel void spirv_barriers(
+    constant uchar* iree_push [[buffer(0)]],
+    uint3 loom_workgroup_id [[threadgroup_position_in_grid]],
+    uint3 loom_local_id [[thread_position_in_threadgroup]],
+    uint3 loom_global_id [[thread_position_in_grid]],
+    uint3 loom_workgroup_count [[threadgroups_per_grid]],
+    uint loom_lane [[thread_index_in_simdgroup]],
+    uint loom_subgroup_size [[threads_per_simdgroup]],
+    uint loom_subgroup_id [[simdgroup_index_in_threadgroup]],
+    uint loom_subgroup_count [[simdgroups_per_threadgroup]]) {
+  const loom_builtins_t lb = {loom_workgroup_id, loom_local_id,
+      loom_global_id, loom_workgroup_count, loom_lane,
+      loom_subgroup_size, loom_subgroup_id, loom_subgroup_count};
+  constant iree_hal_metal_bda_root_v1& root =
+      *reinterpret_cast<constant iree_hal_metal_bda_root_v1*>(iree_push);
+  device const ulong* loom_table =
+      reinterpret_cast<device const ulong*>(root.binding_table_address);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_barrier(mem_flags::mem_device);
+  threadgroup_barrier(mem_flags::mem_device);
+  simdgroup_barrier(mem_flags::mem_device);
+  threadgroup_barrier(mem_flags::mem_device);
+  simdgroup_barrier(mem_flags::mem_device);
+  threadgroup_barrier(mem_flags::mem_device);
+  return;
+}
+
