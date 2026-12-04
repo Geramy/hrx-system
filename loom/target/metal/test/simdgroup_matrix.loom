@@ -165,7 +165,7 @@ check.case @gemm_threadgroup_f16_case {
   %output = check.generate.fill value(0.0) : tensor<8x8xf32>
   kernel.launch @gemm_threadgroup_f16(%lhs, %rhs, %init, %output) : (tensor<8x8xf16>, tensor<8x8xf16>, tensor<8x8xf16>, tensor<8x8xf32>)
   %expected = check.oracle.call<reference.matmul> callee(@gemm_threadgroup_f16) inputs(%lhs, %rhs, %init) : (tensor<8x8xf16>, tensor<8x8xf16>, tensor<8x8xf16>) -> (tensor<8x8xf32>)
-  check.expect.approximate actual(%output) expected(%expected) atol(0.02) rtol(0.005) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
+  check.expect.approximate actual(%output) expected(%expected) atol(0.02) rtol(0.0050000000000000001) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
   check.return
 }
 
@@ -237,7 +237,7 @@ check.scenario @gemm_column_major_values {
     %init = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<8x8xf32>
     %out = check.generate.fill value(-123.0) : tensor<8x8xf32>
     check.compare<@gemm_column_major, @gemm_column_major_oracle>(%lhs, %rhs, %init, %out) : (tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>) -> () {
-      check.expect.approximate actual(%out) expected(%out) atol(1.0e-4) rtol(1.0e-5) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
+      check.expect.approximate actual(%out) expected(%out) atol(0.0001) rtol(1.0000000000000001e-05) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
     }
   }
   check.return
