@@ -19,7 +19,6 @@
   _(ELEMENT_NATIVE_FLOAT, element_native_float, "math.element.native_float") \
   _(OP_NATIVE_FLOAT, op_native_float, "math.op.native_float")                \
   _(OP_SUPPORTED, op_supported, "math.op.supported")                         \
-  _(RECIPE_ROUND_AWAY, recipe_round_away, "math.recipe.round_away")          \
   _(RECIPE_RSQRT_SQRT_DIV, recipe_rsqrt_sqrt_div,                            \
     "math.recipe.rsqrt_sqrt_div")                                            \
   _(RECIPE_SQRT_FMA_CORRECTION_F32, recipe_sqrt_fma_correction_f32,          \
@@ -137,9 +136,10 @@ static const loom_target_math_policy_direct_rule_t
         [LOOM_TARGET_MATH_OP_TRUNCF] = LOOM_METAL_MATH_NATIVE_RULE(
             LOOM_TARGET_MATH_RECIPE_UNKNOWN,
             LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        // air.round rounds halfway cases away from zero, matching roundf.
         [LOOM_TARGET_MATH_OP_ROUNDF] = LOOM_METAL_MATH_NATIVE_RULE(
-            LOOM_TARGET_MATH_RECIPE_ROUND_AWAY,
-            LOOM_METAL_MATH_CONSTRAINT_RECIPE_ROUND_AWAY),
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
         LOOM_METAL_MATH_FAST_RULE(EXPF),
         LOOM_METAL_MATH_FAST_RULE(EXP2F),
         LOOM_METAL_MATH_FAST_RULE(LOGF),

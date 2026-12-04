@@ -7,6 +7,8 @@
 #include "loom/target/arch/metal/provider.h"
 
 #include "loom/ir/module.h"
+#include "loom/ops/vector/ops.h"
+#include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/descriptors/low_registry.h"
 #include "loom/target/arch/metal/low_verify.h"
 #include "loom/target/arch/metal/lower/lower.h"
@@ -15,6 +17,9 @@
 #include "loom/target/arch/metal/ops/registry.h"
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/transforms/pipeline/workgroup.h"
+#include "loom/transforms/vector/packet_legalization.h"
+#include "loom/transforms/vector/shape_legalization.h"
+#include "loom/transforms/vector/to_scalar.h"
 
 static iree_status_t loom_metal_profile_project_facts(
     const loom_target_profile_t* profile, iree_arena_allocator_t* arena,
@@ -130,6 +135,61 @@ static loom_target_call_policy_t loom_metal_select_call_policy(
   return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
 }
 
+// AIR has no lane-permutation descriptor. Slices and concats project into
+// retained packets where the shared shape rewrite can; the rest become lane
+// extracts and vector construction once legalization is final.
+static iree_status_t loom_metal_legalize_vector_structure(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  (void)entry;
+  bool rewritten = false;
+  IREE_RETURN_IF_ERROR(
+      loom_vector_static_shape_rewrite_op(context, op, &rewritten));
+  if (!rewritten && loom_vector_slice_isa(op) &&
+      loom_vector_slice_offsets(op).count != 0) {
+    IREE_RETURN_IF_ERROR(loom_vector_packet_legalize_dynamic_slice(
+        context, op, context->vector_packet_policy,
+        /*consumer_materializer=*/NULL, &rewritten));
+  }
+  if (!rewritten && context->mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
+    IREE_RETURN_IF_ERROR(loom_vector_to_scalar_rewrite_op(
+        context->pass, context->rewriter, op, &rewritten));
+  }
+  loom_target_legalizer_action_t action = LOOM_TARGET_LEGALIZER_ACTION_DEFER;
+  if (rewritten) {
+    action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
+  } else if (context->mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
+    action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT;
+  }
+  *out_result = (loom_target_legalizer_result_t){.action = action};
+  return iree_ok_status();
+}
+
+static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
+    {
+        .root_kind = LOOM_OP_VECTOR_SLICE,
+        .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_CONCAT,
+        .legalize = loom_metal_legalize_vector_structure,
+    },
+};
+
+static const loom_target_legalizer_provider_t kLoomMetalLegalizerProvider = {
+    .name = IREE_SVL("metal"),
+    .scope = {.target_stable_id = METAL_AIR_CORE_TARGET_ID},
+    .strategy = LOOM_TARGET_LEGALIZER_STRATEGY_TARGET,
+    .rules = kLoomMetalLegalizerRules,
+    .rule_count = IREE_ARRAYSIZE(kLoomMetalLegalizerRules),
+};
+
+static const loom_target_legalizer_provider_t* const
+    kLoomMetalLegalizerProviders[] = {
+        &kLoomMetalLegalizerProvider,
+};
+
 static const loom_low_verify_provider_t* const kLoomMetalLowVerifyProviders[] =
     {
         &loom_metal_low_verify_provider,
@@ -147,6 +207,11 @@ const loom_target_provider_t loom_metal_target_provider = {
         loom_metal_low_lower_policy_registry_initialize,
     .initialize_math_policy_registry =
         loom_metal_math_policy_registry_initialize,
+    .legalizer_provider_list =
+        {
+            .count = IREE_ARRAYSIZE(kLoomMetalLegalizerProviders),
+            .values = kLoomMetalLegalizerProviders,
+        },
     .low_verify_provider_list =
         {
             .count = IREE_ARRAYSIZE(kLoomMetalLowVerifyProviders),

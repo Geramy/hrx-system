@@ -9,6 +9,7 @@
 #include "loom/target/arch/metal/contracts/air_core.h"
 #include "loom/target/arch/metal/contracts/air_core_lower_rules.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/target/arch/metal/lower/abi.h"
 #include "loom/target/arch/metal/lower/lower.h"
 #include "loom/target/arch/metal/records/target_records.h"
 
@@ -74,28 +75,15 @@ static iree_status_t loom_metal_map_type(void* user_data,
     return loom_low_lower_make_register_type(
         context, METAL_AIR_CORE_REG_CLASS_ID_PTR_DEVICE, 1, out_low_type);
   }
+  // metal.value holds every scalar and vector type and its descriptors are
+  // type-polymorphic, so the register carries the semantic value type the AIR
+  // writer needs to spell each LLVM value.
   if (loom_metal_source_type_is_value(source_type)) {
-    return loom_low_lower_make_register_type(
-        context, METAL_AIR_CORE_REG_CLASS_ID_VALUE, 1, out_low_type);
+    return loom_low_lower_make_typed_register_type(
+        context, METAL_AIR_CORE_REG_CLASS_ID_VALUE, 1, source_type,
+        out_low_type);
   }
   return iree_ok_status();
-}
-
-static iree_status_t loom_metal_map_argument(
-    void* user_data, loom_low_lower_context_t* context,
-    const loom_op_t* source_function_op, uint16_t source_argument_index,
-    loom_value_id_t source_argument_id,
-    loom_low_lower_abi_argument_t* out_argument) {
-  (void)source_argument_index;
-  const loom_type_t source_type = loom_module_value_type(
-      loom_low_lower_context_module(context), source_argument_id);
-  *out_argument = (loom_low_lower_abi_argument_t){
-      .kind = LOOM_LOW_LOWER_ABI_ARGUMENT_DIRECT,
-      .abi_type = loom_type_none(),
-      .body_type = loom_type_none(),
-  };
-  return loom_metal_map_type(user_data, context, source_function_op,
-                             source_type, &out_argument->abi_type);
 }
 
 #include "loom/target/arch/metal/contracts/tables.inl"
@@ -149,6 +137,7 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
     .vector_packet_policy = &kMetalVectorPacketPolicy,
     .map_type = {.fn = loom_metal_map_type, .user_data = NULL},
     .map_argument = {.fn = loom_metal_map_argument, .user_data = NULL},
+    .map_abi_layout = {.fn = loom_metal_map_abi_layout, .user_data = NULL},
     .source_vector_carrier_supported =
         {
             .fn = loom_metal_source_vector_carrier_supported,

@@ -17,8 +17,14 @@ package(
 
 loom_cc_library(
     name = "lower",
-    srcs = ["registry.c"],
-    hdrs = ["lower.h"],
+    srcs = [
+        "abi.c",
+        "registry.c",
+    ],
+    hdrs = [
+        "abi.h",
+        "lower.h",
+    ],
     textual_hdrs = ["//loom/src/loom/target/arch/metal/contracts:tables.inl"],
     visibility = [
         "//loom/src/loom/target/arch/metal:__pkg__",
@@ -31,6 +37,7 @@ loom_cc_library(
         "//loom/src/loom/ir",
         "//loom/src/loom/ops:op_defs",
         "//loom/src/loom/ops/low",
+        "//loom/src/loom/target:types",
         "//loom/src/loom/target/arch/metal/contracts",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
         "//loom/src/loom/target/arch/metal/records:target_records",
