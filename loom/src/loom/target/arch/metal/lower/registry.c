@@ -39,8 +39,7 @@ static bool loom_metal_scalar_type_is_value(loom_scalar_type_t scalar_type) {
 
 bool loom_metal_source_type_is_value(loom_type_t source_type) {
   if (loom_type_is_scalar(source_type)) {
-    return loom_metal_scalar_type_is_value(
-        loom_type_element_type(source_type));
+    return loom_metal_scalar_type_is_value(loom_type_element_type(source_type));
   }
   if (!loom_type_is_vector(source_type) ||
       !loom_type_is_all_static(source_type)) {
@@ -96,9 +95,9 @@ static const uint16_t kMetalVectorPacketBitCounts[] = {
 static const uint16_t kMetalVectorPacketLaneCounts[] = {4u, 3u, 2u, 1u};
 static const loom_target_vector_packet_lane_limit_t
     kMetalVectorPacketStructuralLaneLimits[] = {
-        {LOOM_SCALAR_TYPE_I1, 4u},  {LOOM_SCALAR_TYPE_I8, 4u},
-        {LOOM_SCALAR_TYPE_I16, 4u}, {LOOM_SCALAR_TYPE_I32, 4u},
-        {LOOM_SCALAR_TYPE_I64, 4u}, {LOOM_SCALAR_TYPE_F16, 4u},
+        {LOOM_SCALAR_TYPE_I1, 4u},   {LOOM_SCALAR_TYPE_I8, 4u},
+        {LOOM_SCALAR_TYPE_I16, 4u},  {LOOM_SCALAR_TYPE_I32, 4u},
+        {LOOM_SCALAR_TYPE_I64, 4u},  {LOOM_SCALAR_TYPE_F16, 4u},
         {LOOM_SCALAR_TYPE_BF16, 4u}, {LOOM_SCALAR_TYPE_F32, 4u},
 };
 static_assert(IREE_ARRAYSIZE(kMetalVectorPacketLaneCounts) <=
@@ -154,8 +153,8 @@ static iree_status_t loom_metal_map_value(void* user_data,
           loom_value_fact_table_lookup(fact_table, source_value_id);
       if (is_buffer) {
         loom_value_fact_buffer_reference_t reference = {0};
-        if (loom_value_facts_query_buffer_reference(&fact_table->context,
-                                                    facts, &reference)) {
+        if (loom_value_facts_query_buffer_reference(&fact_table->context, facts,
+                                                    &reference)) {
           memory_space = reference.memory_space;
         }
       } else {
