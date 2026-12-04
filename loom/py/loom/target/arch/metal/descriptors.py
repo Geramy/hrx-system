@@ -555,6 +555,7 @@ def _simdgroup_descriptors() -> tuple[Descriptor, ...]:
         _convergent("simd.broadcast", ("value", "lane"), CATEGORY_SIMDGROUP),
         _convergent("simd.broadcast_first", ("value",), CATEGORY_SIMDGROUP),
         _convergent("simd.ballot", ("value",), CATEGORY_SIMDGROUP),
+        _convergent("simd.active_mask", (), CATEGORY_SIMDGROUP),
         _convergent("simd.any", ("value",), CATEGORY_SIMDGROUP),
         _convergent("simd.all", ("value",), CATEGORY_SIMDGROUP),
     )

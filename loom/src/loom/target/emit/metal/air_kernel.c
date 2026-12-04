@@ -1035,9 +1035,17 @@ static iree_status_t loom_metal_air_emit_simd_predicate(
   return loom_metal_air_finish(state, packet, value);
 }
 
+// Ballot of the packet predicate, or of true for the active-lane mask.
 static iree_status_t loom_metal_air_emit_ballot(
-    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet) {
-  loom_metal_air_value_t predicate = packet->operands[0];
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    bool is_active_mask) {
+  loom_metal_air_value_t predicate = LOOM_METAL_AIR_NONE;
+  if (is_active_mask) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_const_int(state->air, state->i1_type, 1, &predicate));
+  } else {
+    predicate = packet->operands[0];
+  }
   if (loom_metal_air_value_type(state->air, predicate) != state->i1_type) {
     return loom_metal_air_reject(state, packet->op, "i1 SIMD-group ballots");
   }
@@ -1499,7 +1507,9 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BROADCAST_FIRST:
       return loom_metal_air_emit_simd(state, packet, "broadcast_first", true);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BALLOT:
-      return loom_metal_air_emit_ballot(state, packet);
+      return loom_metal_air_emit_ballot(state, packet, /*is_active_mask=*/false);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_ACTIVE_MASK:
+      return loom_metal_air_emit_ballot(state, packet, /*is_active_mask=*/true);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_ANY:
       return loom_metal_air_emit_simd_predicate(state, packet, "air.simd_any");
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_ALL:

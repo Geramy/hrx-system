@@ -24,7 +24,16 @@
   _(RECIPE_SQRT_FMA_CORRECTION_F32, recipe_sqrt_fma_correction_f32,          \
     "math.recipe.sqrt_fma_correction_f32")                                   \
   _(RECIPE_WIDEN_F32_ROUND, recipe_widen_f32_round,                          \
-    "math.recipe.widen_f32_round")
+    "math.recipe.widen_f32_round")                                           \
+  _(RECIPE_LOGISTIC_EXP2_F32, recipe_logistic_exp2_f32,                      \
+    "math.recipe.logistic_exp2_f32")                                         \
+  _(RECIPE_SILU_LOGISTIC_F32, recipe_silu_logistic_f32,                      \
+    "math.recipe.silu_logistic_f32")                                         \
+  _(RECIPE_SOFTPLUS_EXP2_F32, recipe_softplus_exp2_f32,                      \
+    "math.recipe.softplus_exp2_f32")                                         \
+  _(RECIPE_GELU_TANH_F32, recipe_gelu_tanh_f32, "math.recipe.gelu_tanh_f32") \
+  _(RECIPE_GELU_LOGISTIC_F32, recipe_gelu_logistic_f32,                      \
+    "math.recipe.gelu_logistic_f32")
 
 enum loom_metal_math_constraint_e {
   LOOM_METAL_MATH_CONSTRAINT_NONE = 0,
@@ -110,8 +119,24 @@ static const loom_target_math_evaluation_t kMetalMathEvaluations[] = {
       LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,                          \
       LOOM_METAL_MATH_CONSTRAINT_NONE)
 
+// Activations expand through the shared exp2-based recipes. The recipe ops
+// carry afn and arcp, so their exp2 lowers to the relaxed AIR library form.
+#define LOOM_METAL_MATH_ACTIVATION_RULE(op_, recipe_)                       \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(        \
+      LOOM_SCALAR_TYPE_SET_F32, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL,       \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE, LOOM_TARGET_MATH_RECIPE_##recipe_, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN | LOOM_TARGET_MATH_FASTMATH_FLAG_ARCP, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE, LOOM_METAL_MATH_EVALUATION_NONE, \
+      LOOM_METAL_MATH_CONSTRAINT_RECIPE_##recipe_,                          \
+      LOOM_METAL_MATH_CONSTRAINT_NONE)
+
 static const loom_target_math_policy_direct_rule_t
     kMetalMathDirectRules[LOOM_TARGET_MATH_OP_COUNT] = {
+        LOOM_METAL_MATH_ACTIVATION_RULE(LOGISTICF, LOGISTIC_EXP2_F32),
+        LOOM_METAL_MATH_ACTIVATION_RULE(SILUF, SILU_LOGISTIC_F32),
+        LOOM_METAL_MATH_ACTIVATION_RULE(SOFTPLUSF, SOFTPLUS_EXP2_F32),
+        LOOM_METAL_MATH_ACTIVATION_RULE(GELUF_TANH, GELU_TANH_F32),
+        LOOM_METAL_MATH_ACTIVATION_RULE(GELUF_LOGISTIC, GELU_LOGISTIC_F32),
         [LOOM_TARGET_MATH_OP_ADDF] = LOOM_METAL_MATH_NATIVE_RULE(
             LOOM_TARGET_MATH_RECIPE_UNKNOWN,
             LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
@@ -153,6 +178,7 @@ static const loom_target_math_policy_direct_rule_t
         LOOM_METAL_MATH_FAST_ROOT_RULE(RSQRTF),
 };
 
+#undef LOOM_METAL_MATH_ACTIVATION_RULE
 #undef LOOM_METAL_MATH_FAST_RULE
 #undef LOOM_METAL_MATH_FAST_ROOT_RULE
 #undef LOOM_METAL_MATH_NATIVE_RULE

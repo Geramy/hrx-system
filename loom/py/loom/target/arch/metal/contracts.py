@@ -1352,6 +1352,15 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
             result="mask",
         )
     )
+    rules.append(
+        _direct(
+            kernel.kernel_subgroup_active_mask,
+            "metal.simd.active_mask",
+            {},
+            operands={},
+            result="mask",
+        )
+    )
     return tuple(rules)
 
 
