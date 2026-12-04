@@ -51,6 +51,15 @@ selects.config_setting_group(
 )
 
 selects.config_setting_group(
+    name = "metal_hal",
+    match_all = [
+        ":iree_hal",
+        "//runtime/config/hal:driver_metal",
+        "//loom/config/emit:spirv_binary",
+    ],
+)
+
+selects.config_setting_group(
     name = "aie2p_xdna_hal",
     match_all = [
         ":iree_hal",

@@ -46,6 +46,20 @@ _SPIRV_VULKAN_EXECUTE_DEPS = iree_select({
     "//conditions:default": [],
 })
 
+_METAL_EXECUTE_COPTS = iree_select({
+    "//loom/config/execute:metal_hal": [
+        "-DLOOM_RUN_HAVE_METAL=1",
+    ],
+    "//conditions:default": [],
+})
+
+_METAL_EXECUTE_DEPS = iree_select({
+    "//loom/config/execute:metal_hal": [
+        "//loom/binding/c/target/spirv:metal_iree_hal",
+    ],
+    "//conditions:default": [],
+})
+
 _TASK_EXECUTE_COPTS = iree_select({
     "//loom/config/execute:x86_task_hal": ["-DLOOM_RUN_HAVE_TASK=1"],
     "//conditions:default": [],
@@ -56,9 +70,9 @@ _TASK_EXECUTE_DEPS = iree_select({
     "//conditions:default": [],
 })
 
-_LOOM_RUN_EXECUTE_COPTS = _AMDGPU_EXECUTE_COPTS + _SPIRV_VULKAN_EXECUTE_COPTS + _TASK_EXECUTE_COPTS
+_LOOM_RUN_EXECUTE_COPTS = _AMDGPU_EXECUTE_COPTS + _METAL_EXECUTE_COPTS + _SPIRV_VULKAN_EXECUTE_COPTS + _TASK_EXECUTE_COPTS
 
-_LOOM_RUN_EXECUTE_DEPS = _AMDGPU_EXECUTE_DEPS + _SPIRV_VULKAN_EXECUTE_DEPS + _TASK_EXECUTE_DEPS
+_LOOM_RUN_EXECUTE_DEPS = _AMDGPU_EXECUTE_DEPS + _METAL_EXECUTE_DEPS + _SPIRV_VULKAN_EXECUTE_DEPS + _TASK_EXECUTE_DEPS
 
 loom_cc_library(
     name = "main",

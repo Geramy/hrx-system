@@ -127,6 +127,7 @@ _LOOM_CONFIG_CMAKE_OPTIONS = {
     "//loom/config/execute:wasm_host": "LOOM_EXECUTE_WASM_HOST",
     "//loom/config/execute:aie2p_xdna_hal": "LOOM_ROUTE_AIE2P_XDNA_HAL",
     "//loom/config/execute:amdgpu_hal": "LOOM_ROUTE_AMDGPU_HAL",
+    "//loom/config/execute:metal_hal": "LOOM_ROUTE_METAL_HAL",
     "//loom/config/execute:spirv_vulkan_hal": "LOOM_ROUTE_SPIRV_VULKAN_HAL",
     "//loom/config/execute:vm_iree_vm": "LOOM_ROUTE_VM_IREE_VM",
     "//loom/config/execute:wasm_hosted": "LOOM_ROUTE_WASM_HOSTED",
