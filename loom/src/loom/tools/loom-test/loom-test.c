@@ -18,6 +18,9 @@
 #ifndef LOOM_TEST_HAVE_AMDGPU
 #define LOOM_TEST_HAVE_AMDGPU 0
 #endif  // LOOM_TEST_HAVE_AMDGPU
+#ifndef LOOM_TEST_HAVE_METAL
+#define LOOM_TEST_HAVE_METAL 0
+#endif  // LOOM_TEST_HAVE_METAL
 #ifndef LOOM_TEST_HAVE_SPIRV
 #define LOOM_TEST_HAVE_SPIRV 0
 #endif  // LOOM_TEST_HAVE_SPIRV
@@ -36,13 +39,16 @@
 #endif  // LOOM_TEST_HAVE_TASK
 
 #define LOOM_TEST_HAVE_ANY_DEVICE_PROVIDER                                 \
-  (LOOM_TEST_HAVE_AMDGPU || LOOM_TEST_HAVE_SPIRV || LOOM_TEST_HAVE_XDNA || \
-   LOOM_TEST_HAVE_TASK)
+  (LOOM_TEST_HAVE_AMDGPU || LOOM_TEST_HAVE_METAL || LOOM_TEST_HAVE_SPIRV || \
+   LOOM_TEST_HAVE_XDNA || LOOM_TEST_HAVE_TASK)
 
 #if LOOM_TEST_HAVE_AMDGPU
 #include "loom/tooling/target/amdgpu/testbench_requirements.h"
 #include "loomc/target/amdgpu/iree_hal.h"
 #endif  // LOOM_TEST_HAVE_AMDGPU
+#if LOOM_TEST_HAVE_METAL
+#include "loomc/target/spirv/metal_iree_hal.h"
+#endif  // LOOM_TEST_HAVE_METAL
 #if LOOM_TEST_HAVE_SPIRV
 #include "loom/tooling/target/spirv/testbench_requirements.h"
 #include "loomc/target/spirv/iree_hal.h"
@@ -143,6 +149,12 @@ int main(int argc, char** argv) {
           .provider = loomc_amdgpu_iree_hal_target_provider(),
       },
 #endif  // LOOM_TEST_HAVE_AMDGPU
+#if LOOM_TEST_HAVE_METAL
+      {
+          .driver_name = IREE_SV("metal"),
+          .provider = loomc_metal_iree_hal_target_provider(),
+      },
+#endif  // LOOM_TEST_HAVE_METAL
 #if LOOM_TEST_HAVE_SPIRV
       {
           .driver_name = IREE_SV("vulkan"),
