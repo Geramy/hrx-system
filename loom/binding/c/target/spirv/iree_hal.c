@@ -1084,9 +1084,13 @@ static loomc_status_t loomc_spirv_iree_hal_provider_select_target(
   *out_selection = (loomc_iree_hal_target_selection_t){0};
   *out_result = NULL;
   if (options->target_profile != NULL) {
-    *out_supported =
+    // Metal source profiles share the SPIR-V family but load on Metal devices.
+    const loom_spirv_target_profile_t* profile =
         loom_spirv_target_profile_cast(loomc_target_profile_loom_target_profile(
-            options->target_profile)) != NULL;
+            options->target_profile));
+    *out_supported = profile != NULL &&
+                     profile->base.target_bundle->snapshot->artifact_format !=
+                         LOOM_TARGET_ARTIFACT_FORMAT_METAL_SOURCE;
   } else {
     LOOMC_RETURN_IF_ERROR(loomc_spirv_iree_hal_device_is_supported(
         options->device, out_supported));
