@@ -114,7 +114,9 @@ def setup_environment():
     orig_dont_write_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True  # Don't generate __pycache__ dir
     try:
-        for candidate_dir in reversed(candidate_config_dirs):
+        # Innermost first: a checkout nested inside another checkout (such as
+        # a git worktree) is its own repository root.
+        for candidate_dir in candidate_config_dirs:
             candidate_cfg_path = os.path.join(candidate_dir, REPO_CFG_FILE)
             spec = importlib.util.spec_from_file_location(
                 REPO_CFG_MODULE_NAME,
