@@ -7,7 +7,11 @@
 #include "loom/target/arch/metal/lower/matrix.h"
 
 #include "loom/analysis/matrix_fragment_layout.h"
+#include "loom/ops/index/ops.h"
+#include "loom/ops/vector/fragment.h"
+#include "loom/ops/vector/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/util/fact_table.h"
 
 // Apple GPUs execute 32-wide SIMD-groups; an 8x8 simdgroup_matrix holds two
 // elements of each fragment per lane.
@@ -15,14 +19,8 @@
 #define LOOM_METAL_SIMDGROUP_SIZE 32u
 #define LOOM_METAL_SIMDGROUP_MATRIX_LANE_ELEMENTS 2u
 
-iree_status_t loom_metal_descriptor_matrix_options(
-    void* user_data,
-    const loom_target_contract_query_environment_t* environment,
-    const loom_target_contract_descriptor_matrix_rule_t* rule,
+static void loom_metal_matrix_options_initialize(
     loom_contract_vector_mma_options_t* out_options) {
-  (void)user_data;
-  (void)environment;
-  (void)rule;
   *out_options = (loom_contract_vector_mma_options_t){
       .k_group_size = 1,
       .fragment =
@@ -33,6 +31,17 @@ iree_status_t loom_metal_descriptor_matrix_options(
       .capability_class = LOOM_CONTRACT_CAPABILITY_CLASS_MATRIX,
       .policy = LOOM_LOWERING_POLICY_REFERENCE_ALLOWED,
   };
+}
+
+iree_status_t loom_metal_descriptor_matrix_options(
+    void* user_data,
+    const loom_target_contract_query_environment_t* environment,
+    const loom_target_contract_descriptor_matrix_rule_t* rule,
+    loom_contract_vector_mma_options_t* out_options) {
+  (void)user_data;
+  (void)environment;
+  (void)rule;
+  loom_metal_matrix_options_initialize(out_options);
   return iree_ok_status();
 }
 
@@ -160,6 +169,75 @@ static bool loom_metal_matrix_is_wave32_request(
          request->rhs.payload_element_count == 16 &&
          request->accumulator.payload_element_count == 8 &&
          request->result.payload_element_count == 8;
+}
+
+static bool loom_metal_matrix_is_index_constant(const loom_module_t* module,
+                                                loom_value_id_t value_id,
+                                                int64_t expected) {
+  const loom_value_t* value = loom_module_value(module, value_id);
+  if (loom_value_is_block_arg(value)) {
+    return false;
+  }
+  const loom_op_t* def = loom_value_def_op(value);
+  if (!def || !loom_index_constant_isa(def)) {
+    return false;
+  }
+  const loom_attribute_t attr = loom_index_constant_value(def);
+  return attr.kind == LOOM_ATTR_I64 && attr.i64 == expected;
+}
+
+// True when |value_id| is a 16-element f16 payload whose fragment facts name
+// |role| over a 16x16 matrix.
+static bool loom_metal_matrix_is_wave32_source(
+    const loom_module_t* module, const loom_value_fact_table_t* fact_table,
+    loom_value_id_t value_id, loom_vector_fragment_role_flags_t role) {
+  const loom_type_t type = loom_module_value_type(module, value_id);
+  uint64_t count = 0;
+  if (!loom_type_is_vector(type) ||
+      loom_type_element_type(type) != LOOM_SCALAR_TYPE_F16 ||
+      !loom_type_static_element_count(type, &count) || count != 16) {
+    return false;
+  }
+  loom_vector_fragment_fact_t fact;
+  return loom_vector_fragment_fact_query_value_facts(
+             &fact_table->context,
+             loom_value_fact_table_lookup(fact_table, value_id), &fact) &&
+         iree_any_bit_set(fact.role_flags, role) && fact.shape_rank == 2 &&
+         loom_metal_matrix_is_index_constant(module, fact.shape_value_ids[0],
+                                             16) &&
+         loom_metal_matrix_is_index_constant(module, fact.shape_value_ids[1],
+                                             16);
+}
+
+static bool loom_metal_matrix_is_wave32_accumulator(const loom_module_t* module,
+                                                    loom_value_id_t value_id) {
+  const loom_type_t type = loom_module_value_type(module, value_id);
+  uint64_t count = 0;
+  return loom_type_is_vector(type) &&
+         loom_type_element_type(type) == LOOM_SCALAR_TYPE_F32 &&
+         loom_type_static_element_count(type, &count) && count == 8;
+}
+
+// The lhs and rhs fragments select the realization; vector.mma requires its
+// init in the accumulator layout of that realization, so the init needs only
+// its payload type. Its fragment fact may be unavailable while loop-carried
+// producers are being rewritten.
+bool loom_metal_matrix_is_wave32_mma(const loom_module_t* module,
+                                     const loom_value_fact_table_t* fact_table,
+                                     const loom_op_t* op) {
+  if (!loom_vector_mma_isa(op) || fact_table == NULL) {
+    return false;
+  }
+  return loom_metal_matrix_is_wave32_accumulator(module,
+                                                 loom_vector_mma_init(op)) &&
+         loom_metal_matrix_is_wave32_accumulator(module,
+                                                 loom_vector_mma_result(op)) &&
+         loom_metal_matrix_is_wave32_source(
+             module, fact_table, loom_vector_mma_lhs(op),
+             LOOM_VECTOR_FRAGMENT_ROLE_FLAG_LHS) &&
+         loom_metal_matrix_is_wave32_source(module, fact_table,
+                                            loom_vector_mma_rhs(op),
+                                            LOOM_VECTOR_FRAGMENT_ROLE_FLAG_RHS);
 }
 
 iree_status_t loom_metal_descriptor_matrix_query(

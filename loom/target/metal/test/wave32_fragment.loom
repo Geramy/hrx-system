@@ -132,3 +132,72 @@ check.scenario @mma16b_values {
   }
   check.return
 }
+
+// Accumulators that are not splats: a loaded init, then the first product as
+// the init of a second product with different operands.
+kernel.def @mma16_chain() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %lr = index.rem %lane, %c16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %a0 = vector.fragment.load<lhs> %xv[%c0, %c0] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+  %a1 = vector.fragment.load<lhs> %xv[%c0, %c16] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+  %b0 = vector.fragment.load<rhs> %wv[%c0, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+  %b1 = vector.fragment.load<rhs> %wv[%c16, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+  %init = vector.fragment.load<init> %cv[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<8xf32>
+  %d0 = vector.mma %a0, %b0, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %d1 = vector.mma %a1, %b1, %d0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  vector.fragment.store<result> %d1, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_chain_oracle(%x: buffer, %w: buffer, %c: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %init = view.load %cv[%r, %n] : view<16x16xf32> -> f32
+      %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %init : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+        %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %next = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %next : f32
+      }
+      view.store %sum, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_chain_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<16x16xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_chain, @mma16_chain_oracle>(%x, %w, %c, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}

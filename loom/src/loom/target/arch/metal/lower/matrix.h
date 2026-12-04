@@ -30,6 +30,15 @@ iree_status_t loom_metal_descriptor_matrix_query(
     const loom_op_t* source_op, const loom_contract_request_t* contract_request,
     loom_target_contract_query_result_t* out_result);
 
+// True when |op| is a 16x16x16 f16 x f16 + f32 vector.mma in the wave32
+// fragment layout (lane L holds lhs row L%16 and rhs column L%16 over K, and
+// result element e at row 2*e + L/16, column L%16). The provider realizes these
+// with eight native 8x8x8 simdgroup_matrix steps after redistributing the
+// operands across the SIMD-group (fragment_legalization.c).
+bool loom_metal_matrix_is_wave32_mma(const loom_module_t* module,
+                                     const loom_value_fact_table_t* fact_table,
+                                     const loom_op_t* op);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

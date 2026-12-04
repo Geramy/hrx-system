@@ -26,6 +26,15 @@ iree_status_t loom_metal_legalize_wave32_fragment_memory(
     loom_target_legalization_context_t* context, loom_op_t* op,
     loom_target_legalizer_result_t* out_result);
 
+// Realizes a 16x16x16 wave32 vector.mma (loom_metal_matrix_is_wave32_mma) as
+// eight native 8x8x8 simdgroup_matrix steps. SIMD-group shuffles move the
+// operands into the native fragment layout and the result back, so the op
+// keeps its wave32 payload contract. Runs in FINAL legalization.
+iree_status_t loom_metal_legalize_wave32_mma(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
