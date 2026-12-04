@@ -137,14 +137,19 @@ def test_builtins_cover_every_dimension():
         assert keys == {(d, f"metal.{name}.{d}") for d in ("x", "y", "z")}
 
 
-def test_subgroup_shuffles_require_full_width_and_unused_validity():
+def test_subgroup_shuffles_require_full_width_and_lower_used_validity():
     rules = _rules(kernel.kernel_subgroup_shuffle)
     modes = {_enum_guard(rule, "mode") for rule in rules}
     assert modes == {"xor", "up", "down", "index"}
     for rule in rules:
         kinds = {guard.kind for guard in rule.guards}
         assert GuardKind.VALUE_I64_EQUALS_TARGET_SUBGROUP_SIZE in kinds
-        assert GuardKind.VALUE_NO_USES in kinds
+        emitted = [emit.descriptor.key for emit in rule.emit]
+        if GuardKind.VALUE_NO_USES in kinds:
+            assert len(emitted) == 1
+        else:
+            # A used validity result is computed by the companion descriptor.
+            assert emitted == [emitted[0], f"{emitted[0]}_valid"]
 
 
 def test_atomics_admit_only_relaxed_ordering():
