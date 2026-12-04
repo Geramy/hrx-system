@@ -1,0 +1,244 @@
+// Apple simdgroup_matrix lowering: 8x8x8 vector.mma with fragment loads and
+// stores from device and threadgroup memory, row- and column-major tiles.
+// Fragments carry two elements per lane of a 32-wide SIMD-group.
+
+// One 8x8x8 matrix multiply-accumulate per subgroup: the native Apple
+// simdgroup_matrix shape, two elements per lane for 32-wide SIMD-groups.
+kernel.def @mma_f16_f32_8x8x8() {
+  %tiles = index.constant 2 : index
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%tiles, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %tile = kernel.workgroup.id<x> : index
+  %lhs_bytes = index.constant 128 : index
+  %acc_bytes = index.constant 256 : index
+  %lhs_index = index.mul %tile, %lhs_bytes : index
+  %acc_index = index.mul %tile, %acc_bytes : index
+  %lhs_offset = index.cast %lhs_index : index to offset
+  %acc_offset = index.cast %acc_index : index to offset
+  %rhs_offset = index.constant 0 : offset
+  %m = index.constant 8 : index
+  %n = index.constant 8 : index
+  %k = index.constant 8 : index
+  %lhs_view = buffer.view %lhs_buffer[%lhs_offset] : buffer -> view<8x8xf16>
+  %rhs_view = buffer.view %rhs_buffer[%rhs_offset] : buffer -> view<8x8xf16>
+  %init_view = buffer.view %init_buffer[%acc_offset] : buffer -> view<8x8xf32>
+  %out_view = buffer.view %out_buffer[%acc_offset] : buffer -> view<8x8xf32>
+  %lhs = vector.fragment.load<lhs> %lhs_view[0, 0] shape [%m, %k] : view<8x8xf16> -> vector<2xf16>
+  %rhs = vector.fragment.load<rhs> %rhs_view[0, 0] shape [%k, %n] : view<8x8xf16> -> vector<2xf16>
+  %init = vector.fragment.load<init> %init_view[0, 0] shape [%m, %n] : view<8x8xf32> -> vector<2xf32>
+  %result = vector.mma %lhs, %rhs, %init : vector<2xf16>, vector<2xf16>, vector<2xf32>
+  vector.fragment.store<result> %result, %out_view[0, 0] shape [%m, %n] : vector<2xf32>, view<8x8xf32>
+  kernel.return
+}
+
+check.case @mma_f16_f32_8x8x8_case {
+  %lhs = check.generate.iota offset(0.25) step(0.25) : tensor<16x8xf16>
+  %rhs = check.generate.iota offset(-2.0) step(0.125) : tensor<8x8xf16>
+  %init = check.generate.iota offset(0.5) step(0.5) : tensor<16x8xf32>
+  %output = check.generate.fill value(0.0) : tensor<16x8xf32>
+  kernel.launch @mma_f16_f32_8x8x8(%lhs, %rhs, %init, %output) : (tensor<16x8xf16>, tensor<8x8xf16>, tensor<16x8xf32>, tensor<16x8xf32>)
+  %expected = check.oracle.call<reference.matmul> callee(@mma_f16_f32_8x8x8) inputs(%lhs, %rhs, %init) : (tensor<16x8xf16>, tensor<8x8xf16>, tensor<16x8xf32>) -> (tensor<16x8xf32>)
+  check.expect.approximate actual(%output) expected(%expected) atol(0.01) rtol(0.001) nan(different) : tensor<16x8xf32>, tensor<16x8xf32>
+  check.return
+}
+
+// K=16 GEMM from two 8x8x8 simdgroup_matrix steps over strided 8x16 and
+// 16x8 tiles; the accumulator chains through registers.
+kernel.def @gemm_k16_f16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %eight = index.constant 8 : index
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<8x16xf16>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<16x8xf16>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<8x8xf32>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<8x8xf32>
+  %a0 = vector.fragment.load<lhs> %lhs_view[0, 0] shape [%eight, %eight] : view<8x16xf16> -> vector<2xf16>
+  %a1 = vector.fragment.load<lhs> %lhs_view[0, 8] shape [%eight, %eight] : view<8x16xf16> -> vector<2xf16>
+  %b0 = vector.fragment.load<rhs> %rhs_view[0, 0] shape [%eight, %eight] : view<16x8xf16> -> vector<2xf16>
+  %b1 = vector.fragment.load<rhs> %rhs_view[8, 0] shape [%eight, %eight] : view<16x8xf16> -> vector<2xf16>
+  %c = vector.fragment.load<init> %init_view[0, 0] shape [%eight, %eight] : view<8x8xf32> -> vector<2xf32>
+  %c1 = vector.mma %a0, %b0, %c : vector<2xf16>, vector<2xf16>, vector<2xf32>
+  %c2 = vector.mma %a1, %b1, %c1 : vector<2xf16>, vector<2xf16>, vector<2xf32>
+  vector.fragment.store<result> %c2, %out_view[0, 0] shape [%eight, %eight] : vector<2xf32>, view<8x8xf32>
+  kernel.return
+}
+
+check.case @gemm_k16_f16_case {
+  %lhs = check.generate.iota offset(-1.0) step(0.0625) : tensor<8x16xf16>
+  %rhs = check.generate.iota offset(0.75) step(-0.03125) : tensor<16x8xf16>
+  %init = check.generate.iota offset(0.5) step(0.5) : tensor<8x8xf32>
+  %output = check.generate.fill value(0.0) : tensor<8x8xf32>
+  kernel.launch @gemm_k16_f16(%lhs, %rhs, %init, %output) : (tensor<8x16xf16>, tensor<16x8xf16>, tensor<8x8xf32>, tensor<8x8xf32>)
+  %expected = check.oracle.call<reference.matmul> callee(@gemm_k16_f16) inputs(%lhs, %rhs, %init) : (tensor<8x16xf16>, tensor<16x8xf16>, tensor<8x8xf32>) -> (tensor<8x8xf32>)
+  check.expect.approximate actual(%output) expected(%expected) atol(0.001) rtol(0.0001) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
+  check.return
+}
+
+// K=16 GEMM from two 8x8x8 simdgroup_matrix steps over strided 8x16 and
+// 16x8 tiles; the accumulator chains through registers.
+kernel.def @gemm_k16_f32() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %eight = index.constant 8 : index
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<8x16xf32>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<16x8xf32>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<8x8xf32>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<8x8xf32>
+  %a0 = vector.fragment.load<lhs> %lhs_view[0, 0] shape [%eight, %eight] : view<8x16xf32> -> vector<2xf32>
+  %a1 = vector.fragment.load<lhs> %lhs_view[0, 8] shape [%eight, %eight] : view<8x16xf32> -> vector<2xf32>
+  %b0 = vector.fragment.load<rhs> %rhs_view[0, 0] shape [%eight, %eight] : view<16x8xf32> -> vector<2xf32>
+  %b1 = vector.fragment.load<rhs> %rhs_view[8, 0] shape [%eight, %eight] : view<16x8xf32> -> vector<2xf32>
+  %c = vector.fragment.load<init> %init_view[0, 0] shape [%eight, %eight] : view<8x8xf32> -> vector<2xf32>
+  %c1 = vector.mma %a0, %b0, %c : vector<2xf32>, vector<2xf32>, vector<2xf32>
+  %c2 = vector.mma %a1, %b1, %c1 : vector<2xf32>, vector<2xf32>, vector<2xf32>
+  vector.fragment.store<result> %c2, %out_view[0, 0] shape [%eight, %eight] : vector<2xf32>, view<8x8xf32>
+  kernel.return
+}
+
+check.case @gemm_k16_f32_case {
+  %lhs = check.generate.iota offset(-1.0) step(0.0625) : tensor<8x16xf32>
+  %rhs = check.generate.iota offset(0.75) step(-0.03125) : tensor<16x8xf32>
+  %init = check.generate.iota offset(0.5) step(0.5) : tensor<8x8xf32>
+  %output = check.generate.fill value(0.0) : tensor<8x8xf32>
+  kernel.launch @gemm_k16_f32(%lhs, %rhs, %init, %output) : (tensor<8x16xf32>, tensor<16x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>)
+  %expected = check.oracle.call<reference.matmul> callee(@gemm_k16_f32) inputs(%lhs, %rhs, %init) : (tensor<8x16xf32>, tensor<16x8xf32>, tensor<8x8xf32>) -> (tensor<8x8xf32>)
+  check.expect.approximate actual(%output) expected(%expected) atol(0.001) rtol(0.0001) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
+  check.return
+}
+
+// Tiles staged through threadgroup memory feed simdgroup_matrix loads and an
+// all-f16 multiply-accumulate.
+kernel.def @gemm_threadgroup_f16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 256 : offset
+  %eight = index.constant 8 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %lane = kernel.workitem.id<x> : index
+  %lhs_global = buffer.view %lhs_buffer[%origin] : buffer -> view<64xf16>
+  %rhs_global = buffer.view %rhs_buffer[%origin] : buffer -> view<64xf16>
+  %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %staged = buffer.view %storage[%origin] : buffer -> view<128xf16>
+  scf.for %i = [%c0 to %c2 step %c1] {
+    %stride = index.mul %i, %c32 : index
+    %element = index.add %lane, %stride : index
+    %la = view.load %lhs_global[%element] : view<64xf16> -> f16
+    %lb = view.load %rhs_global[%element] : view<64xf16> -> f16
+    view.store %la, %staged[%element] : f16, view<128xf16>
+    %upper = index.add %element, %c64 : index
+    view.store %lb, %staged[%upper] : f16, view<128xf16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %rhs_offset = index.constant 128 : offset
+  %lhs_view = buffer.view %storage[%origin] : buffer -> view<8x8xf16>
+  %rhs_view = buffer.view %storage[%rhs_offset] : buffer -> view<8x8xf16>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<8x8xf16>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<8x8xf32>
+  %a = vector.fragment.load<lhs> %lhs_view[0, 0] shape [%eight, %eight] : view<8x8xf16> -> vector<2xf16>
+  %b = vector.fragment.load<rhs> %rhs_view[0, 0] shape [%eight, %eight] : view<8x8xf16> -> vector<2xf16>
+  %c = vector.fragment.load<init> %init_view[0, 0] shape [%eight, %eight] : view<8x8xf16> -> vector<2xf16>
+  %d = vector.mma %a, %b, %c : vector<2xf16>, vector<2xf16>, vector<2xf16>
+  %wide = vector.extf %d : vector<2xf16> to vector<2xf32>
+  vector.fragment.store<result> %wide, %out_view[0, 0] shape [%eight, %eight] : vector<2xf32>, view<8x8xf32>
+  kernel.return
+}
+
+check.case @gemm_threadgroup_f16_case {
+  %lhs = check.generate.iota offset(-1.0) step(0.125) : tensor<8x8xf16>
+  %rhs = check.generate.iota offset(0.5) step(-0.0625) : tensor<8x8xf16>
+  %init = check.generate.iota offset(0.25) step(0.25) : tensor<8x8xf16>
+  %output = check.generate.fill value(0.0) : tensor<8x8xf32>
+  kernel.launch @gemm_threadgroup_f16(%lhs, %rhs, %init, %output) : (tensor<8x8xf16>, tensor<8x8xf16>, tensor<8x8xf16>, tensor<8x8xf32>)
+  %expected = check.oracle.call<reference.matmul> callee(@gemm_threadgroup_f16) inputs(%lhs, %rhs, %init) : (tensor<8x8xf16>, tensor<8x8xf16>, tensor<8x8xf16>) -> (tensor<8x8xf32>)
+  check.expect.approximate actual(%output) expected(%expected) atol(0.02) rtol(0.005) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
+  check.return
+}
+
+// Column-major lhs and result tiles use the transposed simdgroup_matrix load
+// and store; an independent scalar loop supplies the oracle.
+kernel.def @gemm_column_major() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %eight = index.constant 8 : index
+  %column = encoding.layout.strided [1, %eight] : encoding<layout>
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<8x8xf32, %column>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<8x8xf32>
+  %init_view = buffer.view %init_buffer[%origin] : buffer -> view<8x8xf32>
+  %out_view = buffer.view %out_buffer[%origin] : buffer -> view<8x8xf32, %column>
+  %a = vector.fragment.load<lhs> %lhs_view[0, 0] shape [%eight, %eight] : view<8x8xf32, %column> -> vector<2xf32>
+  %b = vector.fragment.load<rhs> %rhs_view[0, 0] shape [%eight, %eight] : view<8x8xf32> -> vector<2xf32>
+  %c = vector.fragment.load<init> %init_view[0, 0] shape [%eight, %eight] : view<8x8xf32> -> vector<2xf32>
+  %d = vector.mma %a, %b, %c : vector<2xf32>, vector<2xf32>, vector<2xf32>
+  vector.fragment.store<result> %d, %out_view[0, 0] shape [%eight, %eight] : vector<2xf32>, view<8x8xf32, %column>
+  kernel.return
+}
+
+// out[m + 8n] = init[8m + n] + sum_k lhs[m + 8k] * rhs[8k + n], accumulated
+// in f64.
+func.def @gemm_column_major_oracle(%lhs_buffer: buffer, %rhs_buffer: buffer, %init_buffer: buffer, %out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %lhs = buffer.view %lhs_buffer[%origin] : buffer -> view<64xf32>
+  %rhs = buffer.view %rhs_buffer[%origin] : buffer -> view<64xf32>
+  %init = buffer.view %init_buffer[%origin] : buffer -> view<64xf32>
+  %out = buffer.view %out_buffer[%origin] : buffer -> view<64xf32>
+  scf.for %m = [%c0 to %c8 step %c1] {
+    scf.for %n = [%c0 to %c8 step %c1] {
+      %row = index.mul %m, %c8 : index
+      %init_index = index.add %row, %n : index
+      %initial = view.load %init[%init_index] : view<64xf32> -> f32
+      %start = scalar.extf %initial : f32 to f64
+      %sum = scf.for %k = [%c0 to %c8 step %c1](%acc = %start : f64) -> (f64) {
+        %k_column = index.mul %k, %c8 : index
+        %lhs_index = index.add %m, %k_column : index
+        %rhs_index = index.add %k_column, %n : index
+        %x = view.load %lhs[%lhs_index] : view<64xf32> -> f32
+        %y = view.load %rhs[%rhs_index] : view<64xf32> -> f32
+        %xw = scalar.extf %x : f32 to f64
+        %yw = scalar.extf %y : f32 to f64
+        %p = scalar.mulf %xw, %yw : f64
+        %next = scalar.addf %acc, %p : f64
+        scf.yield %next : f64
+      }
+      %n_column = index.mul %n, %c8 : index
+      %out_index = index.add %m, %n_column : index
+      %narrow = scalar.fptrunc %sum : f64 to f32
+      view.store %narrow, %out[%out_index] : f32, view<64xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @gemm_column_major_values {
+  check.trial[3](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %lhs = check.generate.random.uniform seed(%seed) range(-2.0 to 2.0) : tensor<8x8xf32>
+    %rhs = check.generate.random.uniform seed(%seed) range(-1.0 to 3.0) : tensor<8x8xf32>
+    %init = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<8x8xf32>
+    %out = check.generate.fill value(-123.0) : tensor<8x8xf32>
+    check.compare<@gemm_column_major, @gemm_column_major_oracle>(%lhs, %rhs, %init, %out) : (tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>) -> () {
+      check.expect.approximate actual(%out) expected(%out) atol(1.0e-4) rtol(1.0e-5) nan(different) : tensor<8x8xf32>, tensor<8x8xf32>
+    }
+  }
+  check.return
+}

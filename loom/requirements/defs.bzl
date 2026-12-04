@@ -23,6 +23,12 @@ ARTIFACT_AIE2P_ELF = build_requirement(
     enabled_by = Label("//loom/config/emit:aie2p_elf"),
 )
 
+ARTIFACT_METAL_METALLIB = build_requirement(
+    id = "loom.artifact.metal_metallib",
+    label = Label("//loom/requirements:artifact_metal_metallib"),
+    enabled_by = Label("//loom/config/emit:metal_metallib"),
+)
+
 ARTIFACT_SPIRV_BINARY = build_requirement(
     id = "loom.artifact.spirv_binary",
     label = Label("//loom/requirements:artifact_spirv_binary"),
@@ -83,6 +89,12 @@ ARCH_AMDGPU = build_requirement(
     enabled_by = Label("//loom/config/arch:amdgpu"),
 )
 
+ARCH_METAL = build_requirement(
+    id = "loom.arch.metal",
+    label = Label("//loom/requirements:arch_metal"),
+    enabled_by = Label("//loom/config/arch:metal"),
+)
+
 ARCH_SPIRV = build_requirement(
     id = "loom.arch.spirv",
     label = Label("//loom/requirements:arch_spirv"),
@@ -116,12 +128,14 @@ ARCH_X86 = build_requirement(
 REQUIREMENTS = [
     ARCH_AIE2P,
     ARCH_AMDGPU,
+    ARCH_METAL,
     ARCH_SPIRV,
     ARCH_VM,
     ARCH_WASM,
     ARCH_X86,
     ARTIFACT_AIE2P_ELF,
     ARTIFACT_AMDGPU_ELF,
+    ARTIFACT_METAL_METALLIB,
     ARTIFACT_SPIRV_BINARY,
     ARTIFACT_VM_BINARY,
     ARTIFACT_WASM_BINARY,
