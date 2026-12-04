@@ -204,7 +204,8 @@ static iree_status_t loom_runtime_weight_resolve_root(
           IREE_STATUS_INVALID_ARGUMENT,
           "shared parameter root offset %" PRIu64
           " cannot satisfy alignment %" PRIu64 " and length %" PRIu64,
-          origin, root.minimum_alignment, root.required_byte_length);
+          (uint64_t)origin, (uint64_t)root.minimum_alignment,
+          (uint64_t)root.required_byte_length);
     }
     iree_hal_pool_reservation_request_t* request =
         &requests[shared->storage_index];
