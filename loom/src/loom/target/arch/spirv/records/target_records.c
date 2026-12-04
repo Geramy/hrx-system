@@ -223,7 +223,11 @@ static const loom_target_snapshot_t kSpirvMetalSnapshot = {
 
 // Capabilities expressible in MSL 3.2 on Apple7+ GPUs. Apple GPUs have no
 // float64 arithmetic. Integer dot products and clustered subgroup reductions
-// have no single MSL builtin and are expanded by the Metal emitter.
+// have no single MSL builtin and are expanded by the Metal emitter. Safe math
+// with contraction off rounds f32 to nearest even and preserves signed zeros,
+// infinities and NaNs. The GPU flushes f32 subnormal inputs and results in
+// arithmetic, compares and fmin/fmax; the Metal emitter realizes every row that
+// requires FLOAT32_DENORM_PRESERVE with exact bit-level helpers instead.
 static const loom_target_config_t kSpirvMetalConfig = {
     .name = IREE_SVL("spirv.logical.core.metal"),
     .schedule_model_stable_id =
@@ -252,7 +256,11 @@ static const loom_target_config_t kSpirvMetalConfig = {
         LOOM_SPIRV_FEATURE_INTEGER_DOT_PRODUCT |
         LOOM_SPIRV_FEATURE_INTEGER_DOT_PRODUCT_INPUT4X8_BIT |
         LOOM_SPIRV_FEATURE_INTEGER_DOT_PRODUCT_INPUT4X8_BIT_PACKED |
-        LOOM_SPIRV_FEATURE_FMA_FLOAT16 | LOOM_SPIRV_FEATURE_FMA_FLOAT32,
+        LOOM_SPIRV_FEATURE_FMA_FLOAT16 | LOOM_SPIRV_FEATURE_FMA_FLOAT32 |
+        LOOM_SPIRV_FEATURE_FLOAT32_ROUNDING_RTE |
+        LOOM_SPIRV_FEATURE_FLOAT32_DENORM_PRESERVE |
+        LOOM_SPIRV_FEATURE_FLOAT_CONTROLS2 |
+        LOOM_SPIRV_FEATURE_FLOAT32_SIGNED_ZERO_INF_NAN_PRESERVE,
 };
 
 const loom_target_bundle_t loom_spirv_low_target_bundle_metal = {

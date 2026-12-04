@@ -44,8 +44,8 @@ kernel void spirv_extended_math(
   float v0 = as_type<float>(0x3f800000u);
   float v1 = as_type<float>(0x40000000u);
   float2 v2 = float2(v0, v1);
-  float v3 = float(sin(v0));
-  float2 v4 = float2(cos(v2));
+  float v3 = float(precise::sin(v0));
+  float2 v4 = float2(precise::cos(v2));
   float v5 = float(exp(v0));
   float v6 = float(log(v5));
   float2 v7 = float2(exp2(v2));

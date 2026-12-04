@@ -7,6 +7,7 @@
 #include "loom/target/emit/metal/source_emitter.h"
 
 #include <inttypes.h>
+#include <string.h>
 
 #include "iree/base/internal/arena.h"
 #include "loom/codegen/low/function.h"
@@ -219,6 +220,184 @@ static const char kLoomMetalPrelude[] =
     "static inline auto loom_contract_mul(A a, B b) {\n"
     "  _Pragma(\"clang fp contract(fast)\") return a * b;\n"
     "}\n"
+    "// Exact f32 operations for rows that promise subnormal preservation. Apple\n"
+    "// GPUs flush f32 subnormal inputs and results in arithmetic, compares and\n"
+    "// fmin/fmax, so these rows compute on bit patterns where the hardware would\n"
+    "// flush. loom_fma_soft_bits is a correctly rounded binary32 fma.\n"
+    "static inline uint loom_fma_msb64(ulong x) {\n"
+    "  uint hi = (uint)(x >> 32);\n"
+    "  return hi != 0u ? 63u - (uint)clz(hi) : 31u - (uint)clz((uint)x);\n"
+    "}\n"
+    "\n"
+    "static inline uint loom_fma_soft_bits(uint ua, uint ub, uint uc) {\n"
+    "  const uint sa = ua >> 31, sb = ub >> 31, sc = uc >> 31;\n"
+    "  const int ea = (int)((ua >> 23) & 0xffu);\n"
+    "  const int eb = (int)((ub >> 23) & 0xffu);\n"
+    "  const int ec = (int)((uc >> 23) & 0xffu);\n"
+    "  const uint fa = ua & 0x7fffffu, fb = ub & 0x7fffffu, fc = uc & 0x7fffffu;\n"
+    "  const uint sp = sa ^ sb;\n"
+    "  const bool a_zero = (ua & 0x7fffffffu) == 0u;\n"
+    "  const bool b_zero = (ub & 0x7fffffffu) == 0u;\n"
+    "  const bool c_zero = (uc & 0x7fffffffu) == 0u;\n"
+    "  if ((ea == 255 && fa != 0u) || (eb == 255 && fb != 0u) ||\n"
+    "      (ec == 255 && fc != 0u)) {\n"
+    "    return 0x7fc00000u;\n"
+    "  }\n"
+    "  if (ea == 255 || eb == 255) {\n"
+    "    if ((ea == 255 && b_zero) || (eb == 255 && a_zero)) return 0x7fc00000u;\n"
+    "    if (ec == 255 && sc != sp) return 0x7fc00000u;\n"
+    "    return (sp << 31) | 0x7f800000u;\n"
+    "  }\n"
+    "  if (ec == 255) return uc;\n"
+    "  if (a_zero || b_zero) {\n"
+    "    // The product is an exact signed zero.\n"
+    "    if (c_zero) return ((sp & sc) << 31);\n"
+    "    return uc;\n"
+    "  }\n"
+    "  // value = mantissa * 2^(exponent - 150)\n"
+    "  const ulong ma = (ulong)(ea != 0 ? (fa | 0x800000u) : fa);\n"
+    "  const ulong mb = (ulong)(eb != 0 ? (fb | 0x800000u) : fb);\n"
+    "  const int xa = (ea != 0 ? ea : 1) - 150;\n"
+    "  const int xb = (eb != 0 ? eb : 1) - 150;\n"
+    "  ulong mp = ma * mb;\n"
+    "  int xp = xa + xb;\n"
+    "  uint shift = 61u - loom_fma_msb64(mp);\n"
+    "  mp <<= shift;\n"
+    "  xp -= (int)shift;\n"
+    "  ulong mc = 0ul;\n"
+    "  int xc = xp;\n"
+    "  if (!c_zero) {\n"
+    "    mc = (ulong)(ec != 0 ? (fc | 0x800000u) : fc);\n"
+    "    xc = (ec != 0 ? ec : 1) - 150;\n"
+    "    const uint cshift = 61u - loom_fma_msb64(mc);\n"
+    "    mc <<= cshift;\n"
+    "    xc -= (int)cshift;\n"
+    "  }\n"
+    "  // Align to the larger exponent, folding shifted-out bits into a sticky bit.\n"
+    "  int x = xp;\n"
+    "  if (xp >= xc) {\n"
+    "    const int d = xp - xc;\n"
+    "    if (d >= 63) {\n"
+    "      mc = mc != 0ul ? 1ul : 0ul;\n"
+    "    } else if (d > 0) {\n"
+    "      const ulong lost = mc & ((1ul << d) - 1ul);\n"
+    "      mc = (mc >> d) | (lost != 0ul ? 1ul : 0ul);\n"
+    "    }\n"
+    "  } else {\n"
+    "    const int d = xc - xp;\n"
+    "    x = xc;\n"
+    "    if (d >= 63) {\n"
+    "      mp = 1ul;\n"
+    "    } else {\n"
+    "      const ulong lost = mp & ((1ul << d) - 1ul);\n"
+    "      mp = (mp >> d) | (lost != 0ul ? 1ul : 0ul);\n"
+    "    }\n"
+    "  }\n"
+    "  ulong s;\n"
+    "  uint sign;\n"
+    "  if (sp == sc) {\n"
+    "    s = mp + mc;\n"
+    "    sign = sp;\n"
+    "  } else if (mp >= mc) {\n"
+    "    s = mp - mc;\n"
+    "    sign = sp;\n"
+    "  } else {\n"
+    "    s = mc - mp;\n"
+    "    sign = sc;\n"
+    "  }\n"
+    "  if (s == 0ul) return 0u;  // Exact cancellation rounds to +0.\n"
+    "  const int k = (int)loom_fma_msb64(s);\n"
+    "  int drop = k - 23;\n"
+    "  if (drop < -149 - x) drop = -149 - x;\n"
+    "  ulong q;\n"
+    "  if (drop > 0) {\n"
+    "    if (drop >= 64) {\n"
+    "      q = 0ul;\n"
+    "      // The value is below half the smallest subnormal: rounds to zero.\n"
+    "    } else {\n"
+    "      q = s >> drop;\n"
+    "      const ulong rem = s & ((1ul << drop) - 1ul);\n"
+    "      const ulong midpoint = 1ul << (drop - 1);\n"
+    "      if (rem > midpoint || (rem == midpoint && (q & 1ul) != 0ul)) q += 1ul;\n"
+    "    }\n"
+    "  } else {\n"
+    "    q = s << (-drop);\n"
+    "  }\n"
+    "  int unit = x + drop;  // value = q * 2^unit\n"
+    "  if (q == 0ul) return sign << 31;\n"
+    "  if (q >= (1ul << 24)) {\n"
+    "    q >>= 1;\n"
+    "    unit += 1;\n"
+    "  }\n"
+    "  if (q < (1ul << 23)) {\n"
+    "    return (sign << 31) | (uint)q;  // Subnormal: unit is -149.\n"
+    "  }\n"
+    "  const int biased = unit + 23 + 127;\n"
+    "  if (biased >= 255) return (sign << 31) | 0x7f800000u;\n"
+    "  return (sign << 31) | ((uint)biased << 23) | ((uint)q & 0x7fffffu);\n"
+    "}\n"
+    "\n"
+    "static inline float loom_fma_exact(float a, float b, float c) {\n"
+    "  const float r = fma(a, b, c);\n"
+    "  const uint ua = as_type<uint>(a), ub = as_type<uint>(b);\n"
+    "  const uint uc = as_type<uint>(c);\n"
+    "  const bool subnormal_input =\n"
+    "      ((ua & 0x7f800000u) == 0u && (ua & 0x7fffffu) != 0u) ||\n"
+    "      ((ub & 0x7f800000u) == 0u && (ub & 0x7fffffu) != 0u) ||\n"
+    "      ((uc & 0x7f800000u) == 0u && (uc & 0x7fffffu) != 0u);\n"
+    "  if (!subnormal_input && (as_type<uint>(r) & 0x7fffffffu) >= 0x00800000u) {\n"
+    "    return r;\n"
+    "  }\n"
+    "  return as_type<float>(loom_fma_soft_bits(ua, ub, uc));\n"
+    "}\n"
+    "static inline float loom_fadd_exact(float a, float b) {\n"
+    "  return loom_fma_exact(a, 1.0f, b);\n"
+    "}\n"
+    "static inline bool loom_f32_is_nan(float x) {\n"
+    "  return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;\n"
+    "}\n"
+    "// Orders finite and infinite values by magnitude and sign; +0 and -0 tie.\n"
+    "static inline int loom_f32_order_key(float x) {\n"
+    "  const uint u = as_type<uint>(x);\n"
+    "  const int magnitude = int(u & 0x7fffffffu);\n"
+    "  return (u >> 31) != 0u ? -magnitude : magnitude;\n"
+    "}\n"
+    "static inline bool loom_flt_exact(float a, float b) {\n"
+    "  return !loom_f32_is_nan(a) && !loom_f32_is_nan(b) &&\n"
+    "         loom_f32_order_key(a) < loom_f32_order_key(b);\n"
+    "}\n"
+    "static inline bool loom_fgt_exact(float a, float b) {\n"
+    "  return loom_flt_exact(b, a);\n"
+    "}\n"
+    "static inline float loom_fminnum_exact(float a, float b) {\n"
+    "  if (loom_f32_is_nan(a)) return b;\n"
+    "  if (loom_f32_is_nan(b)) return a;\n"
+    "  return loom_f32_order_key(b) < loom_f32_order_key(a) ? b : a;\n"
+    "}\n"
+    "static inline float loom_fmaxnum_exact(float a, float b) {\n"
+    "  if (loom_f32_is_nan(a)) return b;\n"
+    "  if (loom_f32_is_nan(b)) return a;\n"
+    "  return loom_f32_order_key(b) > loom_f32_order_key(a) ? b : a;\n"
+    "}\n"
+    "template <int N>\n"
+    "static inline vec<float, N> loom_fma_exact(vec<float, N> a, vec<float, N> b,\n"
+    "                                           vec<float, N> c) {\n"
+    "  vec<float, N> r;\n"
+    "  for (int i = 0; i < N; ++i) r[i] = loom_fma_exact(a[i], b[i], c[i]);\n"
+    "  return r;\n"
+    "}\n"
+    "#define LOOM_EXACT_VECTOR_BINARY(name, R)                                  \\\n"
+    "  template <int N>                                                         \\\n"
+    "  static inline vec<R, N> name(vec<float, N> a, vec<float, N> b) {         \\\n"
+    "    vec<R, N> r;                                                           \\\n"
+    "    for (int i = 0; i < N; ++i) r[i] = name(a[i], b[i]);                   \\\n"
+    "    return r;                                                              \\\n"
+    "  }\n"
+    "LOOM_EXACT_VECTOR_BINARY(loom_flt_exact, bool)\n"
+    "LOOM_EXACT_VECTOR_BINARY(loom_fgt_exact, bool)\n"
+    "LOOM_EXACT_VECTOR_BINARY(loom_fminnum_exact, float)\n"
+    "LOOM_EXACT_VECTOR_BINARY(loom_fmaxnum_exact, float)\n"
+    "#undef LOOM_EXACT_VECTOR_BINARY\n"
     "template <typename T>\n"
     "static inline T loom_fminimum(T a, T b) {\n"
     "  if (isnan(a) || isnan(b)) return T(NAN);\n"
@@ -667,6 +846,24 @@ static bool loom_metal_packet_allows_contraction(
   return descriptor_set->immediates[layout->immediate_start].default_value != 0;
 }
 
+// True when the packet's descriptor promises f32 subnormal preservation. The
+// GPU flushes f32 subnormals, so these rows print the exact prelude helpers.
+static bool loom_metal_packet_preserves_f32_subnormals(
+    const loom_metal_function_state_t* state,
+    const loom_low_descriptor_packet_t* packet) {
+  const loom_low_descriptor_set_t* descriptor_set = state->plan->descriptor_set;
+  const loom_low_descriptor_layout_t* layout =
+      loom_low_descriptor_layout(descriptor_set, packet->descriptor);
+  for (uint8_t i = 0; i < layout->feature_mask_word_count; ++i) {
+    if (descriptor_set
+            ->feature_mask_words[layout->feature_mask_word_start + i] &
+        LOOM_SPIRV_FEATURE_FLOAT32_DENORM_PRESERVE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static loom_value_id_t loom_metal_packet_result(
     const loom_low_descriptor_packet_t* packet) {
   return loom_op_const_results(packet->op)[0];
@@ -1057,8 +1254,12 @@ static iree_status_t loom_metal_emit_typed(
       break;
     }
     case LOOM_SPIRV_OP_FMA_KHR:
-      LOOM_METAL_APPEND(state, "fma(v%u, v%u, v%u)", ops[0].id, ops[1].id,
-                        ops[2].id);
+      LOOM_METAL_APPEND(
+          state, "%s(v%u, v%u, v%u)",
+          loom_metal_packet_preserves_f32_subnormals(state, packet)
+              ? "loom_fma_exact"
+              : "fma",
+          ops[0].id, ops[1].id, ops[2].id);
       break;
     case LOOM_SPIRV_OP_VECTOR_EXTRACT_DYNAMIC:
       LOOM_METAL_APPEND(state, "v%u[v%u]", ops[0].id, ops[1].id);
@@ -1273,6 +1474,16 @@ static iree_status_t loom_metal_emit_compare(
   const bool is_vector = loom_metal_value_shape(type).lanes > 1;
   IREE_RETURN_IF_ERROR(loom_metal_begin_value(
       state, loom_metal_packet_result(packet), type, NULL));
+  if ((row->opcode == LOOM_SPIRV_OP_F_ORD_LESS_THAN ||
+       row->opcode == LOOM_SPIRV_OP_F_ORD_GREATER_THAN) &&
+      loom_metal_packet_preserves_f32_subnormals(state, packet)) {
+    LOOM_METAL_APPEND(
+        state, "%s(v%u, v%u)",
+        row->opcode == LOOM_SPIRV_OP_F_ORD_LESS_THAN ? "loom_flt_exact"
+                                                     : "loom_fgt_exact",
+        ops[0].id, ops[1].id);
+    return loom_metal_end_statement(state);
+  }
   if (negate) {
     LOOM_METAL_APPEND(state, "!(");
   }
@@ -1770,10 +1981,10 @@ static iree_status_t loom_metal_emit_extended_instruction(
   const char* function = NULL;
   switch (payload->extended_instruction.instruction) {
     case LOOM_SPIRV_GLSL_STD_450_SIN:
-      function = "sin";
+      function = "precise::sin";
       break;
     case LOOM_SPIRV_GLSL_STD_450_COS:
-      function = "cos";
+      function = "precise::cos";
       break;
     case LOOM_SPIRV_GLSL_STD_450_EXP:
       function = "exp";
@@ -1806,10 +2017,14 @@ static iree_status_t loom_metal_emit_extended_instruction(
       function = "rint";
       break;
     case LOOM_SPIRV_GLSL_STD_450_NMIN:
-      function = "fmin";
+      function = loom_metal_packet_preserves_f32_subnormals(state, packet)
+                     ? "loom_fminnum_exact"
+                     : "fmin";
       break;
     case LOOM_SPIRV_GLSL_STD_450_NMAX:
-      function = "fmax";
+      function = loom_metal_packet_preserves_f32_subnormals(state, packet)
+                     ? "loom_fmaxnum_exact"
+                     : "fmax";
       break;
     case LOOM_SPIRV_GLSL_STD_450_FIND_UMSB:
       function = NULL;
@@ -1835,8 +2050,11 @@ static iree_status_t loom_metal_emit_extended_instruction(
     LOOM_METAL_APPEND(state, ")))");
     return loom_metal_end_statement(state);
   }
-  // bfloat has no MSL math library overloads; compute in float.
-  const bool widen = shape.scalar_type == LOOM_SPIRV_SCALAR_TYPE_BF16;
+  // bfloat has no MSL math library overloads, and the precise:: functions have
+  // no half overloads; compute those in float.
+  const bool widen = shape.scalar_type == LOOM_SPIRV_SCALAR_TYPE_BF16 ||
+                     (shape.scalar_type == LOOM_SPIRV_SCALAR_TYPE_F16 &&
+                      strncmp(function, "precise::", 9) == 0);
   LOOM_METAL_APPEND(state, "(%s(", function);
   for (uint16_t i = 0; i < packet->op->operand_count; ++i) {
     if (i) {
@@ -2197,10 +2415,15 @@ static iree_status_t loom_metal_emit_atomic_float_cas(
       row->result_type_ref != LOOM_SPIRV_PACKET_VALUE_TYPE_REF_UNKNOWN;
   const bool device_memory = ops[0].value_type.value_class ==
                              LOOM_SPIRV_VALUE_CLASS_PTR_PHYSICAL_STORAGE_BUFFER;
-  if (operation == LOOM_METAL_ATOMIC_FLOAT_ADD && !device_memory) {
-    // MSL provides atomic_float addition only in device memory.
-    return loom_metal_emit_float_cas_loop(state, packet, row, ops, "loom_fadd",
-                                          has_result);
+  const bool preserve_subnormals =
+      loom_metal_packet_preserves_f32_subnormals(state, packet);
+  if (operation == LOOM_METAL_ATOMIC_FLOAT_ADD &&
+      (!device_memory || preserve_subnormals)) {
+    // MSL provides atomic_float addition only in device memory, and that
+    // addition flushes subnormals.
+    return loom_metal_emit_float_cas_loop(
+        state, packet, row, ops,
+        preserve_subnormals ? "loom_fadd_exact" : "loom_fadd", has_result);
   }
   if (operation == LOOM_METAL_ATOMIC_FLOAT_ADD) {
     if (has_result) {

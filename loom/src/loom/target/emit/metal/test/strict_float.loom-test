@@ -1,0 +1,103 @@
+// RUN: emit msl target=spirv:msl3.2+bda input=source-low
+
+// Strict fmaf and maxnumf promise subnormal preservation, which the GPU's
+// arithmetic and compares do not provide, so they print the exact prelude
+// helpers. fmaf<afn> may flush and keeps the native fma.
+kernel.def export("strict_float") @strict_float() {
+  %unit = index.constant 1 : index
+  %workgroup_size = index.constant 4 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%workgroup_size, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %base = index.constant 0 : offset
+  %lane = kernel.workitem.id<x> : index
+  %input_aligned = buffer.assume.alignment %input {minimum_alignment = 4} : buffer
+  %output_aligned = buffer.assume.alignment %output {minimum_alignment = 4} : buffer
+  %input_view = buffer.view %input_aligned[%base] : buffer -> view<4xf32>
+  %output_view = buffer.view %output_aligned[%base] : buffer -> view<12xf32>
+  %value = view.load %input_view[%lane] : view<4xf32> -> f32
+  %strict = scalar.fmaf %value, %value, %value : f32
+  %native = scalar.fmaf<afn> %value, %value, %value : f32
+  %larger = scalar.maxnumf %strict, %native : f32
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %native_lane = index.add %lane, %four : index
+  %larger_lane = index.add %lane, %eight : index
+  view.store %strict, %output_view[%lane] : f32, view<12xf32>
+  view.store %native, %output_view[%native_lane] : f32, view<12xf32>
+  view.store %larger, %output_view[%larger_lane] : f32, view<12xf32>
+  kernel.return
+}
+
+// ----
+loom.metal.v1 language=3.2 math=safe
+iree.metal.bda.v1[strict_float].workgroup_size=4,1,1
+iree.metal.bda.v1[strict_float].subgroup_size=32
+iree.metal.bda.v1[strict_float].root=0,32
+iree.metal.bda.v1[strict_float].constant_offset=32
+iree.metal.bda.v1[strict_float].constant_length=0
+iree.metal.bda.v1[strict_float].bindings=2
+iree.metal.bda.parameters.v1[strict_float]=b0;b1
+[[max_total_threads_per_threadgroup(4)]]
+kernel void strict_float(
+    constant uchar* iree_push [[buffer(0)]],
+    uint3 loom_workgroup_id [[threadgroup_position_in_grid]],
+    uint3 loom_local_id [[thread_position_in_threadgroup]],
+    uint3 loom_global_id [[thread_position_in_grid]],
+    uint3 loom_workgroup_count [[threadgroups_per_grid]],
+    uint loom_lane [[thread_index_in_simdgroup]],
+    uint loom_subgroup_size [[threads_per_simdgroup]],
+    uint loom_subgroup_id [[simdgroup_index_in_threadgroup]],
+    uint loom_subgroup_count [[simdgroups_per_threadgroup]]) {
+  const loom_builtins_t lb = {loom_workgroup_id, loom_local_id,
+      loom_global_id, loom_workgroup_count, loom_lane,
+      loom_subgroup_size, loom_subgroup_id, loom_subgroup_count};
+  constant iree_hal_metal_bda_root_v1& root =
+      *reinterpret_cast<constant iree_hal_metal_bda_root_v1*>(iree_push);
+  device const ulong* loom_table =
+      reinterpret_cast<device const ulong*>(root.binding_table_address);
+  ulong v0 = loom_table[root.binding_base + 0u];
+  ulong v1 = loom_table[root.binding_base + 1u];
+  int v2 = as_type<int>(lb.local_id.x);
+  ulong v3 = ulong(int(v2));
+  ulong v4 = ulong(0x4ul);
+  ulong v5 = ulong(ulong(v3) * ulong(v4));
+  device float* v6 = reinterpret_cast<device float*>(v0 + ulong(v5));
+  float v7 = (*v6);
+  float v8 = loom_fma_exact(v7, v7, v7);
+  bool v9 = v8 != v8;
+  float v10 = as_type<float>(0x7fc00000u);
+  float v11 = v9 ? v10 : v8;
+  float v12 = fma(v7, v7, v7);
+  bool v13 = v12 != v12;
+  float v14 = v13 ? v10 : v12;
+  int v15 = as_type<int>(v11);
+  int v16 = as_type<int>(v14);
+  int v17 = as_type<int>(uint(0x0ul));
+  int v18 = int(v15 & v16);
+  bool v19 = int(v18) < int(v17);
+  bool v20 = int(v15) < int(v16);
+  bool v21 = bool(v20 != v19);
+  int v22 = v21 ? v16 : v15;
+  int v23 = as_type<int>(uint(0x7ffffffful));
+  int v24 = int(v15 & v23);
+  int v25 = int(v16 & v23);
+  int v26 = as_type<int>(uint(0x7f800000ul));
+  bool v27 = int(v24) > int(v26);
+  bool v28 = int(v25) > int(v26);
+  int v29 = as_type<int>(uint(0x7fc00000ul));
+  int v30 = v28 ? v29 : v16;
+  int v31 = v28 ? v15 : v22;
+  int v32 = v27 ? v30 : v31;
+  float v33 = as_type<float>(v32);
+  device float* v34 = reinterpret_cast<device float*>(v1 + ulong(v5));
+  (*v34) = v11;
+  ulong v35 = ulong(0x10ul);
+  ulong v36 = ulong(ulong(v5) + ulong(v35));
+  device float* v37 = reinterpret_cast<device float*>(v1 + ulong(v36));
+  (*v37) = v14;
+  ulong v38 = ulong(0x20ul);
+  ulong v39 = ulong(ulong(v5) + ulong(v38));
+  device float* v40 = reinterpret_cast<device float*>(v1 + ulong(v39));
+  (*v40) = v33;
+  return;
+}
