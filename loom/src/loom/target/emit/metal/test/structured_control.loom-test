@@ -107,6 +107,7 @@ kernel void spirv_i32_structured_counted_loop(
   if (int(v0) < int(v1)) {
     int v5 = (uint(v2) < uint(uint(v1) - uint(v0))) ? int(uint(v1) - uint(v2)) : v0;
     for (int v6 = v0;; v6 = int(uint(v6) + uint(v2))) {
+      atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);
       int v7 = int(uint(v4) + uint(v6));
       int v8 = v7;
       v4 = v8;
@@ -167,10 +168,12 @@ kernel void spirv_i32_structured_nested_loop_result(
   if (int(v0) < int(v1)) {
     int v5 = (uint(v2) < uint(uint(v1) - uint(v0))) ? int(uint(v1) - uint(v2)) : v0;
     for (int v6 = v0;; v6 = int(uint(v6) + uint(v2))) {
+      atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);
       int v7 = v4;
       if (int(v0) < int(v1)) {
         int v8 = (uint(v2) < uint(uint(v1) - uint(v0))) ? int(uint(v1) - uint(v2)) : v0;
         for (int v9 = v0;; v9 = int(uint(v9) + uint(v2))) {
+          atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);
           int v10 = int(uint(v7) + uint(v9));
           int v11 = v10;
           v7 = v11;
@@ -185,3 +188,88 @@ kernel void spirv_i32_structured_nested_loop_result(
   return;
 }
 
+// ====
+
+// RUN: emit msl target=spirv:msl3.2+bda input=source-low
+
+// Scalar predicates rotated across a loop back-edge are carried as uchar.
+kernel.def export("predicate_rotation") @predicate_rotation() {
+  %unit = index.constant 1 : index
+  %workgroup_size = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%workgroup_size, %unit, %unit) : index
+} launch(%count: index, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %first, %second = scf.for %iteration = [%c0 to %count step %c1](%head = %true : i1, %tail = %false : i1) -> (i1, i1) {
+    scf.yield %tail, %head : i1, i1
+  }
+  %base = index.constant 0 : offset
+  %output_aligned = buffer.assume.alignment %output {minimum_alignment = 4} : buffer
+  %view = buffer.view %output_aligned[%base] : buffer -> view<2xi32>
+  %first_word = scalar.extui %first : i1 to i32
+  %second_word = scalar.extui %second : i1 to i32
+  view.store %first_word, %view[%c0] : i32, view<2xi32>
+  view.store %second_word, %view[%c1] : i32, view<2xi32>
+  kernel.return
+}
+
+// ----
+loom.metal.v1 language=3.2 math=safe
+iree.metal.bda.v1[predicate_rotation].workgroup_size=1,1,1
+iree.metal.bda.v1[predicate_rotation].subgroup_size=32
+iree.metal.bda.v1[predicate_rotation].root=0,32
+iree.metal.bda.v1[predicate_rotation].constant_offset=32
+iree.metal.bda.v1[predicate_rotation].constant_length=4
+iree.metal.bda.v1[predicate_rotation].bindings=1
+iree.metal.bda.parameters.v1[predicate_rotation]=c0,4;b0
+[[max_total_threads_per_threadgroup(1)]]
+kernel void predicate_rotation(
+    constant uchar* iree_push [[buffer(0)]],
+    uint3 loom_workgroup_id [[threadgroup_position_in_grid]],
+    uint3 loom_local_id [[thread_position_in_threadgroup]],
+    uint3 loom_global_id [[thread_position_in_grid]],
+    uint3 loom_workgroup_count [[threadgroups_per_grid]],
+    uint loom_lane [[thread_index_in_simdgroup]],
+    uint loom_subgroup_size [[threads_per_simdgroup]],
+    uint loom_subgroup_id [[simdgroup_index_in_threadgroup]],
+    uint loom_subgroup_count [[simdgroups_per_threadgroup]]) {
+  const loom_builtins_t lb = {loom_workgroup_id, loom_local_id,
+      loom_global_id, loom_workgroup_count, loom_lane,
+      loom_subgroup_size, loom_subgroup_id, loom_subgroup_count};
+  constant iree_hal_metal_bda_root_v1& root =
+      *reinterpret_cast<constant iree_hal_metal_bda_root_v1*>(iree_push);
+  device const ulong* loom_table =
+      reinterpret_cast<device const ulong*>(root.binding_table_address);
+  int v0 = as_type<int>(loom_word(iree_push, 0u));
+  ulong v1 = loom_table[root.binding_base + 0u];
+  int v2 = as_type<int>(uint(0x0ul));
+  int v3 = as_type<int>(uint(0x1ul));
+  bool v4 = bool(true);
+  bool v5 = bool(false);
+  uchar v6 = v4;
+  uchar v7 = v5;
+  if (int(v2) < int(v0)) {
+    int v8 = (uint(v3) < uint(uint(v0) - uint(v2))) ? int(uint(v0) - uint(v3)) : v2;
+    for (int v9 = v2;; v9 = int(uint(v9) + uint(v3))) {
+      atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);
+      uchar v10 = v7;
+      uchar v11 = v6;
+      v6 = v10;
+      v7 = v11;
+      if (!(int(v9) < int(v8))) break;
+    }
+  }
+  int v12 = as_type<int>(uint(0x1ul));
+  int v13 = as_type<int>(uint(0x0ul));
+  int v14 = v6 ? v12 : v13;
+  int v15 = v7 ? v12 : v13;
+  ulong v16 = ulong(0x0ul);
+  device int* v17 = reinterpret_cast<device int*>(v1 + ulong(v16));
+  (*v17) = v14;
+  ulong v18 = ulong(0x4ul);
+  device int* v19 = reinterpret_cast<device int*>(v1 + ulong(v18));
+  (*v19) = v15;
+  return;
+}

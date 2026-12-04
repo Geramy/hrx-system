@@ -667,6 +667,18 @@ static iree_status_t loom_metal_append_type(iree_string_builder_t* builder,
   return loom_metal_append_shape(builder, loom_metal_value_shape(type));
 }
 
+// Type of a variable assigned on several paths: loop-carried values, region
+// results and their parallel-assignment temporaries. Apple's GPU compiler
+// loses copies among scalar bool variables rotated across a loop back-edge,
+// so those carry scalar bools as uchar; uses convert implicitly.
+static iree_status_t loom_metal_append_variable_type(
+    iree_string_builder_t* builder, loom_spirv_value_type_t type) {
+  if (type.value_class == LOOM_SPIRV_VALUE_CLASS_BOOL) {
+    return iree_string_builder_append_cstring(builder, "uchar");
+  }
+  return loom_metal_append_type(builder, type);
+}
+
 typedef enum loom_metal_cast_e {
   // Use the value as declared.
   LOOM_METAL_CAST_NONE = 0,
@@ -765,7 +777,8 @@ static iree_status_t loom_metal_declare_value(
     loom_spirv_value_type_t value_type, uint32_t* out_variable) {
   const uint32_t variable = loom_metal_new_variable(state);
   IREE_RETURN_IF_ERROR(loom_metal_indent(state));
-  IREE_RETURN_IF_ERROR(loom_metal_append_type(&state->body, value_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_append_variable_type(&state->body, value_type));
   LOOM_METAL_APPEND(state, " v%u;\n", variable);
   loom_metal_define(state, value_id, value_type, variable);
   if (out_variable) {
@@ -2742,7 +2755,8 @@ static iree_status_t loom_metal_emit_parallel_assign(
     const loom_spirv_module_value_ref_t ref =
         loom_metal_lookup(state, values.values[i]);
     IREE_RETURN_IF_ERROR(loom_metal_indent(state));
-    IREE_RETURN_IF_ERROR(loom_metal_append_type(&state->body, ref.value_type));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_append_variable_type(&state->body, ref.value_type));
     LOOM_METAL_APPEND(state, " v%u = v%u;\n", loom_metal_new_variable(state),
                       ref.id);
   }
@@ -2771,6 +2785,20 @@ static iree_status_t loom_metal_declare_results(
     IREE_RETURN_IF_ERROR(loom_metal_declare_value(state, results.values[i],
                                                   type, &(*out_variables)[i]));
   }
+  return iree_ok_status();
+}
+
+// Opens every loop body. Apple's GPU compiler otherwise miscompiles some
+// loops: a load from storage stored by an earlier iteration through a device
+// pointer can read a stale value, and while loops carrying a 64-bit offset
+// produce wrong results. A thread-scope fence that orders no memory blocks
+// those transformations.
+static iree_status_t loom_metal_emit_loop_fence(
+    loom_metal_function_state_t* state) {
+  IREE_RETURN_IF_ERROR(loom_metal_indent(state));
+  LOOM_METAL_APPEND(state,
+                    "atomic_thread_fence(mem_flags::mem_none, "
+                    "memory_order_relaxed, thread_scope_thread);\n");
   return iree_ok_status();
 }
 
@@ -2838,7 +2866,7 @@ static iree_status_t loom_metal_emit_scf_for(loom_metal_function_state_t* state,
     carried[i] = loom_metal_new_variable(state);
     IREE_RETURN_IF_ERROR(loom_metal_indent(state));
     IREE_RETURN_IF_ERROR(
-        loom_metal_append_type(&state->body, initial.value_type));
+        loom_metal_append_variable_type(&state->body, initial.value_type));
     LOOM_METAL_APPEND(state, " v%u = v%u;\n", carried[i], initial.id);
     loom_metal_define(state, results.values[i], initial.value_type, carried[i]);
     loom_metal_define(state, loom_block_arg_id(body_block, i + 1),
@@ -2900,6 +2928,7 @@ static iree_status_t loom_metal_emit_scf_for(loom_metal_function_state_t* state,
       loom_metal_append_operand(state, step, LOOM_METAL_CAST_WIDE));
   LOOM_METAL_APPEND(state, ")) {\n");
   ++state->indent;
+  IREE_RETURN_IF_ERROR(loom_metal_emit_loop_fence(state));
   const loom_op_t* terminator = NULL;
   IREE_RETURN_IF_ERROR(loom_metal_emit_region(state, body, &terminator));
   if (iter_args.count && terminator) {
@@ -2944,7 +2973,7 @@ static iree_status_t loom_metal_emit_scf_while(
     carried[i] = loom_metal_new_variable(state);
     IREE_RETURN_IF_ERROR(loom_metal_indent(state));
     IREE_RETURN_IF_ERROR(
-        loom_metal_append_type(&state->body, initial.value_type));
+        loom_metal_append_variable_type(&state->body, initial.value_type));
     LOOM_METAL_APPEND(state, " v%u = v%u;\n", carried[i], initial.id);
     loom_metal_define(state, loom_block_arg_id(before_block, i),
                       initial.value_type, carried[i]);
@@ -2960,6 +2989,7 @@ static iree_status_t loom_metal_emit_scf_while(
   IREE_RETURN_IF_ERROR(loom_metal_indent(state));
   LOOM_METAL_APPEND(state, "while (true) {\n");
   ++state->indent;
+  IREE_RETURN_IF_ERROR(loom_metal_emit_loop_fence(state));
   const loom_op_t* condition_op = NULL;
   IREE_RETURN_IF_ERROR(loom_metal_emit_region(state, before, &condition_op));
   if (condition_op == NULL || !loom_low_scf_condition_isa(condition_op)) {

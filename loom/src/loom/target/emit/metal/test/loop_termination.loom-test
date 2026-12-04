@@ -43,6 +43,7 @@ kernel void signed_i64_counter(
   if (long(v0) < long(v1)) {
     long v5 = (ulong(v2) < ulong(ulong(v1) - ulong(v0))) ? long(ulong(v1) - ulong(v2)) : v0;
     for (long v6 = v0;; v6 = long(ulong(v6) + ulong(v2))) {
+      atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);
       long v7 = v6;
       v4 = v7;
       if (!(long(v6) < long(v5))) break;
@@ -96,6 +97,7 @@ kernel void unsigned_i64_counter(
   if (ulong(v0) < ulong(v1)) {
     ulong v5 = (ulong(v2) < ulong(ulong(v1) - ulong(v0))) ? ulong(ulong(v1) - ulong(v2)) : v0;
     for (ulong v6 = v0;; v6 = ulong(ulong(v6) + ulong(v2))) {
+      atomic_thread_fence(mem_flags::mem_none, memory_order_relaxed, thread_scope_thread);
       ulong v7 = v6;
       v4 = v7;
       if (!(ulong(v6) < ulong(v5))) break;
