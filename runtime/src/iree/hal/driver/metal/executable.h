@@ -17,9 +17,12 @@
 extern "C" {
 #endif  // __cplusplus
 
-// HAL executable target family and key accepted by the Metal driver.
+// HAL executable target family and keys accepted by the Metal driver.
 #define IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY "metal"
+// MSL source compiled by the driver at load time.
 #define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY "msl3.2+bda"
+// Precompiled AIR 2.8 metallib loaded without a source compiler.
+#define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_METALLIB "air2.8+bda"
 
 // One compiled export.
 typedef struct iree_hal_metal_pipeline_t {

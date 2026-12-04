@@ -191,6 +191,12 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
     status = iree_hal_device_spec_builder_add_executable_target(&builder, &executable_target);
   }
   if (iree_status_is_ok(status)) {
+    iree_hal_executable_target_t metallib_target = executable_target;
+    metallib_target.target_key = IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_METALLIB);
+    metallib_target.priority = executable_target.priority - 10;
+    status = iree_hal_device_spec_builder_add_executable_target(&builder, &metallib_target);
+  }
+  if (iree_status_is_ok(status)) {
     status = iree_hal_device_spec_builder_finalize(&builder, out_device_spec);
   }
   iree_hal_device_spec_builder_deinitialize(&builder);
@@ -447,13 +453,19 @@ static iree_status_t iree_hal_metal_device_load_executable(
     const iree_hal_executable_target_t* target,
     const iree_hal_executable_load_params_t* load_params, iree_hal_executable_t** out_executable) {
   iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
-  if (IREE_UNLIKELY(!iree_string_view_equal(target->family,
-                                            IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY)) ||
-                    !iree_string_view_equal(target->target_key,
-                                            IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY)))) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "Metal executable target must be '%s:%s'",
+  if (IREE_UNLIKELY(
+          !iree_string_view_equal(target->family,
+                                  IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY)) ||
+          (!iree_string_view_equal(target->target_key,
+                                   IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY)) &&
+           !iree_string_view_equal(target->target_key,
+                                   IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_METALLIB))))) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "Metal executable target must be '%s:%s' or '%s:%s'",
                             IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY,
-                            IREE_HAL_METAL_EXECUTABLE_TARGET_KEY);
+                            IREE_HAL_METAL_EXECUTABLE_TARGET_KEY,
+                            IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY,
+                            IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_METALLIB);
   }
   return iree_hal_metal_executable_create(device->device, queue_family, load_params,
                                           device->host_allocator, out_executable);

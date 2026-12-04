@@ -64,6 +64,35 @@ TEST_F(MetalExecutableFormatTest, ParsesCopyFixture) {
   EXPECT_EQ(e.parameters[1].offset, 1);
 }
 
+TEST_F(MetalExecutableFormatTest, ParsesMetallibCarrier) {
+  std::string data =
+      "// loom.metal.v1 language=4.0\n"
+      "// iree.metal.bda.v1[k].workgroup_size=32,1,1\n"
+      "// iree.metal.bda.v1[k].bindings=1\n";
+  data.append(3, '\0');
+  const std::string library("MTLB\x01\x80\0\0rest", 12);
+  data += library;
+  IREE_ASSERT_OK(Parse(data));
+  EXPECT_EQ(info_.language_version, IREE_HAL_METAL_LANGUAGE_VERSION_4_0);
+  ASSERT_EQ(info_.export_count, 1u);
+  EXPECT_EQ(info_.exports[0].workgroup_size[0], 32u);
+  ASSERT_EQ(info_.library.data_length, library.size());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(info_.library.data),
+                        info_.library.data_length),
+            library);
+  EXPECT_EQ(info_.source.data[info_.source.size - 1], '\n');
+}
+
+TEST_F(MetalExecutableFormatTest, SourceWithTrailingNulsHasNoLibrary) {
+  std::string data =
+      "// loom.metal.v1\n"
+      "// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+      "kernel void k() {}\n";
+  data.append(4, '\0');
+  IREE_ASSERT_OK(Parse(data));
+  EXPECT_EQ(info_.library.data_length, 0u);
+}
+
 TEST_F(MetalExecutableFormatTest, HeaderOptions) {
   IREE_ASSERT_OK(
       Parse("// loom.metal.v1 language=4.0 math=safe future=thing\n"

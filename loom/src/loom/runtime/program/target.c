@@ -27,6 +27,8 @@ static const struct {
      LOOMC_TARGET_CONTROL_FLOW_LOWERING_STRUCTURED_LOW},
     {IREE_SVL("metal"), IREE_SVL("msl3.2+bda"), IREE_SVL("metal"),
      LOOMC_TARGET_CONTROL_FLOW_LOWERING_STRUCTURED_LOW},
+    {IREE_SVL("metal"), IREE_SVL("air2.8+bda"), IREE_SVL("metallib"),
+     LOOMC_TARGET_CONTROL_FLOW_LOWERING_CFG},
     {IREE_SVL("cpu"), IREE_SVL("x86_64"), IREE_SVL("x86-hal"),
      LOOMC_TARGET_CONTROL_FLOW_LOWERING_CFG},
     {IREE_SVL("xdna"), IREE_SVL(""), IREE_SVL("xdna"),

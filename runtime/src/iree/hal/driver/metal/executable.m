@@ -41,10 +41,35 @@ static iree_status_t iree_hal_metal_status_from_error(iree_status_code_t code, c
   return iree_make_status(code, "%s: %s", what, message ? message : "");
 }
 
+static iree_status_t iree_hal_metal_executable_load_library(
+    id<MTLDevice> device, const iree_hal_metal_executable_info_t* info,
+    id<MTLLibrary>* out_library) {
+  *out_library = nil;
+  // The executable owns the container bytes for its lifetime, so the dispatch
+  // data borrows them without a destructor.
+  dispatch_data_t data = dispatch_data_create(info->library.data, info->library.data_length, NULL,
+                                              ^{
+                                              });
+  NSError* error = nil;
+  IREE_TRACE_ZONE_BEGIN_NAMED(z0, "newLibraryWithData");
+  id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+  IREE_TRACE_ZONE_END(z0);
+  dispatch_release(data);
+  if (!library) {
+    return iree_hal_metal_status_from_error(IREE_STATUS_INVALID_ARGUMENT,
+                                            "Metal library loading failed", error);
+  }
+  *out_library = library;
+  return iree_ok_status();
+}
+
 static iree_status_t iree_hal_metal_executable_compile_library(
     id<MTLDevice> device, const iree_hal_metal_executable_info_t* info,
     id<MTLLibrary>* out_library) {
   *out_library = nil;
+  if (info->library.data_length) {
+    return iree_hal_metal_executable_load_library(device, info, out_library);
+  }
   NSString* source = [[[NSString alloc] initWithBytes:info->source.data
                                                length:info->source.size
                                              encoding:NSUTF8StringEncoding] autorelease];

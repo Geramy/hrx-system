@@ -59,6 +59,7 @@ loom_cc_library(
     name = "compiler_provider",
     srcs = ["compiler_provider.c"],
     hdrs = ["compiler_provider.h"],
+    target_compatible_with = _METAL_COMPILE_COMPATIBLE_WITH,
     visibility = [
         "//loom/binding/c/target/spirv:__pkg__",
         "//loom/src/loom/target/configured:__pkg__",

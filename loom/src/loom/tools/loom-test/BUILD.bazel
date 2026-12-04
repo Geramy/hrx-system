@@ -58,10 +58,16 @@ _SPIRV_VULKAN_TARGET_DEPS = iree_select({
 _METAL_TARGET_COPTS = iree_select({
     "//loom/config/execute:metal_hal": ["-DLOOM_TEST_HAVE_METAL=1"],
     "//conditions:default": [],
+}) + iree_select({
+    "//loom/config/execute:metal_metallib_hal": ["-DLOOM_TEST_HAVE_METAL_METALLIB=1"],
+    "//conditions:default": [],
 })
 
 _METAL_TARGET_DEPS = iree_select({
     "//loom/config/execute:metal_hal": ["//loom/binding/c/target/spirv:metal_iree_hal"],
+    "//conditions:default": [],
+}) + iree_select({
+    "//loom/config/execute:metal_metallib_hal": ["//loom/binding/c/target/metal:iree_hal"],
     "//conditions:default": [],
 })
 

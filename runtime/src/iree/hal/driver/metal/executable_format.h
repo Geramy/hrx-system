@@ -109,9 +109,16 @@ typedef struct iree_hal_metal_executable_info_t {
   // Requested math mode.
   iree_hal_metal_math_mode_t math_mode;
 
-  // MSL source text with any trailing NUL bytes removed. Borrowed from the
-  // executable data.
+  // Executable text with any trailing NUL bytes removed: MSL source for source
+  // executables, or only the metadata comment block for metallib executables.
+  // Borrowed from the executable data.
   iree_string_view_t source;
+
+  // Precompiled metallib container, or empty for source executables. A
+  // metallib executable is the metadata comment block, one or more NUL bytes,
+  // and the container bytes beginning with the "MTLB" magic. Borrowed from the
+  // executable data.
+  iree_const_byte_span_t library;
 
   // Number of exports in |exports|.
   iree_host_size_t export_count;

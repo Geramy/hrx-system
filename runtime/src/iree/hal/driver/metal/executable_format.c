@@ -764,6 +764,23 @@ iree_status_t iree_hal_metal_executable_info_parse(
 
   iree_string_view_t source = iree_make_string_view(
       (const char*)executable_data.data, executable_data.data_length);
+  // A metallib executable carries the container after the metadata text and a
+  // NUL separator; the text then holds only metadata records.
+  const char* separator = memchr(source.data, 0, source.size);
+  if (separator) {
+    iree_host_size_t library_offset = (iree_host_size_t)(separator - source.data);
+    while (library_offset < source.size && source.data[library_offset] == 0) {
+      ++library_offset;
+    }
+    const iree_host_size_t library_length = source.size - library_offset;
+    if (library_length >= 4 &&
+        memcmp(source.data + library_offset, "MTLB", 4) == 0) {
+      out_info->library = iree_make_const_byte_span(
+          executable_data.data + library_offset, library_length);
+      source = iree_string_view_substr(
+          source, 0, (iree_host_size_t)(separator - source.data));
+    }
+  }
   while (source.size && source.data[source.size - 1] == 0) {
     source = iree_string_view_remove_suffix(source, 1);
   }

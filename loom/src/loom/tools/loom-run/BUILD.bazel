@@ -51,11 +51,21 @@ _METAL_EXECUTE_COPTS = iree_select({
         "-DLOOM_RUN_HAVE_METAL=1",
     ],
     "//conditions:default": [],
+}) + iree_select({
+    "//loom/config/execute:metal_metallib_hal": [
+        "-DLOOM_RUN_HAVE_METAL_METALLIB=1",
+    ],
+    "//conditions:default": [],
 })
 
 _METAL_EXECUTE_DEPS = iree_select({
     "//loom/config/execute:metal_hal": [
         "//loom/binding/c/target/spirv:metal_iree_hal",
+    ],
+    "//conditions:default": [],
+}) + iree_select({
+    "//loom/config/execute:metal_metallib_hal": [
+        "//loom/binding/c/target/metal:iree_hal",
     ],
     "//conditions:default": [],
 })
