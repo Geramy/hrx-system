@@ -93,3 +93,12 @@ selects.config_setting_group(
         "//loom/config/emit:wasm_binary",
     ],
 )
+
+selects.config_setting_group(
+    name = "metal_metallib_hal",
+    match_all = [
+        ":iree_hal",
+        "//runtime/config/hal:driver_metal",
+        "//loom/config/emit:metal_metallib",
+    ],
+)

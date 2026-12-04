@@ -1,0 +1,51 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+load(
+    "//loom/build_tools/bazel:build_defs.bzl",
+    "loom_cc_library",
+    "loom_target_contract_table_cc_libraries",
+)
+
+package(
+    default_visibility = ["//visibility:public"],
+    features = ["layering_check"],
+    licenses = ["notice"],  # Apache 2.0
+)
+
+loom_target_contract_table_cc_libraries(
+    name = "air_core",
+    args = [
+        "--contract-fragment=metal.air.core",
+        "--contract-index=LOOM_METAL_CONTRACT:metal.air.core",
+    ],
+    contract_deps = ["//loom/src/loom/target:contract"],
+    generator = "//loom/py/loom/gen/target/contracts:metal_contract_table_family",
+    index_output = "tables.inl",
+    lower_rule_deps = [
+        "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/ops/buffer",
+        "//loom/src/loom/ops/index",
+        "//loom/src/loom/ops/kernel",
+        "//loom/src/loom/ops/scalar",
+        "//loom/src/loom/ops/scf",
+        "//loom/src/loom/ops/vector",
+        "//loom/src/loom/ops/view",
+        "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
+    ],
+)
+
+loom_cc_library(
+    name = "contracts",
+    hdrs = [
+        "air_core.h",
+        "air_core_lower_rules.h",
+    ],
+    deps = [
+        ":air_core",
+        ":air_core_lower_rules",
+    ],
+)

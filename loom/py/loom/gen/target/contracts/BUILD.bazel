@@ -18,6 +18,7 @@ GENERATOR_VISIBILITY = [
     "//loom/src/loom/target/arch/amd/xdna/aie2p/contracts:__pkg__",
     "//loom/src/loom/target/arch/spirv/contracts:__pkg__",
     "//loom/src/loom/target/arch/x86/contracts:__pkg__",
+    "//loom/src/loom/target/arch/metal/contracts:__pkg__",
     "//loom/src/loom/target/arch/wasm/contracts:__pkg__",
     "//loom/src/loom/target/test/contracts:__pkg__",
 ]
@@ -143,6 +144,16 @@ iree_py_binary(
     deps = [
         ":contract_table_family",
         "//loom/py/loom/target/arch/vm:contracts",
+    ],
+)
+
+iree_py_binary(
+    name = "metal_contract_table_family",
+    main_module = "loom.gen.target.contracts.contract_table_family",
+    visibility = GENERATOR_VISIBILITY,
+    deps = [
+        ":contract_table_family",
+        "//loom/py/loom/target/arch/metal:contracts",
     ],
 )
 

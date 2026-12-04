@@ -20,6 +20,9 @@
 #ifndef LOOM_CONFIG_TARGET_HAVE_SPIRV
 #define LOOM_CONFIG_TARGET_HAVE_SPIRV 0
 #endif  // LOOM_CONFIG_TARGET_HAVE_SPIRV
+#ifndef LOOM_CONFIG_TARGET_HAVE_METAL
+#define LOOM_CONFIG_TARGET_HAVE_METAL 0
+#endif  // LOOM_CONFIG_TARGET_HAVE_METAL
 #ifndef LOOM_CONFIG_TARGET_HAVE_WASM
 #define LOOM_CONFIG_TARGET_HAVE_WASM 0
 #endif  // LOOM_CONFIG_TARGET_HAVE_WASM
@@ -40,6 +43,9 @@
 #if LOOM_CONFIG_TARGET_HAVE_SPIRV
 #include "loom/target/arch/spirv/provider.h"
 #endif  // LOOM_CONFIG_TARGET_HAVE_SPIRV
+#if LOOM_CONFIG_TARGET_HAVE_METAL
+#include "loom/target/arch/metal/provider.h"
+#endif  // LOOM_CONFIG_TARGET_HAVE_METAL
 #if LOOM_CONFIG_TARGET_HAVE_WASM
 #include "loom/target/arch/wasm/provider.h"
 #endif  // LOOM_CONFIG_TARGET_HAVE_WASM
@@ -61,6 +67,9 @@ static const loom_target_provider_t* const kConfiguredTargetProviders[] = {
 #if LOOM_CONFIG_TARGET_HAVE_SPIRV
     &loom_spirv_target_provider,
 #endif  // LOOM_CONFIG_TARGET_HAVE_SPIRV
+#if LOOM_CONFIG_TARGET_HAVE_METAL
+    &loom_metal_target_provider,
+#endif  // LOOM_CONFIG_TARGET_HAVE_METAL
 #if LOOM_CONFIG_TARGET_HAVE_WASM
     &loom_wasm_target_provider,
 #endif  // LOOM_CONFIG_TARGET_HAVE_WASM

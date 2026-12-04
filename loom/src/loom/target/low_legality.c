@@ -385,6 +385,7 @@ static bool loom_target_low_legality_codegen_format_is_low(
     case LOOM_TARGET_CODEGEN_FORMAT_SPIRV:
     case LOOM_TARGET_CODEGEN_FORMAT_WASM:
     case LOOM_TARGET_CODEGEN_FORMAT_VM:
+    case LOOM_TARGET_CODEGEN_FORMAT_AIR:
       return true;
     default:
       return false;

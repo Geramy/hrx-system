@@ -33,6 +33,11 @@ build:loom-target-spirv --//loom/config/arch:enable=spirv,vm
 build:loom-target-spirv --//loom/config/emit:enable=spirv,vm
 build:loom-target-spirv --//loom/config/execute:enable=iree_hal,iree_vm
 
+# Build Loom Apple Metal GPU and supporting VM capabilities.
+build:loom-target-metal --//loom/config/arch:enable=metal,vm
+build:loom-target-metal --//loom/config/emit:enable=metallib,vm
+build:loom-target-metal --//loom/config/execute:enable=iree_hal,iree_vm
+
 # Build Loom WebAssembly and supporting VM capabilities.
 build:loom-target-wasm --//loom/config/arch:enable=vm,wasm
 build:loom-target-wasm --//loom/config/emit:enable=vm,wasm
@@ -44,6 +49,6 @@ build:loom-target-default --//loom/config/emit:enable=elf,spirv,vm
 build:loom-target-default --//loom/config/execute:enable=iree_hal,iree_vm
 
 # Build every Loom target capability.
-build:loom-target-all --//loom/config/arch:enable=aie2p,amdgpu,spirv,vm,wasm,x86
-build:loom-target-all --//loom/config/emit:enable=elf,spirv,vm,wasm
+build:loom-target-all --//loom/config/arch:enable=aie2p,amdgpu,metal,spirv,vm,wasm,x86
+build:loom-target-all --//loom/config/emit:enable=elf,metallib,spirv,vm,wasm
 build:loom-target-all --//loom/config/execute:enable=iree_hal,iree_vm,wasm_host

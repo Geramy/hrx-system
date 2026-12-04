@@ -88,3 +88,12 @@ _NATIVE_OBJECT_ELF_ARTIFACTS = [
         "wasm",
     ]
 ]
+
+# Native Metal emission: AIR bitcode packed into a metallib container.
+selects.config_setting_group(
+    name = "metal_metallib",
+    match_all = [
+        "//loom/config/arch:metal",
+        ":metallib",
+    ],
+)

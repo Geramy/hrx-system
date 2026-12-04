@@ -14,6 +14,9 @@
 #ifndef LOOM_CONFIG_COMPILER_HAVE_AMDGPU
 #define LOOM_CONFIG_COMPILER_HAVE_AMDGPU 0
 #endif  // LOOM_CONFIG_COMPILER_HAVE_AMDGPU
+#ifndef LOOM_CONFIG_COMPILER_HAVE_METAL
+#define LOOM_CONFIG_COMPILER_HAVE_METAL 0
+#endif  // LOOM_CONFIG_COMPILER_HAVE_METAL
 #ifndef LOOM_CONFIG_COMPILER_HAVE_SPIRV
 #define LOOM_CONFIG_COMPILER_HAVE_SPIRV 0
 #endif  // LOOM_CONFIG_COMPILER_HAVE_SPIRV
@@ -29,7 +32,8 @@
 
 #define LOOM_CONFIG_COMPILER_HAVE_ANY_EMITTER                           \
   (LOOM_CONFIG_COMPILER_HAVE_X86 || LOOM_CONFIG_COMPILER_HAVE_AMDGPU || \
-   LOOM_CONFIG_COMPILER_HAVE_SPIRV || LOOM_CONFIG_COMPILER_HAVE_VM ||   \
+   LOOM_CONFIG_COMPILER_HAVE_METAL || LOOM_CONFIG_COMPILER_HAVE_SPIRV || \
+   LOOM_CONFIG_COMPILER_HAVE_VM ||   \
    LOOM_CONFIG_COMPILER_HAVE_WASM || LOOM_CONFIG_COMPILER_HAVE_XDNA)
 
 #if LOOM_CONFIG_COMPILER_HAVE_X86
@@ -38,6 +42,9 @@
 #if LOOM_CONFIG_COMPILER_HAVE_AMDGPU
 #include "loom/target/emit/native/amdgpu/hal_kernel_library.h"
 #endif  // LOOM_CONFIG_COMPILER_HAVE_AMDGPU
+#if LOOM_CONFIG_COMPILER_HAVE_METAL
+#include "loom/target/emit/metal/metallib_compiler.h"
+#endif  // LOOM_CONFIG_COMPILER_HAVE_METAL
 #if LOOM_CONFIG_COMPILER_HAVE_SPIRV
 #include "loom/target/emit/metal/compiler_provider.h"
 #include "loom/target/emit/spirv/binary_compiler_provider.h"
@@ -60,6 +67,9 @@ static const loom_target_provider_t* const kConfiguredEmitterProviders[] = {
 #if LOOM_CONFIG_COMPILER_HAVE_AMDGPU
     &loom_amdgpu_hal_kernel_library_provider,
 #endif  // LOOM_CONFIG_COMPILER_HAVE_AMDGPU
+#if LOOM_CONFIG_COMPILER_HAVE_METAL
+    &loom_metal_metallib_provider,
+#endif  // LOOM_CONFIG_COMPILER_HAVE_METAL
 #if LOOM_CONFIG_COMPILER_HAVE_SPIRV
     &loom_spirv_binary_compiler_provider,
     &loom_metal_source_compiler_provider,
@@ -97,6 +107,11 @@ static iree_status_t loom_configured_compiler_provider_set_initialize(void) {
       &configured_compiler_provider_storage,
       &loom_amdgpu_compiler_provider_set));
 #endif  // LOOM_CONFIG_COMPILER_HAVE_AMDGPU
+#if LOOM_CONFIG_COMPILER_HAVE_METAL
+  IREE_RETURN_IF_ERROR(loom_target_provider_set_storage_append_set(
+      &configured_compiler_provider_storage,
+      &loom_metal_compiler_provider_set));
+#endif  // LOOM_CONFIG_COMPILER_HAVE_METAL
 #if LOOM_CONFIG_COMPILER_HAVE_SPIRV
   IREE_RETURN_IF_ERROR(loom_target_provider_set_storage_append_set(
       &configured_compiler_provider_storage,

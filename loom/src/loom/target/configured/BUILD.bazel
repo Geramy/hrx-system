@@ -41,6 +41,12 @@ _CONFIGURED_TARGET_COPTS = (
         "//conditions:default": [],
     }) +
     iree_select({
+        "//loom/config/arch:metal": [
+            "-DLOOM_CONFIG_TARGET_HAVE_METAL=1",
+        ],
+        "//conditions:default": [],
+    }) +
+    iree_select({
         "//loom/config/arch:wasm": [
             "-DLOOM_CONFIG_TARGET_HAVE_WASM=1",
         ],
@@ -74,6 +80,12 @@ _CONFIGURED_TARGET_DEPS = (
     iree_select({
         "//loom/config/arch:spirv": [
             "//loom/src/loom/target/arch/spirv:provider",
+        ],
+        "//conditions:default": [],
+    }) +
+    iree_select({
+        "//loom/config/arch:metal": [
+            "//loom/src/loom/target/arch/metal:provider",
         ],
         "//conditions:default": [],
     }) +
@@ -115,6 +127,12 @@ _CONFIGURED_IR_DEPS = (
         "//conditions:default": [],
     }) +
     iree_select({
+        "//loom/config/arch:metal": [
+            "//loom/src/loom/target/arch/metal:ir_provider",
+        ],
+        "//conditions:default": [],
+    }) +
+    iree_select({
         "//loom/config/arch:wasm": [
             "//loom/src/loom/target/arch/wasm:ir_provider",
         ],
@@ -138,6 +156,12 @@ _CONFIGURED_COMPILER_COPTS = (
     iree_select({
         "//loom/config/emit:amdgpu_elf": [
             "-DLOOM_CONFIG_COMPILER_HAVE_AMDGPU=1",
+        ],
+        "//conditions:default": [],
+    }) +
+    iree_select({
+        "//loom/config/emit:metal_metallib": [
+            "-DLOOM_CONFIG_COMPILER_HAVE_METAL=1",
         ],
         "//conditions:default": [],
     }) +
@@ -177,6 +201,12 @@ _CONFIGURED_COMPILER_DEPS = (
     iree_select({
         "//loom/config/emit:amdgpu_elf": [
             "//loom/src/loom/target/emit/native/amdgpu:hal_kernel_library",
+        ],
+        "//conditions:default": [],
+    }) +
+    iree_select({
+        "//loom/config/emit:metal_metallib": [
+            "//loom/src/loom/target/emit/metal:metallib_compiler",
         ],
         "//conditions:default": [],
     }) +

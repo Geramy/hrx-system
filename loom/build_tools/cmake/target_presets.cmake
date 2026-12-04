@@ -6,6 +6,7 @@
 set(_LOOM_CAPABILITY_ARCHITECTURES
   "aie2p"
   "amdgpu"
+  "metal"
   "spirv"
   "vm"
   "wasm"
@@ -13,6 +14,7 @@ set(_LOOM_CAPABILITY_ARCHITECTURES
 )
 set(_LOOM_CAPABILITY_ARTIFACT_FORMATS
   "elf"
+  "metallib"
   "spirv"
   "vm"
   "wasm"
@@ -29,6 +31,7 @@ set(_LOOM_TARGET_PRESET_KEYS
   "AMD_NPU"
   "AMD"
   "SPIRV"
+  "METAL"
   "WASM"
   "DEFAULT"
   "ALL"
@@ -40,6 +43,7 @@ set(_LOOM_TARGET_FAMILY_PRESET_KEYS
   "AMD_NPU"
   "AMD"
   "SPIRV"
+  "METAL"
   "WASM"
   "ALL"
 )
@@ -132,6 +136,21 @@ set(_LOOM_TARGET_PRESET_SPIRV_EXECUTION
   "iree_vm"
 )
 
+set(_LOOM_TARGET_PRESET_METAL_OPTION "LOOM_TARGET_ALL_METAL")
+set(_LOOM_TARGET_PRESET_METAL_DESCRIPTION "Build Loom Apple Metal GPU and supporting VM capabilities.")
+set(_LOOM_TARGET_PRESET_METAL_ARCHITECTURES
+  "metal"
+  "vm"
+)
+set(_LOOM_TARGET_PRESET_METAL_ARTIFACTS
+  "metallib"
+  "vm"
+)
+set(_LOOM_TARGET_PRESET_METAL_EXECUTION
+  "iree_hal"
+  "iree_vm"
+)
+
 set(_LOOM_TARGET_PRESET_WASM_OPTION "LOOM_TARGET_ALL_WASM")
 set(_LOOM_TARGET_PRESET_WASM_DESCRIPTION "Build Loom WebAssembly and supporting VM capabilities.")
 set(_LOOM_TARGET_PRESET_WASM_ARCHITECTURES
@@ -171,6 +190,7 @@ set(_LOOM_TARGET_PRESET_ALL_DESCRIPTION "Build every Loom target capability.")
 set(_LOOM_TARGET_PRESET_ALL_ARCHITECTURES
   "aie2p"
   "amdgpu"
+  "metal"
   "spirv"
   "vm"
   "wasm"
@@ -178,6 +198,7 @@ set(_LOOM_TARGET_PRESET_ALL_ARCHITECTURES
 )
 set(_LOOM_TARGET_PRESET_ALL_ARTIFACTS
   "elf"
+  "metallib"
   "spirv"
   "vm"
   "wasm"

@@ -16,6 +16,7 @@ GENERATOR_VISIBILITY = [
     "//loom/src/loom/target/arch/cmd/descriptors:__pkg__",
     "//loom/src/loom/target/arch/spirv/descriptors:__pkg__",
     "//loom/src/loom/target/arch/vm/descriptors:__pkg__",
+    "//loom/src/loom/target/arch/metal/descriptors:__pkg__",
     "//loom/src/loom/target/arch/wasm/descriptors:__pkg__",
     "//loom/src/loom/target/test:__pkg__",
 ]
@@ -83,6 +84,16 @@ iree_py_binary(
     deps = [
         ":low_descriptor_shard",
         "//loom/py/loom/target/arch/vm:descriptors",
+    ],
+)
+
+iree_py_binary(
+    name = "metal_low_descriptor_shard",
+    main_module = "loom.gen.target.low.low_descriptor_shard",
+    visibility = GENERATOR_VISIBILITY,
+    deps = [
+        ":low_descriptor_shard",
+        "//loom/py/loom/target/arch/metal:descriptors",
     ],
 )
 

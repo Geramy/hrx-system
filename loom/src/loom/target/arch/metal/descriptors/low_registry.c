@@ -1,0 +1,20 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "loom/target/arch/metal/descriptors/low_registry.h"
+
+#include "loom/target/arch/metal/descriptors/descriptors.h"
+
+static const loom_low_descriptor_set_provider_t kLowDescriptorSetProviders[] = {
+    loom_metal_air_core_descriptor_set,
+};
+
+void loom_metal_low_descriptor_registry_initialize(
+    loom_target_low_descriptor_registry_t* out_registry) {
+  loom_target_low_descriptor_registry_initialize_from_tables(
+      kLowDescriptorSetProviders, IREE_ARRAYSIZE(kLowDescriptorSetProviders),
+      out_registry);
+}

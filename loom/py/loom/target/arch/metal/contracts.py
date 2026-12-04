@@ -1,0 +1,1547 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""Metal AIR source-to-Low contract fragment.
+
+AIR descriptors are type-polymorphic: the emitter derives each LLVM
+instruction type from the Low value types, so most rules forward a source op
+to one descriptor and constrain only the legal source types. The snapshot uses
+a 32-bit signed index carrier, a 64-bit unsigned offset carrier, and 64-bit
+device and threadgroup pointers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+
+from loom.dialect.buffer import ALL_BUFFER_OPS
+from loom.dialect.buffer import defs as buffer
+from loom.dialect.index import ALL_INDEX_OPS
+from loom.dialect.index import defs as index
+from loom.dialect.kernel import ALL_KERNEL_OPS
+from loom.dialect.kernel import defs as kernel
+from loom.dialect.scalar import ALL_SCALAR_OPS
+from loom.dialect.scalar import analysis as scalar_analysis
+from loom.dialect.scalar import arithmetic as scalar_arithmetic
+from loom.dialect.scalar import bitwise as scalar_bitwise
+from loom.dialect.scalar import comparison as scalar_comparison
+from loom.dialect.scalar import conversion as scalar_conversion
+from loom.dialect.scalar import math as scalar_math
+from loom.dialect.scf import ALL_SCF_OPS
+from loom.dialect.scf import defs as scf
+from loom.dialect.vector import ALL_VECTOR_OPS
+from loom.dialect.vector import defs as vector
+from loom.dialect.view import ALL_VIEW_OPS
+from loom.dialect.view import defs as view
+from loom.dsl import Op
+from loom.target.arch.metal.descriptors import (
+    FLOAT_PREDICATES,
+    INTEGER_PREDICATES,
+    METAL_AIR_CORE_DESCRIPTOR_SET,
+)
+from loom.target.contracts import (
+    AttrProject,
+    ContractFragment,
+    DescriptorEmitForm,
+    DescriptorRule,
+    EmitDescriptorOp,
+    Guard,
+    OrdinalValueAliasRule,
+    ReductionDescriptorCase,
+    Scalar,
+    SourceMemoryAddressBase,
+    SourceMemoryAddressCoordinateType,
+    SourceMemoryAddressMaterializer,
+    SourceMemoryByteOffsetMaterializer,
+    SourceMemoryConstraint,
+    SourceMemoryDynamicIndexSource,
+    SourceMemoryIntegerConversion,
+    SourceMemoryOperation,
+    SourceMemoryRootKind,
+    SourceOpProject,
+    TypePattern,
+    ValueAliasRule,
+    ValueProject,
+    ValueRef,
+    Vector,
+    View,
+    descriptor_by_key,
+    reduction_descriptor_rules,
+)
+from loom.target.low_descriptors import Descriptor
+
+# ============================================================================
+# Type vocabulary
+# ============================================================================
+
+_INTEGER_ELEMENTS = ("i8", "i16", "i32", "i64")
+_LOGIC_ELEMENTS = ("i1", *_INTEGER_ELEMENTS)
+_FLOAT_ELEMENTS = ("f16", "bf16", "f32")
+_MEMORY_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
+
+# Vectors up to sixteen lanes map onto LLVM fixed vectors; AIR legalizes the
+# lane count. Larger values stay in shared vector legalization.
+_MAXIMUM_VECTOR_LANES = 16
+
+_I1 = Scalar("i1")
+_I32 = Scalar("i32")
+_INDEX = Scalar("index")
+_OFFSET = Scalar("offset")
+_ADDRESS = Scalar(("index", "offset"))
+_INTEGER = Scalar(_INTEGER_ELEMENTS)
+_LOGIC = Scalar(_LOGIC_ELEMENTS)
+_FLOAT = Scalar(_FLOAT_ELEMENTS)
+
+
+def _vector(elements: Iterable[str]) -> TypePattern:
+    return Vector(tuple(elements), minimum_lanes=2, maximum_lanes=_MAXIMUM_VECTOR_LANES)
+
+
+_INTEGER_VECTOR = _vector(_INTEGER_ELEMENTS)
+_LOGIC_VECTOR = _vector(_LOGIC_ELEMENTS)
+_FLOAT_VECTOR = _vector(_FLOAT_ELEMENTS)
+_I1_VECTOR = _vector(("i1",))
+
+_GLOBAL_READ_SPACES = ("unknown", "generic", "global", "descriptor", "constant")
+_GLOBAL_WRITE_SPACES = ("unknown", "generic", "global", "descriptor")
+_WORKGROUP_SPACES = ("workgroup",)
+
+_BYTE_WIDTH = {
+    "i8": 1,
+    "i16": 2,
+    "f16": 2,
+    "bf16": 2,
+    "i32": 4,
+    "f32": 4,
+    "i64": 8,
+}
+
+
+def _descriptor(key: str) -> Descriptor:
+    return descriptor_by_key(METAL_AIR_CORE_DESCRIPTOR_SET, key)
+
+
+def _emit(
+    key: str,
+    *,
+    operands: Mapping[str, ValueRef] | None = None,
+    results: Mapping[str, ValueRef] | None = None,
+    result_types: Mapping[str, TypePattern] | None = None,
+    immediates: Mapping[str, object] | None = None,
+    form: DescriptorEmitForm = DescriptorEmitForm.OP,
+    **kwargs: object,
+) -> EmitDescriptorOp:
+    return EmitDescriptorOp(
+        descriptor=_descriptor(key),
+        operands=dict(operands or {}),
+        results=dict(results or {}),
+        result_types=dict(result_types) if result_types else None,
+        immediates=dict(immediates or {}),
+        form=form,
+        **kwargs,
+    )
+
+
+def _typed(fields: Iterable[str], pattern: TypePattern) -> tuple[Guard, ...]:
+    return tuple(Guard.value_type(field, pattern) for field in fields)
+
+
+def _direct(
+    source_op: Op,
+    key: str,
+    patterns: Mapping[str, TypePattern],
+    *,
+    operands: Mapping[str, str],
+    result: str = "result",
+    guards: tuple[Guard, ...] = (),
+    immediates: Mapping[str, object] | None = None,
+    priority: int = 0,
+) -> DescriptorRule:
+    """Maps one source op onto one descriptor, field by field."""
+
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor(key),
+        guards=(
+            *(Guard.value_type(field, pattern) for field, pattern in patterns.items()),
+            *guards,
+        ),
+        emit=(
+            _emit(
+                key,
+                operands={
+                    descriptor_field: ValueRef.operand(source_field)
+                    for descriptor_field, source_field in operands.items()
+                },
+                results={"dst": ValueRef.result(result)},
+                immediates=immediates,
+            ),
+        ),
+        priority=priority,
+    )
+
+
+def _binary(
+    source_op: Op,
+    key: str,
+    pattern: TypePattern,
+    *,
+    guards: tuple[Guard, ...] = (),
+    immediates: Mapping[str, object] | None = None,
+    priority: int = 0,
+) -> DescriptorRule:
+    return _direct(
+        source_op,
+        key,
+        {"lhs": pattern, "rhs": pattern, "result": pattern},
+        operands={"lhs": "lhs", "rhs": "rhs"},
+        guards=guards,
+        immediates=immediates,
+        priority=priority,
+    )
+
+
+def _unary(
+    source_op: Op,
+    key: str,
+    input_pattern: TypePattern,
+    result_pattern: TypePattern | None = None,
+    *,
+    guards: tuple[Guard, ...] = (),
+    immediates: Mapping[str, object] | None = None,
+) -> DescriptorRule:
+    return _direct(
+        source_op,
+        key,
+        {"input": input_pattern, "result": result_pattern or input_pattern},
+        operands={"input": "input"},
+        guards=guards,
+        immediates=immediates,
+    )
+
+
+def _ternary(
+    source_op: Op, key: str, pattern: TypePattern, descriptor_fields: tuple[str, str, str]
+) -> DescriptorRule:
+    return _direct(
+        source_op,
+        key,
+        {"a": pattern, "b": pattern, "c": pattern, "result": pattern},
+        operands=dict(zip(descriptor_fields, ("a", "b", "c"), strict=True)),
+    )
+
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+
+def _integer_constant_rule(source_op: Op, pattern: TypePattern) -> DescriptorRule:
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor("metal.const"),
+        guards=(Guard.value_type("result", pattern), Guard.value_exact_i64("result")),
+        emit=(
+            _emit(
+                "metal.const",
+                results={"dst": ValueRef.result("result")},
+                immediates={"bits": ValueProject.exact_i64("result")},
+                form=DescriptorEmitForm.CONST,
+            ),
+        ),
+    )
+
+
+def _float_constant_rule(source_op: Op, pattern: TypePattern) -> DescriptorRule:
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor("metal.const"),
+        guards=(
+            Guard.value_type("result", pattern),
+            Guard.value_exact_float("result"),
+        ),
+        emit=(
+            _emit(
+                "metal.const",
+                results={"dst": ValueRef.result("result")},
+                immediates={"bits": ValueProject.float_bits("result")},
+                form=DescriptorEmitForm.CONST,
+            ),
+        ),
+    )
+
+
+def _splat_constant_rules() -> tuple[DescriptorRule, ...]:
+    # A uniform vector constant becomes one scalar constant and a splat.
+    rules = []
+    for source_op, elements, exact_guard, projection in (
+        (
+            vector.vector_splati,
+            _LOGIC_ELEMENTS,
+            Guard.value_exact_i64("result"),
+            ValueProject.exact_i64("result"),
+        ),
+        (
+            vector.vector_splatf,
+            _FLOAT_ELEMENTS,
+            Guard.value_exact_float("result"),
+            ValueProject.float_bits("result"),
+        ),
+    ):
+        for element in elements:
+            rules.append(
+                DescriptorRule(
+                    source_op=source_op,
+                    descriptor=_descriptor("metal.splat"),
+                    guards=(Guard.value_type("result", _vector((element,))), exact_guard),
+                    emit=(
+                        _emit(
+                            "metal.const",
+                            results={"dst": ValueRef.temporary("element")},
+                            result_types={"dst": Scalar(element)},
+                            immediates={"bits": projection},
+                            form=DescriptorEmitForm.CONST,
+                        ),
+                        _emit(
+                            "metal.splat",
+                            operands={"value": ValueRef.temporary("element")},
+                            results={"dst": ValueRef.result("result")},
+                        ),
+                    ),
+                )
+            )
+    return tuple(rules)
+
+
+def _constant_rules() -> tuple[DescriptorRule, ...]:
+    return (
+        _integer_constant_rule(scalar_conversion.scalar_constant, _LOGIC),
+        _float_constant_rule(scalar_conversion.scalar_constant, _FLOAT),
+        _integer_constant_rule(index.index_constant, _ADDRESS),
+        _integer_constant_rule(scalar_conversion.scalar_constant, _LOGIC_VECTOR),
+        _float_constant_rule(scalar_conversion.scalar_constant, _FLOAT_VECTOR),
+        *_splat_constant_rules(),
+    )
+
+
+# ============================================================================
+# Integer and floating-point arithmetic
+# ============================================================================
+
+_SCALAR_INTEGER_BINARY = (
+    (scalar_arithmetic.scalar_addi, "add", False),
+    (scalar_arithmetic.scalar_subi, "sub", False),
+    (scalar_arithmetic.scalar_muli, "mul", False),
+    (scalar_arithmetic.scalar_divsi, "sdiv", False),
+    (scalar_arithmetic.scalar_divui, "udiv", False),
+    (scalar_arithmetic.scalar_remsi, "srem", False),
+    (scalar_arithmetic.scalar_remui, "urem", False),
+    (scalar_arithmetic.scalar_minsi, "smin", False),
+    (scalar_arithmetic.scalar_maxsi, "smax", False),
+    (scalar_arithmetic.scalar_minui, "umin", False),
+    (scalar_arithmetic.scalar_maxui, "umax", False),
+    (scalar_bitwise.scalar_andi, "and", True),
+    (scalar_bitwise.scalar_ori, "or", True),
+    (scalar_bitwise.scalar_xori, "xor", True),
+    (scalar_bitwise.scalar_shli, "shl", False),
+    (scalar_bitwise.scalar_shrsi, "ashr", False),
+    (scalar_bitwise.scalar_shrui, "lshr", False),
+)
+
+_VECTOR_INTEGER_BINARY = (
+    ("addi", "add", False),
+    ("subi", "sub", False),
+    ("muli", "mul", False),
+    ("divsi", "sdiv", False),
+    ("divui", "udiv", False),
+    ("remsi", "srem", False),
+    ("remui", "urem", False),
+    ("minsi", "smin", False),
+    ("maxsi", "smax", False),
+    ("minui", "umin", False),
+    ("maxui", "umax", False),
+    ("andi", "and", True),
+    ("ori", "or", True),
+    ("xori", "xor", True),
+    ("shli", "shl", False),
+    ("shrsi", "ashr", False),
+    ("shrui", "lshr", False),
+)
+
+_SCALAR_INTEGER_UNARY = (
+    (scalar_bitwise.scalar_ctpopi, "popcount"),
+    (scalar_bitwise.scalar_ctlzi, "clz"),
+    (scalar_bitwise.scalar_cttzi, "ctz"),
+    (scalar_arithmetic.scalar_absi, "abs"),
+)
+
+_FLOAT_BINARY = (
+    ("addf", "fadd"),
+    ("subf", "fsub"),
+    ("mulf", "fmul"),
+    ("divf", "fdiv"),
+    ("remf", "frem"),
+    ("minnumf", "fmin"),
+    ("maxnumf", "fmax"),
+)
+
+_FLOAT_UNARY = (
+    ("negf", "fneg"),
+    ("absf", "fabs"),
+    ("floorf", "floor"),
+    ("ceilf", "ceil"),
+    ("truncf", "ftrunc"),
+    ("roundevenf", "rint"),
+    ("roundf", "round"),
+)
+
+
+def _vector_op(name: str) -> Op | None:
+    return getattr(vector, f"vector_{name}", None)
+
+
+def _scalar_op(name: str) -> Op:
+    for module in (scalar_arithmetic, scalar_math, scalar_bitwise):
+        op = getattr(module, f"scalar_{name}", None)
+        if op is not None:
+            return op
+    raise KeyError(name)
+
+
+def _arithmetic_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for source_op, operation, logic in _SCALAR_INTEGER_BINARY:
+        rules.append(
+            _binary(source_op, f"metal.{operation}", _LOGIC if logic else _INTEGER)
+        )
+    for name, operation, logic in _VECTOR_INTEGER_BINARY:
+        source_op = _vector_op(name)
+        if source_op is not None:
+            rules.append(
+                _binary(
+                    source_op,
+                    f"metal.{operation}",
+                    _LOGIC_VECTOR if logic else _INTEGER_VECTOR,
+                )
+            )
+    for source_op, operation in _SCALAR_INTEGER_UNARY:
+        rules.append(_unary(source_op, f"metal.{operation}", _INTEGER))
+    for name, operation in _FLOAT_BINARY:
+        rules.append(_binary(_scalar_op(name), f"metal.{operation}", _FLOAT))
+        source_op = _vector_op(name)
+        if source_op is not None:
+            rules.append(_binary(source_op, f"metal.{operation}", _FLOAT_VECTOR))
+    for name, operation in _FLOAT_UNARY:
+        rules.append(_unary(_scalar_op(name), f"metal.{operation}", _FLOAT))
+        source_op = _vector_op(name)
+        if source_op is not None:
+            rules.append(_unary(source_op, f"metal.{operation}", _FLOAT_VECTOR))
+    for source_op, pattern in (
+        (scalar_math.scalar_fmaf, _FLOAT),
+        (vector.vector_fmaf, _FLOAT_VECTOR),
+    ):
+        rules.append(_ternary(source_op, "metal.fma", pattern, ("lhs", "rhs", "addend")))
+    return tuple(rules)
+
+
+# ============================================================================
+# Address-domain (index and offset) arithmetic
+# ============================================================================
+
+
+def _index_rules() -> tuple[DescriptorRule | OrdinalValueAliasRule, ...]:
+    rules: list[DescriptorRule | OrdinalValueAliasRule] = [
+        OrdinalValueAliasRule(
+            source_op=index.index_assume,
+            source=ValueRef.operand("values"),
+            result=ValueRef.result("results"),
+        ),
+        OrdinalValueAliasRule(
+            source_op=scalar_analysis.scalar_assume,
+            source=ValueRef.operand("values"),
+            result=ValueRef.result("results"),
+        ),
+    ]
+    # Modular operations accept either address domain.
+    for source_op, operation in (
+        (index.index_add, "add"),
+        (index.index_sub, "sub"),
+        (index.index_andi, "and"),
+        (index.index_ori, "or"),
+        (index.index_xori, "xor"),
+        (index.index_shli, "shl"),
+        (index.index_shrui, "lshr"),
+    ):
+        rules.append(_binary(source_op, f"metal.{operation}", _ADDRESS))
+    # Coordinate-only operations. Division and remainder are defined for
+    # non-negative coordinates and positive divisors, so the unsigned forms are
+    # exact without a sign proof.
+    for source_op, operation in (
+        (index.index_mul, "mul"),
+        (index.index_div, "udiv"),
+        (index.index_rem, "urem"),
+        (index.index_min, "smin"),
+        (index.index_max, "smax"),
+        (index.index_shrsi, "ashr"),
+    ):
+        rules.append(_binary(source_op, f"metal.{operation}", _INDEX))
+    for source_op, operation in ((index.index_min, "umin"), (index.index_max, "umax")):
+        rules.append(_binary(source_op, f"metal.{operation}", _OFFSET))
+    for source_op, operation in (
+        (index.index_ctpopi, "popcount"),
+        (index.index_ctlzi, "clz"),
+        (index.index_cttzi, "ctz"),
+    ):
+        rules.append(_unary(source_op, f"metal.{operation}", _ADDRESS))
+    rules.append(
+        DescriptorRule(
+            source_op=index.index_madd,
+            descriptor=_descriptor("metal.add"),
+            guards=_typed(("a", "b", "c", "result"), _INDEX),
+            emit=(
+                _emit(
+                    "metal.mul",
+                    operands={"lhs": ValueRef.operand("a"), "rhs": ValueRef.operand("b")},
+                    results={"dst": ValueRef.temporary("product")},
+                    result_types={"dst": _INDEX},
+                ),
+                _emit(
+                    "metal.add",
+                    operands={
+                        "lhs": ValueRef.temporary("product"),
+                        "rhs": ValueRef.operand("c"),
+                    },
+                    results={"dst": ValueRef.result("result")},
+                ),
+            ),
+        )
+    )
+    # The scaled coordinate wraps modulo the offset carrier, which is the
+    # sign-extended product.
+    rules.append(
+        DescriptorRule(
+            source_op=index.index_scale,
+            descriptor=_descriptor("metal.mul"),
+            guards=(
+                Guard.value_type("index", _INDEX),
+                Guard.value_type("stride", _OFFSET),
+                Guard.value_type("result", _OFFSET),
+            ),
+            emit=(
+                _emit(
+                    "metal.sext",
+                    operands={"input": ValueRef.operand("index")},
+                    results={"dst": ValueRef.temporary("wide_index")},
+                    result_types={"dst": _OFFSET},
+                ),
+                _emit(
+                    "metal.mul",
+                    operands={
+                        "lhs": ValueRef.temporary("wide_index"),
+                        "rhs": ValueRef.operand("stride"),
+                    },
+                    results={"dst": ValueRef.result("result")},
+                ),
+            ),
+        )
+    )
+    for predicate in INTEGER_PREDICATES:
+        rules.append(
+            _direct(
+                index.index_cmp,
+                f"metal.icmp.{predicate}",
+                {"lhs": _ADDRESS, "rhs": _ADDRESS, "result": _I1},
+                operands={"lhs": "lhs", "rhs": "rhs"},
+                guards=(Guard.enum_attr_equals("predicate", predicate),),
+            )
+        )
+    rules.extend(_index_cast_rules())
+    return tuple(rules)
+
+
+def _cast(source_op: Op, key: str, input_type: str, result_type: str) -> DescriptorRule:
+    return _unary(source_op, key, Scalar(input_type), Scalar(result_type))
+
+
+def _index_cast_rules() -> tuple[DescriptorRule, ...]:
+    """index.cast conversions at the 32-bit index / 64-bit offset boundary."""
+
+    rows: list[tuple[str, str, str]] = [
+        # Entering index: i1 is zero/one, other payloads are signed.
+        ("i1", "index", "zext"),
+        ("i8", "index", "sext"),
+        ("i16", "index", "sext"),
+        ("i32", "index", "bitcast"),
+        ("i64", "index", "trunc"),
+        # Entering offset: narrower payloads zero-extend their raw bits.
+        ("i1", "offset", "zext"),
+        ("i8", "offset", "zext"),
+        ("i16", "offset", "zext"),
+        ("i32", "offset", "zext"),
+        ("i64", "offset", "bitcast"),
+        # Leaving index follows its signedness.
+        ("index", "i1", "trunc"),
+        ("index", "i8", "trunc"),
+        ("index", "i16", "trunc"),
+        ("index", "i32", "bitcast"),
+        ("index", "i64", "sext"),
+        # Leaving offset follows its unsigned carrier.
+        ("offset", "i1", "trunc"),
+        ("offset", "i8", "trunc"),
+        ("offset", "i16", "trunc"),
+        ("offset", "i32", "trunc"),
+        ("offset", "i64", "bitcast"),
+        # Between address domains; index-to-offset requires a non-negative
+        # coordinate, where both extensions agree.
+        ("index", "offset", "sext"),
+        ("offset", "index", "trunc"),
+        ("index", "index", "bitcast"),
+        ("offset", "offset", "bitcast"),
+    ]
+    return tuple(
+        _cast(index.index_cast, f"metal.{operation}", source, result)
+        for source, result, operation in rows
+    )
+
+
+# ============================================================================
+# Comparisons and selection
+# ============================================================================
+
+
+def _compare_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for source_op, operand_type, result_type in (
+        (scalar_comparison.scalar_cmpi, _LOGIC, _I1),
+        (vector.vector_cmpi, _LOGIC_VECTOR, _I1_VECTOR),
+    ):
+        for predicate in INTEGER_PREDICATES:
+            rules.append(
+                _direct(
+                    source_op,
+                    f"metal.icmp.{predicate}",
+                    {"lhs": operand_type, "rhs": operand_type, "result": result_type},
+                    operands={"lhs": "lhs", "rhs": "rhs"},
+                    guards=(Guard.enum_attr_equals("predicate", predicate),),
+                )
+            )
+    source_float_predicates = tuple(
+        predicate for predicate in FLOAT_PREDICATES if predicate not in ("false", "true")
+    )
+    for source_op, operand_type, result_type in (
+        (scalar_comparison.scalar_cmpf, _FLOAT, _I1),
+        (vector.vector_cmpf, _FLOAT_VECTOR, _I1_VECTOR),
+    ):
+        for predicate in source_float_predicates:
+            rules.append(
+                _direct(
+                    source_op,
+                    f"metal.fcmp.{predicate}",
+                    {"lhs": operand_type, "rhs": operand_type, "result": result_type},
+                    operands={"lhs": "lhs", "rhs": "rhs"},
+                    guards=(Guard.enum_attr_equals("predicate", predicate),),
+                )
+            )
+    select_fields = {
+        "condition": "condition",
+        "true_value": "true_value",
+        "false_value": "false_value",
+    }
+    for value_type in (_LOGIC, _FLOAT, _ADDRESS):
+        rules.append(
+            _direct(
+                scf.scf_select,
+                "metal.select",
+                {
+                    "condition": _I1,
+                    "true_value": value_type,
+                    "false_value": value_type,
+                    "result": value_type,
+                },
+                operands=select_fields,
+            )
+        )
+    for condition_type, value_type in (
+        (_I1, _LOGIC_VECTOR),
+        (_I1, _FLOAT_VECTOR),
+        (_I1_VECTOR, _LOGIC_VECTOR),
+        (_I1_VECTOR, _FLOAT_VECTOR),
+    ):
+        for source_op in (scf.scf_select, vector.vector_select):
+            rules.append(
+                _direct(
+                    source_op,
+                    "metal.select",
+                    {
+                        "condition": condition_type,
+                        "true_value": value_type,
+                        "false_value": value_type,
+                        "result": value_type,
+                    },
+                    operands=select_fields,
+                )
+            )
+    return tuple(rules)
+
+
+# ============================================================================
+# Conversions
+# ============================================================================
+
+_CONVERSIONS = (
+    ("extsi", "sext", _LOGIC_ELEMENTS, _INTEGER_ELEMENTS),
+    ("extui", "zext", _LOGIC_ELEMENTS, _INTEGER_ELEMENTS),
+    ("trunci", "trunc", _INTEGER_ELEMENTS, _LOGIC_ELEMENTS),
+    ("sitofp", "sitofp", _LOGIC_ELEMENTS, _FLOAT_ELEMENTS),
+    ("uitofp", "uitofp", _LOGIC_ELEMENTS, _FLOAT_ELEMENTS),
+    ("fptosi", "fptosi", _FLOAT_ELEMENTS, _INTEGER_ELEMENTS),
+    ("fptoui", "fptoui", _FLOAT_ELEMENTS, _INTEGER_ELEMENTS),
+    ("extf", "fpext", _FLOAT_ELEMENTS, _FLOAT_ELEMENTS),
+    ("fptrunc", "fptrunc", _FLOAT_ELEMENTS, _FLOAT_ELEMENTS),
+)
+
+
+def _conversion_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for name, operation, inputs, outputs in _CONVERSIONS:
+        scalar_op = getattr(scalar_conversion, f"scalar_{name}")
+        rules.append(
+            _unary(scalar_op, f"metal.{operation}", Scalar(inputs), Scalar(outputs))
+        )
+        vector_op = _vector_op(name)
+        if vector_op is not None:
+            rules.append(
+                _unary(vector_op, f"metal.{operation}", _vector(inputs), _vector(outputs))
+            )
+    bit_elements = (*_LOGIC_ELEMENTS, *_FLOAT_ELEMENTS)
+    rules.append(
+        _unary(
+            scalar_conversion.scalar_bitcast,
+            "metal.bitcast",
+            Scalar(bit_elements),
+            Scalar(bit_elements),
+        )
+    )
+    # Vector bitcasts may change lane count (e.g. vector<4xi8> to i32 lanes);
+    # LLVM bitcast requires only equal total bit width, which the source verifier
+    # already guarantees.
+    for input_type, result_type in (
+        (_vector(bit_elements), _vector(bit_elements)),
+        (_vector(bit_elements), Scalar(bit_elements)),
+        (Scalar(bit_elements), _vector(bit_elements)),
+    ):
+        rules.append(_unary(vector.vector_bitcast, "metal.bitcast", input_type, result_type))
+    return tuple(rules)
+
+
+# ============================================================================
+# Vector lanes
+# ============================================================================
+
+
+def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
+    element_types = (*_LOGIC_ELEMENTS, *_FLOAT_ELEMENTS)
+    rules: list[DescriptorRule] = []
+    for element in element_types:
+        element_type = Scalar(element)
+        vector_type = _vector((element,))
+        rules.append(
+            DescriptorRule(
+                source_op=vector.vector_extract,
+                descriptor=_descriptor("metal.extractelement"),
+                guards=(
+                    Guard.value_type("source", vector_type),
+                    Guard.value_type("result", element_type),
+                    Guard.operand_segment_count("indices", 0),
+                ),
+                emit=(
+                    _emit(
+                        "metal.extractelement",
+                        operands={"vector": ValueRef.operand("source")},
+                        results={"dst": ValueRef.result("result")},
+                        immediates={
+                            "lane": AttrProject.i64_array_element("static_indices", element=0)
+                        },
+                    ),
+                ),
+            )
+        )
+        rules.append(
+            DescriptorRule(
+                source_op=vector.vector_insert,
+                descriptor=_descriptor("metal.insertelement"),
+                guards=(
+                    Guard.value_type("value", element_type),
+                    Guard.value_type("dest", vector_type),
+                    Guard.value_type("result", vector_type),
+                    Guard.operand_segment_count("indices", 0),
+                ),
+                emit=(
+                    _emit(
+                        "metal.insertelement",
+                        operands={
+                            "vector": ValueRef.operand("dest"),
+                            "value": ValueRef.operand("value"),
+                        },
+                        results={"dst": ValueRef.result("result")},
+                        immediates={
+                            "lane": AttrProject.i64_array_element("static_indices", element=0)
+                        },
+                    ),
+                ),
+            )
+        )
+        rules.append(
+            _direct(
+                vector.vector_splat,
+                "metal.splat",
+                {"scalar": element_type, "result": vector_type},
+                operands={"value": "scalar"},
+            )
+        )
+        rules.extend(_from_elements_rule(element, lanes) for lanes in _VECTOR_ACCESS_LANES)
+    return tuple(rules)
+
+
+def _from_elements_rule(element: str, lanes: int) -> DescriptorRule:
+    # Lane 0 seeds every lane; the remaining lanes are inserted in order.
+    vector_type = Vector(element, lanes=lanes)
+    emits = [
+        _emit(
+            "metal.splat",
+            operands={"value": ValueRef.operand("elements", element=0)},
+            results={"dst": ValueRef.temporary("lanes0")},
+            result_types={"dst": vector_type},
+        )
+    ]
+    for lane in range(1, lanes):
+        last = lane == lanes - 1
+        emits.append(
+            _emit(
+                "metal.insertelement",
+                operands={
+                    "vector": ValueRef.temporary(f"lanes{lane - 1}"),
+                    "value": ValueRef.operand("elements", element=lane),
+                },
+                results={
+                    "dst": ValueRef.result("result") if last else ValueRef.temporary(f"lanes{lane}")
+                },
+                result_types=None if last else {"dst": vector_type},
+                immediates={"lane": lane},
+            )
+        )
+    return DescriptorRule(
+        source_op=vector.vector_from_elements,
+        descriptor=_descriptor("metal.insertelement"),
+        guards=(
+            Guard.operand_segment_count("elements", lanes),
+            Guard.value_type("result", vector_type),
+        ),
+        emit=tuple(emits),
+    )
+
+
+# ============================================================================
+# Memory
+# ============================================================================
+
+
+def _byte_offset_conversions() -> tuple[SourceMemoryIntegerConversion, ...]:
+    # Canonical address terms are signed except i1, which is zero/one.
+    return (
+        SourceMemoryIntegerConversion("i1", _descriptor("metal.zext")),
+        SourceMemoryIntegerConversion("i8", _descriptor("metal.sext")),
+        SourceMemoryIntegerConversion("i16", _descriptor("metal.sext")),
+        SourceMemoryIntegerConversion("i32", _descriptor("metal.sext")),
+        SourceMemoryIntegerConversion("i64", _descriptor("metal.bitcast")),
+    )
+
+
+def _address_materializer(space: str) -> SourceMemoryAddressMaterializer:
+    # Byte coordinates are complete 64-bit offsets from the root pointer. The
+    # address packet is a byte GEP; typed access happens at the load/store.
+    return SourceMemoryAddressMaterializer(
+        const_coordinate=_descriptor("metal.const"),
+        add_coordinate=_descriptor("metal.add"),
+        mul_coordinate=_descriptor("metal.mul"),
+        shl_coordinate=_descriptor("metal.shl"),
+        index_to_coordinate=_descriptor("metal.sext"),
+        integer_conversions=_byte_offset_conversions(),
+        address=_descriptor(f"metal.ptr.offset.{space}"),
+        base=SourceMemoryAddressBase.ROOT
+        if space == "device"
+        else SourceMemoryAddressBase.BASE_VIEW,
+        coordinate_type=SourceMemoryAddressCoordinateType.OFFSET,
+        const_coordinate_immediate="bits",
+    )
+
+
+def _source_memory(
+    operation: SourceMemoryOperation,
+    space: str,
+    element_byte_count: int,
+    lane_count: int,
+) -> SourceMemoryConstraint:
+    if space == "device":
+        spaces = (
+            _GLOBAL_READ_SPACES
+            if operation
+            in (SourceMemoryOperation.LOAD, SourceMemoryOperation.VIEW_CARRIER)
+            else _GLOBAL_WRITE_SPACES
+        )
+        root_kind = SourceMemoryRootKind.ANY
+    else:
+        spaces = _WORKGROUP_SPACES
+        root_kind = SourceMemoryRootKind.ALLOCA
+    is_carrier = operation is SourceMemoryOperation.VIEW_CARRIER
+    return SourceMemoryConstraint(
+        operation=operation,
+        root_kind=root_kind,
+        memory_spaces=spaces,
+        element_byte_count=element_byte_count,
+        vector_lane_count=lane_count,
+        vector_lane_byte_stride=element_byte_count,
+        static_byte_offset_minimum=-(2**63) if is_carrier else 0,
+        static_byte_offset_maximum=(2**63) - 1,
+        minimum_alignment=0 if is_carrier else element_byte_count,
+        dynamic_term_count=None,
+        dynamic_index_source=SourceMemoryDynamicIndexSource.NONE,
+    )
+
+
+def _access_rule(
+    source_op: Op,
+    operation: SourceMemoryOperation,
+    space: str,
+    element: str,
+    lane_count: int,
+) -> DescriptorRule:
+    byte_width = _BYTE_WIDTH[element]
+    value_type = Scalar(element) if lane_count == 1 else Vector(element, lanes=lane_count)
+    is_load = operation is SourceMemoryOperation.LOAD
+    key = f"metal.{'load' if is_load else 'store'}.{space}"
+    spaces = _WORKGROUP_SPACES if space == "threadgroup" else (
+        _GLOBAL_READ_SPACES if is_load else _GLOBAL_WRITE_SPACES
+    )
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor(key),
+        guards=(
+            Guard.value_type("view", View(element)),
+            Guard.value_type("result" if is_load else "value", value_type),
+            Guard.value_memory_space("view", spaces),
+        ),
+        emit=(
+            _emit(
+                key,
+                operands={"address": ValueRef.source_memory_address()}
+                if is_load
+                else {
+                    "address": ValueRef.source_memory_address(),
+                    "value": ValueRef.operand("value"),
+                },
+                results={"dst": ValueRef.result("result")} if is_load else {},
+                immediates={"alignment": byte_width},
+                source_memory=_source_memory(operation, space, byte_width, lane_count),
+                source_memory_address_materializer=_address_materializer(space),
+            ),
+        ),
+    )
+
+
+_VECTOR_ACCESS_LANES = (2, 3, 4, 8, 16)
+
+
+def _memory_rules() -> tuple[DescriptorRule | ValueAliasRule, ...]:
+    rules: list[DescriptorRule | ValueAliasRule] = []
+    for space in ("device", "threadgroup"):
+        for element in _MEMORY_ELEMENTS:
+            for operation, source_op in (
+                (SourceMemoryOperation.LOAD, view.view_load),
+                (SourceMemoryOperation.STORE, view.view_store),
+            ):
+                rules.append(_access_rule(source_op, operation, space, element, 1))
+            for lanes in _VECTOR_ACCESS_LANES:
+                for operation, source_op in (
+                    (SourceMemoryOperation.LOAD, vector.vector_load),
+                    (SourceMemoryOperation.STORE, vector.vector_store),
+                ):
+                    rules.append(_access_rule(source_op, operation, space, element, lanes))
+    rules.extend(_view_carrier_rules())
+    rules.append(
+        ValueAliasRule(
+            source_op=view.view_refine,
+            source=ValueRef.operand("source"),
+            result=ValueRef.result("result"),
+        )
+    )
+    return tuple(rules)
+
+
+def _view_carrier_rules() -> tuple[DescriptorRule, ...]:
+    # Structural projections disappear through storage-demand analysis; a view
+    # crossing a control boundary instead carries its complete address.
+    rules: list[DescriptorRule] = []
+    for space, spaces in (("device", _GLOBAL_READ_SPACES), ("threadgroup", _WORKGROUP_SPACES)):
+        key = f"metal.ptr.offset.{space}"
+        for source_op, result_field in ((buffer.buffer_view, "result"), (view.view_subview, "result")):
+            rules.append(
+                DescriptorRule(
+                    source_op=source_op,
+                    descriptor=_descriptor(key),
+                    guards=(Guard.value_memory_space(result_field, spaces),),
+                    emit=(
+                        _emit(
+                            key,
+                            operands={
+                                "base": ValueRef.source_memory_root(),
+                                "byte_offset": ValueRef.source_memory_byte_offset(),
+                            },
+                            results={"dst": ValueRef.result(result_field)},
+                            source_memory=_source_memory(
+                                SourceMemoryOperation.VIEW_CARRIER, space, 1, 1
+                            ),
+                            source_memory_byte_offset_materializer=_byte_offset_materializer(),
+                        ),
+                    ),
+                )
+            )
+    return tuple(rules)
+
+
+def _byte_offset_materializer() -> SourceMemoryByteOffsetMaterializer:
+    return SourceMemoryByteOffsetMaterializer(
+        constant=_descriptor("metal.const"),
+        add=_descriptor("metal.add"),
+        multiply=_descriptor("metal.mul"),
+        shift_left=_descriptor("metal.shl"),
+        constant_immediate="bits",
+        integer_conversions=_byte_offset_conversions(),
+    )
+
+
+# ============================================================================
+# Kernel coordinates
+# ============================================================================
+
+_DIMENSIONED_BUILTINS = (
+    (kernel.kernel_workitem_id, "thread_position_in_threadgroup"),
+    (kernel.kernel_workgroup_id, "threadgroup_position_in_grid"),
+    (kernel.kernel_workitem_dispatch_id, "thread_position_in_grid"),
+    (kernel.kernel_workgroup_count, "threadgroups_per_grid"),
+    (kernel.kernel_workgroup_size, "threads_per_threadgroup"),
+)
+
+_SCALAR_BUILTINS = (
+    (kernel.kernel_subgroup_id, "simdgroup_index_in_threadgroup"),
+    (kernel.kernel_subgroup_lane_id, "thread_index_in_simdgroup"),
+    (kernel.kernel_subgroup_size, "threads_per_simdgroup"),
+    (kernel.kernel_subgroup_count, "simdgroups_per_threadgroup"),
+)
+
+
+def _builtin_rule(source_op: Op, key: str, guards: tuple[Guard, ...]) -> DescriptorRule:
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor(key),
+        guards=(*guards, Guard.value_type("result", _INDEX)),
+        emit=(_emit(key, results={"dst": ValueRef.result("result")}),),
+    )
+
+
+def _builtin_rules() -> tuple[DescriptorRule, ...]:
+    rules = [
+        _builtin_rule(
+            source_op,
+            f"metal.{name}.{dimension}",
+            (Guard.enum_attr_equals("dimension", dimension),),
+        )
+        for source_op, name in _DIMENSIONED_BUILTINS
+        for dimension in ("x", "y", "z")
+    ]
+    rules.extend(
+        _builtin_rule(source_op, f"metal.{name}", ())
+        for source_op, name in _SCALAR_BUILTINS
+    )
+    return tuple(rules)
+
+
+# ============================================================================
+# Math library
+# ============================================================================
+
+_MATH_UNARY = (
+    ("expf", "exp", "fastmath"),
+    ("exp2f", "exp2", "fastmath"),
+    ("logf", "log", "fastmath"),
+    ("log2f", "log2", "fastmath"),
+    ("sqrtf", "sqrt", "fastmath"),
+    ("rsqrtf", "rsqrt", "fastmath"),
+    ("tanf", "tan", "fastmath"),
+    ("tanhf", "tanh", "fastmath"),
+    ("sinf", "sin", "math"),
+    ("cosf", "cos", "math"),
+)
+
+
+def _math_rules() -> tuple[DescriptorRule, ...]:
+    # The rows carry only the approximate-function permission to the emitter,
+    # which selects the fast or precise AIR library call.
+    rules: list[DescriptorRule] = []
+    for name, function, flags_attr in _MATH_UNARY:
+        fast = {"fast": SourceOpProject.instance_flag(flags_attr, "afn")}
+        rules.append(_unary(_scalar_op(name), f"metal.{function}", _FLOAT, immediates=fast))
+        vector_op = _vector_op(name)
+        if vector_op is not None:
+            rules.append(
+                _unary(vector_op, f"metal.{function}", _FLOAT_VECTOR, immediates=fast)
+            )
+    fast = {"fast": SourceOpProject.instance_flag("fastmath", "afn")}
+    rules.append(_binary(scalar_math.scalar_powf, "metal.pow", _FLOAT, immediates=fast))
+    return tuple(rules)
+
+
+# ============================================================================
+# Vector reductions and dot products
+# ============================================================================
+
+_REDUCTION_COMBINES = (
+    ("addi", "add", _INTEGER_ELEMENTS),
+    ("muli", "mul", _INTEGER_ELEMENTS),
+    ("minsi", "smin", _INTEGER_ELEMENTS),
+    ("maxsi", "smax", _INTEGER_ELEMENTS),
+    ("minui", "umin", _INTEGER_ELEMENTS),
+    ("maxui", "umax", _INTEGER_ELEMENTS),
+    ("andi", "and", _LOGIC_ELEMENTS),
+    ("ori", "or", _LOGIC_ELEMENTS),
+    ("xori", "xor", _LOGIC_ELEMENTS),
+    ("addf", "fadd", _FLOAT_ELEMENTS),
+    ("mulf", "fmul", _FLOAT_ELEMENTS),
+    ("minnumf", "fmin", _FLOAT_ELEMENTS),
+    ("maxnumf", "fmax", _FLOAT_ELEMENTS),
+)
+
+_REDUCTION_LANES = (2, 3, 4, 8, 16)
+
+
+def _vector_reduction_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for lanes in _REDUCTION_LANES:
+        cases = [
+            ReductionDescriptorCase(
+                kind=kind,
+                input_type=Vector(element, lanes=lanes),
+                accumulator_type=Scalar(element),
+                extract_descriptor=_descriptor("metal.extractelement"),
+                combine_descriptor=_descriptor(f"metal.{combine}"),
+            )
+            for kind, combine, elements in _REDUCTION_COMBINES
+            for element in elements
+        ]
+        rules.extend(
+            reduction_descriptor_rules(
+                vector.vector_reduce,
+                cases,
+                lane_count=lanes,
+                extract_source="vector",
+            )
+        )
+    return tuple(rules)
+
+
+def _dot_float_rules() -> tuple[DescriptorRule, ...]:
+    # init + sum(lhs[i] * rhs[i]) in lane order, without contraction.
+    rules: list[DescriptorRule] = []
+    for lanes in _REDUCTION_LANES:
+        for element in _FLOAT_ELEMENTS:
+            vector_type = Vector(element, lanes=lanes)
+            scalar_type = Scalar(element)
+            emits: list[EmitDescriptorOp] = [
+                _emit(
+                    "metal.fmul",
+                    operands={"lhs": ValueRef.operand("lhs"), "rhs": ValueRef.operand("rhs")},
+                    results={"dst": ValueRef.temporary("products")},
+                    result_types={"dst": vector_type},
+                )
+            ]
+            accumulator = ValueRef.operand("init")
+            for lane in range(lanes):
+                product = ValueRef.temporary(f"product{lane}")
+                emits.append(
+                    _emit(
+                        "metal.extractelement",
+                        operands={"vector": ValueRef.temporary("products")},
+                        results={"dst": product},
+                        result_types={"dst": scalar_type},
+                        immediates={"lane": lane},
+                    )
+                )
+                last = lane == lanes - 1
+                next_accumulator = (
+                    ValueRef.result("result") if last else ValueRef.temporary(f"sum{lane}")
+                )
+                emits.append(
+                    _emit(
+                        "metal.fadd",
+                        operands={"lhs": accumulator, "rhs": product},
+                        results={"dst": next_accumulator},
+                        result_types=None if last else {"dst": scalar_type},
+                    )
+                )
+                accumulator = next_accumulator
+            rules.append(
+                DescriptorRule(
+                    source_op=vector.vector_dotf,
+                    descriptor=_descriptor("metal.fadd"),
+                    guards=(
+                        Guard.value_type("lhs", vector_type),
+                        Guard.value_type("rhs", vector_type),
+                        Guard.value_type("init", scalar_type),
+                        Guard.value_type("result", scalar_type),
+                    ),
+                    emit=tuple(emits),
+                )
+            )
+    return tuple(rules)
+
+
+def _dot4_rules() -> tuple[DescriptorRule, ...]:
+    # Four-lane byte dot products accumulate into i32. Operands arrive as
+    # vector<4xi8> lanes or as their packed i32 payload.
+    rules: list[DescriptorRule] = []
+    for kind, key in (("s8s8", "metal.dot4.s8"), ("u8u8", "metal.dot4.u8")):
+        for operand_type in (Vector("i8", lanes=4), _I32):
+            rules.append(
+                _direct(
+                    vector.vector_dot4i,
+                    key,
+                    {"lhs": operand_type, "rhs": operand_type, "acc": _I32, "result": _I32},
+                    operands={"lhs": "lhs", "rhs": "rhs", "accumulator": "acc"},
+                    guards=(Guard.enum_attr_equals("kind", kind),),
+                )
+            )
+    return tuple(rules)
+
+
+# ============================================================================
+# SIMD-group collectives and barriers
+# ============================================================================
+
+_COLLECTIVE_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
+_COLLECTIVE_VALUE_TYPES = (
+    Scalar(_COLLECTIVE_ELEMENTS),
+    Vector(_COLLECTIVE_ELEMENTS, minimum_lanes=2, maximum_lanes=4),
+)
+
+_SHUFFLE_MODES = (
+    ("xor", "metal.simd.shuffle_xor"),
+    ("up", "metal.simd.shuffle_up"),
+    ("down", "metal.simd.shuffle_down"),
+    ("index", "metal.simd.shuffle"),
+)
+
+_SUBGROUP_REDUCTIONS = (
+    ("addi", "sum", _INTEGER_ELEMENTS),
+    ("addf", "sum", _FLOAT_ELEMENTS),
+    ("muli", "product", _INTEGER_ELEMENTS),
+    ("mulf", "product", _FLOAT_ELEMENTS),
+    ("minsi", "min", _INTEGER_ELEMENTS),
+    ("maxsi", "max", _INTEGER_ELEMENTS),
+    ("minui", "umin", _INTEGER_ELEMENTS),
+    ("maxui", "umax", _INTEGER_ELEMENTS),
+    ("minnumf", "min", _FLOAT_ELEMENTS),
+    ("maxnumf", "max", _FLOAT_ELEMENTS),
+    ("andi", "and", _INTEGER_ELEMENTS),
+    ("ori", "or", _INTEGER_ELEMENTS),
+    ("xori", "xor", _INTEGER_ELEMENTS),
+)
+
+
+def _subgroup_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for mode, key in _SHUFFLE_MODES:
+        for value_type in _COLLECTIVE_VALUE_TYPES:
+            rules.append(
+                _direct(
+                    kernel.kernel_subgroup_shuffle,
+                    key,
+                    {"value": value_type, "offset": _I32, "result": value_type},
+                    operands={"value": "value", "lane": "offset"},
+                    guards=(
+                        Guard.enum_attr_equals("mode", mode),
+                        Guard.value_i64_equals_target_subgroup_size("width"),
+                        Guard.value_no_uses("valid"),
+                    ),
+                )
+            )
+    for value_type in _COLLECTIVE_VALUE_TYPES:
+        rules.append(
+            _direct(
+                kernel.kernel_subgroup_broadcast,
+                "metal.simd.broadcast",
+                {"value": value_type, "lane": _I32, "result": value_type},
+                operands={"value": "value", "lane": "lane"},
+            )
+        )
+        rules.append(
+            _direct(
+                kernel.kernel_subgroup_broadcast_first,
+                "metal.simd.broadcast_first",
+                {"value": value_type, "result": value_type},
+                operands={"value": "value"},
+            )
+        )
+    for kind, operation, elements in _SUBGROUP_REDUCTIONS:
+        for value_type in (
+            Scalar(elements),
+            Vector(elements, minimum_lanes=2, maximum_lanes=4),
+        ):
+            rules.append(
+                _direct(
+                    kernel.kernel_subgroup_reduce,
+                    f"metal.simd.{operation}",
+                    {"value": value_type, "result": value_type},
+                    operands={"value": "value"},
+                    guards=(
+                        Guard.enum_attr_equals("kind", kind),
+                        Guard.target_whole_subgroup("cluster_size", "cluster_stride"),
+                    ),
+                )
+            )
+    for kind, elements in (("addi", _INTEGER_ELEMENTS), ("addf", _FLOAT_ELEMENTS)):
+        for mode, operation in (
+            ("exclusive", "prefix_exclusive_sum"),
+            ("inclusive", "prefix_inclusive_sum"),
+        ):
+            rules.append(
+                _direct(
+                    kernel.kernel_subgroup_scan,
+                    f"metal.simd.{operation}",
+                    {"value": Scalar(elements), "result": Scalar(elements)},
+                    operands={"value": "value"},
+                    guards=(
+                        Guard.enum_attr_equals("kind", kind),
+                        Guard.enum_attr_equals("mode", mode),
+                        Guard.enum_attr_equals("direction", "forward"),
+                        Guard.target_whole_subgroup("cluster_size", "cluster_stride"),
+                    ),
+                )
+            )
+    for source_op, key in (
+        (kernel.kernel_subgroup_vote_any, "metal.simd.any"),
+        (kernel.kernel_subgroup_vote_all, "metal.simd.all"),
+    ):
+        rules.append(
+            _direct(
+                source_op,
+                key,
+                {"predicate": _I1, "result": _I1},
+                operands={"value": "predicate"},
+            )
+        )
+    rules.append(
+        _direct(
+            kernel.kernel_subgroup_vote_ballot,
+            "metal.simd.ballot",
+            {"predicate": _I1},
+            operands={"value": "predicate"},
+            result="mask",
+        )
+    )
+    return tuple(rules)
+
+
+# AIR barrier memory flags: 1 device, 2 threadgroup.
+_BARRIER_MEMORY_FLAGS = {
+    "unknown": 3,
+    "global": 1,
+    "workgroup": 2,
+    "private": 0,
+    "constant": 0,
+    "host": 1,
+    "descriptor": 1,
+    "generic": 3,
+}
+
+
+def _barrier_rules() -> tuple[DescriptorRule, ...]:
+    return tuple(
+        DescriptorRule(
+            source_op=kernel.kernel_barrier,
+            descriptor=_descriptor(key),
+            guards=(Guard.enum_attr_equals("scope", scope),),
+            emit=(
+                _emit(
+                    key,
+                    immediates={
+                        "memory_flags": AttrProject.enum_remap(
+                            "memory_space", _BARRIER_MEMORY_FLAGS
+                        )
+                    },
+                ),
+            ),
+        )
+        for scope, key in (
+            ("workgroup", "metal.threadgroup_barrier"),
+            ("subgroup", "metal.simdgroup_barrier"),
+        )
+    )
+
+
+# ============================================================================
+# Atomics
+# ============================================================================
+
+# AIR atomics are relaxed; ordered forms need fences and stay unsupported.
+_ATOMIC_KINDS = (
+    ("addi", "add", ("i32", "i64")),
+    ("addf", "add", ("f32",)),
+    ("subi", "sub", ("i32", "i64")),
+    ("minsi", "min", ("i32", "i64")),
+    ("maxsi", "max", ("i32", "i64")),
+    ("minui", "umin", ("i32", "i64")),
+    ("maxui", "umax", ("i32", "i64")),
+    ("andi", "and", ("i32", "i64")),
+    ("ori", "or", ("i32", "i64")),
+    ("xori", "xor", ("i32", "i64")),
+    ("xchgi", "xchg", ("i32", "i64")),
+    ("xchgf", "xchg", ("f32",)),
+)
+
+
+def _atomic_rmw_rule(
+    source_op: Op,
+    operation_kind: SourceMemoryOperation,
+    space: str,
+    spaces: tuple[str, ...],
+    kind: str,
+    operation: str,
+    element: str,
+) -> DescriptorRule:
+    key = f"metal.atomic.{operation}.{space}"
+    returns = source_op is view.view_atomic_rmw
+    guards = [
+        Guard.enum_attr_equals("kind", kind),
+        Guard.enum_attr_equals("ordering", "relaxed"),
+        Guard.value_type("view", View(element)),
+        Guard.value_type("value", Scalar(element)),
+        Guard.value_memory_space("view", spaces),
+    ]
+    if returns:
+        guards.append(Guard.value_type("result", Scalar(element)))
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor(key),
+        guards=tuple(guards),
+        emit=(
+            _emit(
+                key,
+                operands={
+                    "address": ValueRef.source_memory_address(),
+                    "value": ValueRef.operand("value"),
+                },
+                results={
+                    "dst": ValueRef.result("result") if returns else ValueRef.temporary("old")
+                },
+                result_types=None if returns else {"dst": Scalar(element)},
+                source_memory=_source_memory(operation_kind, space, _BYTE_WIDTH[element], 1),
+                source_memory_address_materializer=_address_materializer(space),
+            ),
+        ),
+    )
+
+
+def _atomic_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for space, spaces in (
+        ("device", _GLOBAL_WRITE_SPACES),
+        ("threadgroup", _WORKGROUP_SPACES),
+    ):
+        for kind, operation, elements in _ATOMIC_KINDS:
+            for element in elements:
+                for source_op, operation_kind in (
+                    (view.view_atomic_rmw, SourceMemoryOperation.ATOMIC_RMW),
+                    (view.view_atomic_reduce, SourceMemoryOperation.ATOMIC_REDUCE),
+                ):
+                    rules.append(
+                        _atomic_rmw_rule(
+                            source_op, operation_kind, space, spaces, kind, operation, element
+                        )
+                    )
+        for element in ("i32", "i64"):
+            key = f"metal.atomic.cmpxchg.{space}"
+            rules.append(
+                DescriptorRule(
+                    source_op=view.view_atomic_cmpxchg,
+                    descriptor=_descriptor(key),
+                    guards=(
+                        Guard.enum_attr_equals("success_ordering", "relaxed"),
+                        Guard.enum_attr_equals("failure_ordering", "relaxed"),
+                        Guard.value_type("view", View(element)),
+                        Guard.value_type("expected", Scalar(element)),
+                        Guard.value_type("replacement", Scalar(element)),
+                        Guard.value_type("old", Scalar(element)),
+                        Guard.value_memory_space("view", spaces),
+                    ),
+                    emit=(
+                        _emit(
+                            key,
+                            operands={
+                                "address": ValueRef.source_memory_address(),
+                                "expected": ValueRef.operand("expected"),
+                                "desired": ValueRef.operand("replacement"),
+                            },
+                            results={"dst": ValueRef.result("old")},
+                            source_memory=_source_memory(
+                                SourceMemoryOperation.ATOMIC_CMPXCHG,
+                                space,
+                                _BYTE_WIDTH[element],
+                                1,
+                            ),
+                            source_memory_address_materializer=_address_materializer(space),
+                        ),
+                    ),
+                )
+            )
+    return tuple(rules)
+
+
+# ============================================================================
+# Fragment
+# ============================================================================
+
+METAL_AIR_CORE_CONTRACT_DIALECT_OPS = {
+    "buffer": ALL_BUFFER_OPS,
+    "index": ALL_INDEX_OPS,
+    "kernel": ALL_KERNEL_OPS,
+    "scalar": ALL_SCALAR_OPS,
+    "scf": ALL_SCF_OPS,
+    "vector": ALL_VECTOR_OPS,
+    "view": ALL_VIEW_OPS,
+}
+
+METAL_AIR_CORE_CONTRACT_FRAGMENT = ContractFragment(
+    name="metal.air.core",
+    descriptor_set=METAL_AIR_CORE_DESCRIPTOR_SET,
+    public_header="loom/target/arch/metal/contracts/air_core.h",
+    cases=(
+        *_constant_rules(),
+        *_arithmetic_rules(),
+        *_index_rules(),
+        *_compare_rules(),
+        *_conversion_rules(),
+        *_vector_lane_rules(),
+        *_memory_rules(),
+        *_builtin_rules(),
+        *_math_rules(),
+        *_vector_reduction_rules(),
+        *_dot_float_rules(),
+        *_dot4_rules(),
+        *_subgroup_rules(),
+        *_barrier_rules(),
+        *_atomic_rules(),
+    ),
+)

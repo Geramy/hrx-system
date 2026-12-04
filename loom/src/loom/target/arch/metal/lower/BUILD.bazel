@@ -1,0 +1,39 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+load(
+    "//loom/build_tools/bazel:build_defs.bzl",
+    "loom_cc_library",
+)
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["layering_check"],
+    licenses = ["notice"],  # Apache 2.0
+)
+
+loom_cc_library(
+    name = "lower",
+    srcs = ["registry.c"],
+    hdrs = ["lower.h"],
+    textual_hdrs = ["//loom/src/loom/target/arch/metal/contracts:tables.inl"],
+    visibility = [
+        "//loom/src/loom/target/arch/metal:__pkg__",
+        "//loom/src/loom/target/emit/metal:__pkg__",
+    ],
+    deps = [
+        "//loom/src/loom/codegen/low:diagnostics",
+        "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/error:error_defs",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops:op_defs",
+        "//loom/src/loom/ops/low",
+        "//loom/src/loom/target/arch/metal/contracts",
+        "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
+        "//loom/src/loom/target/arch/metal/records:target_records",
+        "//runtime/src/iree/base",
+    ],
+)

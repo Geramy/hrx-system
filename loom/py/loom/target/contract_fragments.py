@@ -123,6 +123,13 @@ CONTRACT_FRAGMENT_REGISTRATIONS = (
         aliases=("amdgpu_view",),
     ),
     ContractFragmentRegistration(
+        key="metal.air.core",
+        module_name="loom.target.arch.metal.contracts",
+        symbol_name="METAL_AIR_CORE_CONTRACT_FRAGMENT",
+        dialect_ops_symbol_name="METAL_AIR_CORE_CONTRACT_DIALECT_OPS",
+        aliases=("metal_air_core",),
+    ),
+    ContractFragmentRegistration(
         key="spirv.logical.core",
         module_name="loom.target.arch.spirv.contracts.logical_core",
         symbol_name="SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT",

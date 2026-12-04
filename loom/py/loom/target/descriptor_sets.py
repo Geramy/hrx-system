@@ -53,6 +53,12 @@ DESCRIPTOR_SET_REGISTRATIONS = (
         aliases=("wasm_core_simd128",),
     ),
     DescriptorSetRegistration(
+        key="metal.air.core",
+        module_name="loom.target.arch.metal.descriptors",
+        symbol_name="METAL_AIR_CORE_DESCRIPTOR_SET",
+        aliases=("metal_air_core",),
+    ),
+    DescriptorSetRegistration(
         key="spirv.logical.core",
         module_name="loom.target.arch.spirv.descriptors",
         symbol_name="SPIRV_LOGICAL_CORE_DESCRIPTOR_SET",

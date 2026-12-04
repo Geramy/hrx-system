@@ -1,0 +1,289 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "loom/target/arch/metal/math_policy.h"
+
+#include <stddef.h>
+
+#include "loom/target/arch/metal/records/target_records.h"
+
+// Apple GPUs evaluate f16 and f32 arithmetic natively. The AIR math library
+// provides relaxed-precision (fast) forms of the transcendental functions;
+// those are legal only when the source op grants approximate functions.
+
+#define LOOM_METAL_MATH_CONSTRAINTS(_)                                       \
+  _(TRANSCENDENTAL_AFN, transcendental_afn, "math.transcendental.afn")       \
+  _(ELEMENT_NATIVE_FLOAT, element_native_float, "math.element.native_float") \
+  _(OP_NATIVE_FLOAT, op_native_float, "math.op.native_float")                \
+  _(OP_SUPPORTED, op_supported, "math.op.supported")                         \
+  _(RECIPE_ROUND_AWAY, recipe_round_away, "math.recipe.round_away")          \
+  _(RECIPE_RSQRT_SQRT_DIV, recipe_rsqrt_sqrt_div,                            \
+    "math.recipe.rsqrt_sqrt_div")                                            \
+  _(RECIPE_SQRT_FMA_CORRECTION_F32, recipe_sqrt_fma_correction_f32,          \
+    "math.recipe.sqrt_fma_correction_f32")                                   \
+  _(RECIPE_WIDEN_F32_ROUND, recipe_widen_f32_round,                          \
+    "math.recipe.widen_f32_round")
+
+enum loom_metal_math_constraint_e {
+  LOOM_METAL_MATH_CONSTRAINT_NONE = 0,
+#define LOOM_METAL_MATH_CONSTRAINT_ENUM(name, field, value) \
+  LOOM_METAL_MATH_CONSTRAINT_##name,
+  LOOM_METAL_MATH_CONSTRAINTS(LOOM_METAL_MATH_CONSTRAINT_ENUM)
+#undef LOOM_METAL_MATH_CONSTRAINT_ENUM
+      LOOM_METAL_MATH_CONSTRAINT_COUNT_,
+};
+
+typedef struct loom_metal_math_constraint_strings_t {
+#define LOOM_METAL_MATH_CONSTRAINT_FIELD(name, field, value) \
+  char field[sizeof(value)];
+  LOOM_METAL_MATH_CONSTRAINTS(LOOM_METAL_MATH_CONSTRAINT_FIELD)
+#undef LOOM_METAL_MATH_CONSTRAINT_FIELD
+} loom_metal_math_constraint_strings_t;
+
+static const loom_metal_math_constraint_strings_t kMetalMathConstraintStrings =
+    {
+#define LOOM_METAL_MATH_CONSTRAINT_VALUE(name, field, value) .field = value,
+        LOOM_METAL_MATH_CONSTRAINTS(LOOM_METAL_MATH_CONSTRAINT_VALUE)
+#undef LOOM_METAL_MATH_CONSTRAINT_VALUE
+};
+
+static const loom_string_ref_t
+    kMetalMathConstraints[LOOM_METAL_MATH_CONSTRAINT_COUNT_ - 1] = {
+#define LOOM_METAL_MATH_CONSTRAINT_REF(name, field, value)                      \
+  [LOOM_METAL_MATH_CONSTRAINT_##name - 1] = LOOM_STRING_REF(                    \
+      0, offsetof(loom_metal_math_constraint_strings_t, field),                 \
+      sizeof(value) - 1),
+        LOOM_METAL_MATH_CONSTRAINTS(LOOM_METAL_MATH_CONSTRAINT_REF)
+#undef LOOM_METAL_MATH_CONSTRAINT_REF
+};
+
+#undef LOOM_METAL_MATH_CONSTRAINTS
+
+#define LOOM_METAL_NATIVE_FLOAT_TYPES \
+  (LOOM_SCALAR_TYPE_SET_F16 | LOOM_SCALAR_TYPE_SET_F32)
+
+enum loom_metal_math_evaluation_e {
+  LOOM_METAL_MATH_EVALUATION_NONE = 0,
+  LOOM_METAL_MATH_EVALUATION_WIDENED_F32 = 1,
+};
+
+static const loom_target_math_evaluation_t kMetalMathEvaluations[] = {
+    [LOOM_METAL_MATH_EVALUATION_WIDENED_F32 - 1] =
+        {
+            .kind = LOOM_TARGET_MATH_EVALUATION_WIDENED,
+            .accumulator_element_type = LOOM_SCALAR_TYPE_F32,
+        },
+};
+
+// Native operation, no fastmath requirement.
+#define LOOM_METAL_MATH_NATIVE_RULE(recipe_, constraint_)                  \
+  LOOM_TARGET_MATH_POLICY_DIRECT_RULE(                                     \
+      LOOM_METAL_NATIVE_FLOAT_TYPES, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE, recipe_,                        \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
+      LOOM_METAL_MATH_EVALUATION_NONE, constraint_,                        \
+      LOOM_METAL_MATH_CONSTRAINT_NONE)
+
+// Native relaxed-precision AIR library function; requires afn.
+#define LOOM_METAL_MATH_FAST_RULE(op_)                                     \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(       \
+      LOOM_METAL_NATIVE_FLOAT_TYPES, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN, LOOM_TARGET_MATH_RECIPE_UNKNOWN, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
+      LOOM_METAL_MATH_EVALUATION_NONE,                                     \
+      LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,                          \
+      LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN)
+
+// Native relaxed-precision root; without afn the query falls through to the
+// exact recipes in the operation span instead of rejecting.
+#define LOOM_METAL_MATH_FAST_ROOT_RULE(op_)                                \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(       \
+      LOOM_METAL_NATIVE_FLOAT_TYPES, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN, LOOM_TARGET_MATH_RECIPE_UNKNOWN, \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                 \
+      LOOM_METAL_MATH_EVALUATION_NONE,                                     \
+      LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,                          \
+      LOOM_METAL_MATH_CONSTRAINT_NONE)
+
+static const loom_target_math_policy_direct_rule_t
+    kMetalMathDirectRules[LOOM_TARGET_MATH_OP_COUNT] = {
+        [LOOM_TARGET_MATH_OP_ADDF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_SUBF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_MULF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_DIVF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_CEILF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_FLOORF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_ROUNDEVENF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_TRUNCF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        [LOOM_TARGET_MATH_OP_ROUNDF] = LOOM_METAL_MATH_NATIVE_RULE(
+            LOOM_TARGET_MATH_RECIPE_ROUND_AWAY,
+            LOOM_METAL_MATH_CONSTRAINT_RECIPE_ROUND_AWAY),
+        LOOM_METAL_MATH_FAST_RULE(EXPF),
+        LOOM_METAL_MATH_FAST_RULE(EXP2F),
+        LOOM_METAL_MATH_FAST_RULE(LOGF),
+        LOOM_METAL_MATH_FAST_RULE(LOG2F),
+        LOOM_METAL_MATH_FAST_RULE(SINF),
+        LOOM_METAL_MATH_FAST_RULE(COSF),
+        LOOM_METAL_MATH_FAST_RULE(TANF),
+        LOOM_METAL_MATH_FAST_RULE(TANHF),
+        LOOM_METAL_MATH_FAST_RULE(POWF),
+        LOOM_METAL_MATH_FAST_ROOT_RULE(SQRTF),
+        LOOM_METAL_MATH_FAST_ROOT_RULE(RSQRTF),
+};
+
+#undef LOOM_METAL_MATH_FAST_RULE
+#undef LOOM_METAL_MATH_FAST_ROOT_RULE
+#undef LOOM_METAL_MATH_NATIVE_RULE
+
+#define LOOM_METAL_MATH_MATCH(element_types_, flags_)       \
+  {                                                         \
+      .element_types = (element_types_),                    \
+      .lane_domains = LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL, \
+      .shape = LOOM_TARGET_MATH_POLICY_SHAPE_ANY,           \
+      .required_fastmath_flags = (flags_),                  \
+  }
+
+enum loom_metal_math_rule_e {
+  // bf16 arithmetic widens to f32 and rounds back.
+  LOOM_METAL_MATH_RULE_WIDEN_BF16 = 0,
+  // Strict f32 square root through the shared exact-fma correction recipe.
+  LOOM_METAL_MATH_RULE_SQRT_EXACT_F32,
+  // Strict f32 reciprocal square root as correctly rounded sqrt then divide.
+  LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32,
+  LOOM_METAL_MATH_RULE_COUNT_,
+};
+
+static const loom_target_math_policy_rule_t
+    kMetalMathRules[LOOM_METAL_MATH_RULE_COUNT_] = {
+        [LOOM_METAL_MATH_RULE_WIDEN_BF16] =
+            {
+                .match = LOOM_METAL_MATH_MATCH(
+                    LOOM_SCALAR_TYPE_SET_BF16,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
+                .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
+                .decision_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_RECIPE_WIDEN_F32_ROUND,
+            },
+        [LOOM_METAL_MATH_RULE_SQRT_EXACT_F32] =
+            {
+                .match = LOOM_METAL_MATH_MATCH(
+                    LOOM_SCALAR_TYPE_SET_F32,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
+                .recipe = LOOM_TARGET_MATH_RECIPE_SQRT_FMA_CORRECTION_F32,
+                .recipe_fastmath_flags = LOOM_TARGET_MATH_FASTMATH_FLAG_AFN,
+                .decision_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_RECIPE_SQRT_FMA_CORRECTION_F32,
+            },
+        [LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32] =
+            {
+                .match = LOOM_METAL_MATH_MATCH(
+                    LOOM_SCALAR_TYPE_SET_F32,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
+                .recipe = LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV,
+                .decision_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_RECIPE_RSQRT_SQRT_DIV,
+            },
+};
+
+#undef LOOM_METAL_MATH_MATCH
+
+#define LOOM_METAL_MATH_SPAN(start_, count_, fallback_) \
+  {                                                     \
+      .rule_start = (start_),                           \
+      .rule_count = (count_),                           \
+      .fallback_constraint = (fallback_),               \
+  }
+
+#define LOOM_METAL_MATH_WIDEN_SPAN                          \
+  LOOM_METAL_MATH_SPAN(LOOM_METAL_MATH_RULE_WIDEN_BF16, 1, \
+                       LOOM_METAL_MATH_CONSTRAINT_ELEMENT_NATIVE_FLOAT)
+
+#define LOOM_METAL_MATH_AFN_SPAN \
+  LOOM_METAL_MATH_SPAN(0, 0, LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN)
+
+static const loom_target_math_policy_rule_span_t
+    kMetalMathOperationSpans[LOOM_TARGET_MATH_OP_COUNT] = {
+        [LOOM_TARGET_MATH_OP_ADDF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_SUBF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_MULF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_DIVF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_CEILF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_FLOORF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_ROUNDEVENF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_ROUNDF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_TRUNCF] = LOOM_METAL_MATH_WIDEN_SPAN,
+        [LOOM_TARGET_MATH_OP_EXPF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_EXP2F] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_LOGF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG2F] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_SINF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_COSF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_TANF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_TANHF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_POWF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_SQRTF] = LOOM_METAL_MATH_SPAN(
+            LOOM_METAL_MATH_RULE_SQRT_EXACT_F32, 1,
+            LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN),
+        [LOOM_TARGET_MATH_OP_RSQRTF] = LOOM_METAL_MATH_SPAN(
+            LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32, 1,
+            LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN),
+};
+
+#undef LOOM_METAL_MATH_WIDEN_SPAN
+#undef LOOM_METAL_MATH_AFN_SPAN
+#undef LOOM_METAL_MATH_SPAN
+#undef LOOM_METAL_NATIVE_FLOAT_TYPES
+
+static const loom_target_math_policy_table_t kMetalMathPolicyTable = {
+    .operation_spans = kMetalMathOperationSpans,
+    .rules = kMetalMathRules,
+    .evaluations = kMetalMathEvaluations,
+    .default_constraint = LOOM_METAL_MATH_CONSTRAINT_OP_SUPPORTED,
+    .constraints = kMetalMathConstraints,
+    .constraint_strings =
+        {
+            .data = {(const char*)&kMetalMathConstraintStrings},
+            .data_length = {sizeof(kMetalMathConstraintStrings)},
+        },
+};
+
+static const loom_target_math_policy_t kMetalMathPolicy = {
+    .name = IREE_SVL("metal-math"),
+    .direct_rules = kMetalMathDirectRules,
+    .table = &kMetalMathPolicyTable,
+};
+
+static const loom_target_math_policy_registry_entry_t
+    kMetalMathPolicyEntries[] = {
+        {/*.contract_set_stable_id=*/LOOM_METAL_AIR_CORE_STABLE_ID,
+         /*.policy=*/&kMetalMathPolicy},
+};
+
+void loom_metal_math_policy_registry_initialize(
+    loom_target_math_policy_registry_t* out_registry) {
+  loom_target_math_policy_registry_initialize_from_entries(
+      kMetalMathPolicyEntries, IREE_ARRAYSIZE(kMetalMathPolicyEntries),
+      out_registry);
+}

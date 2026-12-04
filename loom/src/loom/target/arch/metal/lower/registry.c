@@ -1,0 +1,179 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "loom/error/error_catalog.h"
+#include "loom/ir/module.h"
+#include "loom/target/arch/metal/contracts/air_core.h"
+#include "loom/target/arch/metal/contracts/air_core_lower_rules.h"
+#include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/target/arch/metal/lower/lower.h"
+#include "loom/target/arch/metal/records/target_records.h"
+
+// Metal vector types have one to four lanes; wider source vectors are split
+// into native packets by the shared vector legalization.
+#define LOOM_METAL_MAX_VECTOR_LANES 4
+
+static bool loom_metal_scalar_type_is_value(loom_scalar_type_t scalar_type) {
+  switch (scalar_type) {
+    case LOOM_SCALAR_TYPE_I1:
+    case LOOM_SCALAR_TYPE_I8:
+    case LOOM_SCALAR_TYPE_I16:
+    case LOOM_SCALAR_TYPE_I32:
+    case LOOM_SCALAR_TYPE_I64:
+    case LOOM_SCALAR_TYPE_INDEX:
+    case LOOM_SCALAR_TYPE_OFFSET:
+    case LOOM_SCALAR_TYPE_F16:
+    case LOOM_SCALAR_TYPE_BF16:
+    case LOOM_SCALAR_TYPE_F32:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool loom_metal_source_type_is_value(loom_type_t source_type) {
+  if (loom_type_is_scalar(source_type)) {
+    return loom_metal_scalar_type_is_value(
+        loom_type_element_type(source_type));
+  }
+  if (!loom_type_is_vector(source_type) ||
+      !loom_type_is_all_static(source_type)) {
+    return false;
+  }
+  uint64_t lane_count = 0;
+  if (!loom_type_static_element_count(source_type, &lane_count) ||
+      lane_count == 0 || lane_count > LOOM_METAL_MAX_VECTOR_LANES) {
+    return false;
+  }
+  return loom_metal_scalar_type_is_value(loom_type_element_type(source_type));
+}
+
+static bool loom_metal_source_vector_carrier_supported(
+    void* user_data, const loom_target_facts_t* target_facts,
+    const loom_module_t* module, const loom_value_fact_table_t* fact_table,
+    loom_value_id_t value_id, loom_type_t source_type) {
+  (void)user_data;
+  (void)target_facts;
+  (void)module;
+  (void)fact_table;
+  (void)value_id;
+  return loom_metal_source_type_is_value(source_type);
+}
+
+static iree_status_t loom_metal_map_type(void* user_data,
+                                         loom_low_lower_context_t* context,
+                                         const loom_op_t* source_op,
+                                         loom_type_t source_type,
+                                         loom_type_t* out_low_type) {
+  (void)user_data;
+  (void)source_op;
+  if (loom_type_is_buffer(source_type) || loom_type_is_view(source_type)) {
+    return loom_low_lower_make_register_type(
+        context, METAL_AIR_CORE_REG_CLASS_ID_PTR_DEVICE, 1, out_low_type);
+  }
+  if (loom_metal_source_type_is_value(source_type)) {
+    return loom_low_lower_make_register_type(
+        context, METAL_AIR_CORE_REG_CLASS_ID_VALUE, 1, out_low_type);
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_metal_map_argument(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_function_op, uint16_t source_argument_index,
+    loom_value_id_t source_argument_id,
+    loom_low_lower_abi_argument_t* out_argument) {
+  (void)source_argument_index;
+  const loom_type_t source_type = loom_module_value_type(
+      loom_low_lower_context_module(context), source_argument_id);
+  *out_argument = (loom_low_lower_abi_argument_t){
+      .kind = LOOM_LOW_LOWER_ABI_ARGUMENT_DIRECT,
+      .abi_type = loom_type_none(),
+      .body_type = loom_type_none(),
+  };
+  return loom_metal_map_type(user_data, context, source_function_op,
+                             source_type, &out_argument->abi_type);
+}
+
+#include "loom/target/arch/metal/contracts/tables.inl"
+
+static const uint16_t kMetalVectorPacketBitCounts[] = {
+    256u, 128u, 64u, 32u, 16u, 8u,
+};
+static const uint16_t kMetalVectorPacketLaneCounts[] = {4u, 3u, 2u, 1u};
+static const loom_target_vector_packet_lane_limit_t
+    kMetalVectorPacketStructuralLaneLimits[] = {
+        {LOOM_SCALAR_TYPE_I1, 4u},  {LOOM_SCALAR_TYPE_I8, 4u},
+        {LOOM_SCALAR_TYPE_I16, 4u}, {LOOM_SCALAR_TYPE_I32, 4u},
+        {LOOM_SCALAR_TYPE_I64, 4u}, {LOOM_SCALAR_TYPE_F16, 4u},
+        {LOOM_SCALAR_TYPE_BF16, 4u}, {LOOM_SCALAR_TYPE_F32, 4u},
+};
+static_assert(IREE_ARRAYSIZE(kMetalVectorPacketLaneCounts) <=
+                  LOOM_TARGET_VECTOR_PACKET_LANE_COUNT_LIMIT,
+              "packet lane candidates exceed the shared planner capacity");
+
+static const loom_target_vector_packet_policy_t kMetalVectorPacketPolicy = {
+    .native_bit_counts = kMetalVectorPacketBitCounts,
+    .native_lane_counts = kMetalVectorPacketLaneCounts,
+    .index_bit_count = 32u,
+    .offset_bit_count = 64u,
+    .flags = LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_DYNAMIC_WINDOW_REPLAY |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_MEMORY_ROOT_COMPONENTS |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_DYNAMIC_SNAPSHOT_SELECTION |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_BOUNDARY_PROJECTION |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_NO_PRIVATE_STAGING |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_REPLAY_REQUIRES_CONTRACT,
+    .structural_lane_limits = kMetalVectorPacketStructuralLaneLimits,
+    .maximum_unpacketized_bit_count = 256u,
+    .maximum_component_expansion_op_count = 128u,
+    .native_bit_count_count = IREE_ARRAYSIZE(kMetalVectorPacketBitCounts),
+    .native_lane_count_count = IREE_ARRAYSIZE(kMetalVectorPacketLaneCounts),
+    .structural_lane_limit_count =
+        IREE_ARRAYSIZE(kMetalVectorPacketStructuralLaneLimits),
+};
+
+static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
+    .bulk_memory_policy = {.memory_spaces =
+                               (1u << LOOM_VALUE_FACT_MEMORY_SPACE_UNKNOWN) |
+                               (1u << LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL) |
+                               (1u << LOOM_VALUE_FACT_MEMORY_SPACE_GENERIC),
+                           .scalar_byte_widths = 1 | 2 | 4 | 8,
+                           .vector_byte_widths = 16,
+                           .scalar_alignment = 1,
+                           .vector_alignment = 4},
+    .name = IREE_SVL("metal-lower"),
+    .error_catalog = &loom_error_catalog_core,
+    .vector_packet_policy = &kMetalVectorPacketPolicy,
+    .map_type = {.fn = loom_metal_map_type, .user_data = NULL},
+    .map_argument = {.fn = loom_metal_map_argument, .user_data = NULL},
+    .source_vector_carrier_supported =
+        {
+            .fn = loom_metal_source_vector_carrier_supported,
+            .user_data = NULL,
+        },
+    .source_function_vector_carrier_supported =
+        {
+            .fn = loom_metal_source_vector_carrier_supported,
+            .user_data = NULL,
+        },
+    .contract = LOOM_METAL_CONTRACT,
+};
+
+const loom_low_lower_policy_t* loom_metal_low_lower_policy(void) {
+  return &kMetalLowLowerPolicy;
+}
+
+void loom_metal_low_lower_policy_registry_initialize(
+    loom_low_lower_policy_registry_t* out_registry) {
+  static const loom_low_lower_policy_registry_entry_t kEntries[] = {
+      {
+          .contract_set_stable_id = LOOM_METAL_AIR_CORE_STABLE_ID,
+          .policy = &kMetalLowLowerPolicy,
+      },
+  };
+  loom_low_lower_policy_registry_initialize_from_entries(
+      kEntries, IREE_ARRAYSIZE(kEntries), out_registry);
+}

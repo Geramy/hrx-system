@@ -7,6 +7,7 @@
 load(
     "//loom/build_tools/bazel:build_defs.bzl",
     "loom_cc_library",
+    "loom_cc_test",
     "loom_config_compatible_with",
 )
 
@@ -65,5 +66,67 @@ loom_cc_library(
     deps = [
         ":source_emitter",
         "//loom/src/loom/target:provider",
+    ],
+)
+
+#===------------------------------------------------------------------------===#
+# Native AIR / metallib emission
+#===------------------------------------------------------------------------===#
+
+_METALLIB_COMPATIBLE_WITH = loom_config_compatible_with([
+    "//loom/config/emit:metal_metallib",
+])
+
+loom_cc_library(
+    name = "bitstream_writer",
+    srcs = ["bitstream_writer.c"],
+    hdrs = ["bitstream_writer.h"],
+    deps = ["//runtime/src/iree/base"],
+)
+
+loom_cc_test(
+    name = "bitstream_writer_test",
+    srcs = ["bitstream_writer_test.cc"],
+    deps = [
+        ":bitstream_writer",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
+    name = "metallib_compiler",
+    srcs = ["metallib_compiler.c"],
+    hdrs = ["metallib_compiler.h"],
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+    visibility = ["//loom/src/loom/target/configured:__pkg__"],
+    deps = [
+        "//loom/src/loom/target:artifact_diagnostics",
+        "//loom/src/loom/target:provider",
+        "//loom/src/loom/target/arch/metal:provider",
+        "//loom/src/loom/target/arch/metal/ops",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_library(
+    name = "metallib",
+    srcs = ["metallib.c"],
+    hdrs = ["metallib.h"],
+    deps = [
+        "//loom/src/loom/util:digest",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_test(
+    name = "metallib_test",
+    srcs = ["metallib_test.cc"],
+    deps = [
+        ":metallib",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
     ],
 )
