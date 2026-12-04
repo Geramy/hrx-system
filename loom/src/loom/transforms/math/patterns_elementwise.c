@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <math.h>
 #include <string.h>
 
 #include "loom/ir/float_facts.h"
@@ -239,6 +240,167 @@ static iree_status_t loom_math_legalize_build_clampf(
   (void)builder;
   return loom_math_evaluation_build_clamp(source, value, lower, upper,
                                           out_value);
+}
+
+static iree_status_t loom_math_legalize_build_cmpf(
+    loom_builder_t* builder, loom_math_legalize_source_t* source,
+    const loom_math_legalize_value_t* lhs,
+    const loom_math_legalize_value_t* rhs, loom_value_id_t* out_value);
+static iree_status_t loom_math_legalize_build_select(
+    loom_builder_t* builder, loom_math_legalize_source_t* source,
+    loom_value_id_t condition, const loom_math_legalize_value_t* true_value,
+    const loom_math_legalize_value_t* false_value,
+    loom_math_legalize_value_t* out_value);
+
+// Correctly rounded f32 square root from exact fused multiply-add. One
+// Goldschmidt step and one residual correction bring an approximate
+// reciprocal-root seed within one ulp; Tuckerman's test then selects among the
+// candidate g and its neighbors by comparing the exact residual x - g*g with g
+// times the gaps to those neighbors. Square roots of binary32 values are never
+// midpoints, so the comparisons need no tie rule.
+//
+// Inputs below 2^-96 (including subnormals) are scaled by 2^64 with an exact
+// fma and the result unscales exactly by 2^-32. Scaled operands are at least
+// 2^-85, so the products g*gap stay normal on targets whose compares flush
+// subnormals; a subnormal residual is compared against a normal bound, so
+// flushing it cannot change the outcome. Lanes are classified in the IEEE bit
+// domain for the same reason.
+static iree_status_t loom_math_legalize_build_sqrt_fma_correction(
+    loom_builder_t* builder, loom_math_legalize_source_t* source,
+    loom_math_legalize_value_t* out_value) {
+  loom_math_legalize_value_t zero = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t one = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t minus_one = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t half = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t minus_half = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t scale_up = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t scale_down = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t nan = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, 0.0, &zero));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, 1.0, &one));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, -1.0, &minus_one));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, 0.5, &half));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, -0.5, &minus_half));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, 0x1p64, &scale_up));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, 0x1p-32, &scale_down));
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_constant(builder, source, NAN, &nan));
+
+  loom_math_legalize_value_t* x = &source->input;
+  // Positive finite nonzero lanes take the computed root.
+  loom_value_id_t positive_finite = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_bit_interval_condition(
+      source, x, UINT32_C(0x00000001), UINT32_C(0x7F7FFFFE), &positive_finite));
+  loom_value_id_t unscaled = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_bit_interval_condition(
+      source, x, UINT32_C(0x0F800000), UINT32_C(0x6FFFFFFF), &unscaled));
+  loom_math_legalize_value_t input_scale = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t output_scale =
+      loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_select(
+      builder, source, unscaled, &one, &scale_up, &input_scale));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_select(
+      builder, source, unscaled, &one, &scale_down, &output_scale));
+  loom_math_legalize_value_t scaled = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, x, &input_scale, &zero, &scaled));
+
+  // Goldschmidt: root ~ x*y and half_reciprocal ~ y/2 for y ~ 1/sqrt(x).
+  loom_math_legalize_value_t estimate = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_unary(
+      builder, source, LOOM_MATH_EVALUATION_UNARY_RSQRTF, &scaled, &estimate));
+  loom_math_legalize_value_t root = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t half_reciprocal =
+      loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t minus_half_reciprocal =
+      loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t error = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &scaled, &estimate, &zero, &root));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &estimate, &half, &zero, &half_reciprocal));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &estimate, &minus_half, &zero, &minus_half_reciprocal));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &root, &minus_half_reciprocal, &half, &error));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(builder, source, &root,
+                                                        &error, &root, &root));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &half_reciprocal, &error, &half_reciprocal,
+      &half_reciprocal));
+  loom_math_legalize_value_t negated = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t residual = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &root, &minus_one, &zero, &negated));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &negated, &root, &scaled, &residual));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &residual, &half_reciprocal, &root, &root));
+
+  // Tuckerman rounding test against both neighbors.
+  loom_math_legalize_value_t above = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t below = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_bit_offset(source, &root, 1, &above));
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_bit_offset(source, &root, -1, &below));
+  loom_math_legalize_value_t gap_above = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t gap_below = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_binary(
+      builder, source, LOOM_MATH_EVALUATION_BINARY_SUBF, &above, &root,
+      &gap_above));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_binary(
+      builder, source, LOOM_MATH_EVALUATION_BINARY_SUBF, &root, &below,
+      &gap_below));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &root, &minus_one, &zero, &negated));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &negated, &root, &scaled, &residual));
+  // x > (g + gap_above/2)^2 exactly when residual > g*gap_above, and
+  // x < (g - gap_below/2)^2 exactly when residual <= -(g*gap_below): the
+  // residual and both products are multiples of gap_below^2/4 or larger.
+  loom_math_legalize_value_t upper_bound = loom_math_evaluation_value_invalid();
+  loom_math_legalize_value_t lower_bound = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &root, &gap_above, &zero, &upper_bound));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &negated, &gap_below, &zero, &lower_bound));
+  loom_value_id_t not_above = LOOM_VALUE_ID_INVALID;
+  loom_value_id_t is_below = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_cmpf(
+      builder, source, &upper_bound, &residual, &not_above));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_cmpf(
+      builder, source, &lower_bound, &residual, &is_below));
+  loom_math_legalize_value_t rounded = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_select(
+      builder, source, not_above, &root, &above, &rounded));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_select(
+      builder, source, is_below, &below, &rounded, &rounded));
+  loom_math_legalize_value_t result = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_ternary(
+      builder, source, &rounded, &output_scale, &zero, &result));
+
+  // +0, -0 and +inf are their own roots; negative lanes and NaN yield NaN.
+  loom_value_id_t nonnegative = LOOM_VALUE_ID_INVALID;
+  loom_value_id_t negative_zero = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_bit_interval_condition(
+      source, x, UINT32_C(0x00000000), UINT32_C(0x7F800000), &nonnegative));
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_bit_interval_condition(
+      source, x, UINT32_C(0x80000000), UINT32_C(0x00000000), &negative_zero));
+  loom_math_legalize_value_t special = loom_math_evaluation_value_invalid();
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_select(
+      builder, source, negative_zero, x, &nan, &special));
+  IREE_RETURN_IF_ERROR(loom_math_legalize_build_select(
+      builder, source, nonnegative, x, &special, &special));
+  return loom_math_legalize_build_select(builder, source, positive_finite,
+                                         &result, &special, out_value);
 }
 
 static iree_status_t loom_math_legalize_build_erf_rational(
@@ -993,6 +1155,9 @@ static iree_status_t loom_math_legalize_build_evaluated_recipe(
     case LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV:
       return loom_math_legalize_build_rsqrt_sqrt_div(&rewriter->builder, source,
                                                      out_value);
+    case LOOM_TARGET_MATH_RECIPE_SQRT_FMA_CORRECTION_F32:
+      return loom_math_legalize_build_sqrt_fma_correction(&rewriter->builder,
+                                                          source, out_value);
     case LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_ONE:
       return loom_math_legalize_build_rsqrt_newton(&rewriter->builder, source,
                                                    1, out_value);
@@ -1077,6 +1242,7 @@ static bool loom_math_legalize_elementwise_recipe_is_supported(
     case LOOM_TARGET_MATH_RECIPE_GELU_ERF_F32:
     case LOOM_TARGET_MATH_RECIPE_GELU_LOGISTIC_F32:
     case LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV:
+    case LOOM_TARGET_MATH_RECIPE_SQRT_FMA_CORRECTION_F32:
     case LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_ONE:
     case LOOM_TARGET_MATH_RECIPE_RSQRT_NEWTON_TWO:
     case LOOM_TARGET_MATH_RECIPE_APPROXIMATE_EXP2_F32:

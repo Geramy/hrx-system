@@ -281,6 +281,7 @@ loom_cc_library(
     srcs = ["math_policy.c"],
     hdrs = ["math_policy.h"],
     deps = [
+        ":features",
         "//loom/src/loom/target:math_policy",
         "//runtime/src/iree/base",
     ],
@@ -290,6 +291,7 @@ loom_cc_test(
     name = "math_policy_test",
     srcs = ["math_policy_test.cc"],
     deps = [
+        ":features",
         ":math_policy",
         "//loom/src/loom/ir",
         "//loom/src/loom/target:math_policy",

@@ -441,7 +441,9 @@ bool loom_target_math_policy_prefers_fma(
   _(APPROXIMATE_LOGARITHM, recipe_approximate_logarithm,                       \
     "approximate-logarithm")                                                   \
   _(APPROXIMATE_EXPONENTIAL, recipe_approximate_exponential,                   \
-    "approximate-exponential")
+    "approximate-exponential")                                                 \
+  _(SQRT_FMA_CORRECTION_F32, recipe_sqrt_fma_correction_f32,                   \
+    "sqrt-fma-correction-f32")
 
 typedef struct loom_target_math_name_strings_t {
 #define LOOM_TARGET_MATH_NAME_FIELD(name, field, value) \

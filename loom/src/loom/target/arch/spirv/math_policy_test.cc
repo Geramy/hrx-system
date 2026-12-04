@@ -8,6 +8,7 @@
 
 #include "iree/testing/gtest.h"
 #include "loom/ir/types.h"
+#include "loom/target/arch/spirv/features.h"
 #include "loom/target/math_policy.h"
 #include "loom/target/types.h"
 
@@ -304,6 +305,90 @@ TEST(MathPolicyTest, ExponentialFamily) {
                             : LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
             }
             EXPECT_EQ(decision.recipe_fastmath_flags, 0);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Strict f32 roots are realized exactly only where the target claims
+// correctly rounded f32 fma with preserved subnormals; every other strict root
+// requires AFN, and AFN roots stay native.
+TEST(MathPolicyTest, RootFamily) {
+  loom_target_math_policy_registry_t registry = {};
+  loom_spirv_math_policy_registry_initialize(&registry);
+  ASSERT_GT(registry.entry_count, 0);
+  const uint64_t exact_fma =
+      LOOM_SPIRV_FEATURE_FMA_FLOAT32 | LOOM_SPIRV_FEATURE_FLOAT32_ROUNDING_RTE |
+      LOOM_SPIRV_FEATURE_FLOAT32_DENORM_PRESERVE |
+      LOOM_SPIRV_FEATURE_FLOAT32_SIGNED_ZERO_INF_NAN_PRESERVE |
+      LOOM_SPIRV_FEATURE_FLOAT_CONTROLS2;
+  const uint64_t feature_sets[] = {
+      0,
+      exact_fma & ~LOOM_SPIRV_FEATURE_FLOAT32_DENORM_PRESERVE,
+      exact_fma & ~LOOM_SPIRV_FEATURE_FMA_FLOAT32,
+      exact_fma,
+  };
+  for (iree_host_size_t i = 0; i < registry.entry_count; ++i) {
+    const auto& entry = registry.entries[i];
+    SCOPED_TRACE(entry.contract_set_stable_id);
+    for (uint64_t features : feature_sets) {
+      SCOPED_TRACE(features);
+      const loom_target_config_t config = {.contract_feature_bits = features};
+      const loom_target_bundle_t bundle = {.config = &config};
+      for (auto operation :
+           {LOOM_TARGET_MATH_OP_SQRTF, LOOM_TARGET_MATH_OP_RSQRTF}) {
+        SCOPED_TRACE(operation);
+        for (auto element : {LOOM_SCALAR_TYPE_F8E4M3, LOOM_SCALAR_TYPE_F16,
+                             LOOM_SCALAR_TYPE_BF16, LOOM_SCALAR_TYPE_F32,
+                             LOOM_SCALAR_TYPE_F64}) {
+          SCOPED_TRACE(element);
+          for (int lanes : {0, 1, 4, 65}) {
+            SCOPED_TRACE(lanes);
+            for (auto flags : {LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,
+                               LOOM_TARGET_MATH_FASTMATH_FLAG_AFN,
+                               LOOM_TARGET_MATH_FASTMATH_FLAG_FAST}) {
+              SCOPED_TRACE(flags);
+              const loom_target_math_query_t query = {
+                  .target_bundle = &bundle,
+                  .math_op = static_cast<loom_target_math_op_t>(operation),
+                  .lane_domain = lanes ? LOOM_TARGET_MATH_LANE_DOMAIN_VECTOR
+                                       : LOOM_TARGET_MATH_LANE_DOMAIN_SCALAR,
+                  .value_type = lanes ? loom_type_shaped_1d(
+                                            LOOM_TYPE_VECTOR, element,
+                                            loom_dim_pack_static(lanes), 0)
+                                      : loom_type_scalar(element),
+                  .element_type = static_cast<loom_scalar_type_t>(element),
+                  .fastmath_flags =
+                      static_cast<loom_target_math_fastmath_flags_t>(flags),
+              };
+              loom_target_math_policy_decision_t decision = {};
+              loom_target_math_policy_query(entry.policy, &query, &decision);
+              const bool native = element == LOOM_SCALAR_TYPE_F16 ||
+                                  element == LOOM_SCALAR_TYPE_F32 ||
+                                  element == LOOM_SCALAR_TYPE_F64;
+              if (native && (flags & LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)) {
+                EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+              } else if (element == LOOM_SCALAR_TYPE_F32 &&
+                         features == exact_fma) {
+                EXPECT_EQ(decision.action,
+                          LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+                if (operation == LOOM_TARGET_MATH_OP_SQRTF) {
+                  EXPECT_EQ(decision.recipe,
+                            LOOM_TARGET_MATH_RECIPE_SQRT_FMA_CORRECTION_F32);
+                  EXPECT_EQ(decision.recipe_fastmath_flags,
+                            LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+                } else {
+                  EXPECT_EQ(decision.recipe,
+                            LOOM_TARGET_MATH_RECIPE_RSQRT_SQRT_DIV);
+                  EXPECT_EQ(decision.recipe_fastmath_flags, 0);
+                }
+              } else {
+                EXPECT_EQ(decision.action,
+                          LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+              }
+            }
           }
         }
       }

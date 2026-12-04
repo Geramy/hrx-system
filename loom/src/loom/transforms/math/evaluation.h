@@ -175,6 +175,21 @@ iree_status_t loom_math_evaluation_build_positive_normal_finite_condition(
     loom_math_evaluation_t* evaluation,
     const loom_math_evaluation_value_t* input, loom_value_id_t* out_condition);
 
+// Classifies lanes whose IEEE encoding, read as an unsigned integer, lies in
+// [minimum_bits, minimum_bits + span]. Bit-domain classification observes
+// subnormal encodings on targets whose floating-point compares flush them.
+iree_status_t loom_math_evaluation_build_bit_interval_condition(
+    loom_math_evaluation_t* evaluation,
+    const loom_math_evaluation_value_t* input, uint64_t minimum_bits,
+    uint64_t span, loom_value_id_t* out_condition);
+
+// Adds |delta| to each lane's IEEE encoding. For positive finite lanes, +1 and
+// -1 select the adjacent representable values.
+iree_status_t loom_math_evaluation_build_bit_offset(
+    loom_math_evaluation_t* evaluation,
+    const loom_math_evaluation_value_t* input, int64_t delta,
+    loom_math_evaluation_value_t* out_value);
+
 // Selects between two values using a scalar or lane-wise condition.
 iree_status_t loom_math_evaluation_build_select(
     loom_math_evaluation_t* evaluation, loom_value_id_t condition,
