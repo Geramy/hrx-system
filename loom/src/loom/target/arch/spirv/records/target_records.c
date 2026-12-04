@@ -227,7 +227,9 @@ static const loom_target_snapshot_t kSpirvMetalSnapshot = {
 // with contraction off rounds f32 to nearest even and preserves signed zeros,
 // infinities and NaNs. The GPU flushes f32 subnormal inputs and results in
 // arithmetic, compares and fmin/fmax; the Metal emitter realizes every row that
-// requires FLOAT32_DENORM_PRESERVE with exact bit-level helpers instead.
+// requires FLOAT32_DENORM_PRESERVE with exact bit-level helpers instead. Half
+// arithmetic, compares and conversions keep subnormals and round to nearest
+// even natively.
 static const loom_target_config_t kSpirvMetalConfig = {
     .name = IREE_SVL("spirv.logical.core.metal"),
     .schedule_model_stable_id =
@@ -259,6 +261,10 @@ static const loom_target_config_t kSpirvMetalConfig = {
         LOOM_SPIRV_FEATURE_FMA_FLOAT16 | LOOM_SPIRV_FEATURE_FMA_FLOAT32 |
         LOOM_SPIRV_FEATURE_FLOAT32_ROUNDING_RTE |
         LOOM_SPIRV_FEATURE_FLOAT32_DENORM_PRESERVE |
+        LOOM_SPIRV_FEATURE_FLOAT16_ROUNDING_RTE |
+        LOOM_SPIRV_FEATURE_FLOAT16_DENORM_PRESERVE |
+        LOOM_SPIRV_FEATURE_FLOAT16_SIGNED_ZERO_INF_NAN_PRESERVE |
+        LOOM_SPIRV_FEATURE_FLOAT32_TO_FLOAT16_CONVERSION |
         LOOM_SPIRV_FEATURE_FLOAT_CONTROLS2 |
         LOOM_SPIRV_FEATURE_FLOAT32_SIGNED_ZERO_INF_NAN_PRESERVE,
 };
