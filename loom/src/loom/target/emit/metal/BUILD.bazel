@@ -103,11 +103,46 @@ loom_cc_library(
     target_compatible_with = _METALLIB_COMPATIBLE_WITH,
     visibility = ["//loom/src/loom/target/configured:__pkg__"],
     deps = [
+        ":air_kernel",
+        ":air_module",
+        ":metallib",
+        "//loom/src/loom/analysis:symbol_facts",
+        "//loom/src/loom/codegen/low:diagnostics",
+        "//loom/src/loom/codegen/low:function",
+        "//loom/src/loom/codegen/low:target_binding",
+        "//loom/src/loom/error:emitter",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops/low",
         "//loom/src/loom/target:artifact_diagnostics",
+        "//loom/src/loom/target:facts",
+        "//loom/src/loom/target:function_version",
         "//loom/src/loom/target:provider",
+        "//loom/src/loom/target:types",
         "//loom/src/loom/target/arch/metal:provider",
         "//loom/src/loom/target/arch/metal/ops",
+        "//loom/src/loom/target/reporting:artifact_manifest_collect",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:arena",
+    ],
+)
+
+loom_cc_library(
+    name = "air_kernel",
+    srcs = ["air_kernel.c"],
+    hdrs = ["air_kernel.h"],
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+    deps = [
+        ":air_module",
+        "//loom/src/loom/codegen/low:descriptors",
+        "//loom/src/loom/codegen/low:function",
+        "//loom/src/loom/codegen/low:representation_binding",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops/low",
+        "//loom/src/loom/target:artifact_diagnostics",
+        "//loom/src/loom/target:registers",
+        "//loom/src/loom/target/arch/metal/descriptors",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:arena",
     ],
 )
 
@@ -127,6 +162,29 @@ loom_cc_test(
     deps = [
         ":metallib",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
+    name = "air_module",
+    srcs = ["air_module.c"],
+    hdrs = ["air_module.h"],
+    deps = [
+        ":bitstream_writer",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:arena",
+    ],
+)
+
+loom_cc_test(
+    name = "air_module_test",
+    srcs = ["air_module_test.cc"],
+    deps = [
+        ":air_module",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:arena",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
