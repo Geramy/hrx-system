@@ -519,6 +519,12 @@ static iree_status_t loom_vector_bank_sroa_scan_endpoint(
     loom_vector_bank_sroa_function_state_t* function_state,
     loom_vector_bank_sroa_endpoint_plan_t* endpoint) {
   loom_vector_bank_sroa_bank_plan_t* bank = endpoint->nodes[0]->bank;
+  // Result consumers can retain their logical vector without making the
+  // recurrence carry it. Opaque body/header uses retain the native bank:
+  // scalar observations alone must not split whole-vector computation.
+  const bool reconstructs_opaque_uses =
+      endpoint == &bank->endpoints[0] &&
+      bank->domain != LOOM_VECTOR_BANK_SROA_BANK_DOMAIN_HEADER;
   for (iree_host_size_t node_index = 0; node_index < endpoint->node_count;
        ++node_index) {
     loom_vector_bank_sroa_state_node_t* node = endpoint->nodes[node_index];
@@ -533,6 +539,17 @@ static iree_status_t loom_vector_bank_sroa_scan_endpoint(
     loom_value_for_each_use(value, use) {
       loom_op_t* user = loom_use_user_op(*use);
       const uint16_t operand_index = loom_use_operand_index(*use);
+      // A runtime-indexed access names no component. After the recurrence it
+      // observes the reconstructed result like any other opaque consumer.
+      const bool dynamic_access =
+          (loom_vector_extract_isa(user) && operand_index == 0 &&
+           loom_vector_extract_indices(user).count != 0) ||
+          (loom_vector_insert_isa(user) && operand_index == 1 &&
+           loom_vector_insert_indices(user).count != 0);
+      if (dynamic_access && reconstructs_opaque_uses) {
+        bank->reconstruct_results = true;
+        continue;
+      }
       if (loom_vector_extract_isa(user) && operand_index == 0) {
         uint16_t component = 0;
         bool supported = false;
@@ -605,11 +622,7 @@ static iree_status_t loom_vector_bank_sroa_scan_endpoint(
         }
         continue;
       }
-      if (endpoint == &bank->endpoints[0] &&
-          bank->domain != LOOM_VECTOR_BANK_SROA_BANK_DOMAIN_HEADER) {
-        // Result consumers can retain their logical vector without making the
-        // recurrence carry it. Opaque body/header uses retain the native bank:
-        // scalar observations alone must not split whole-vector computation.
+      if (reconstructs_opaque_uses) {
         bank->reconstruct_results = true;
       } else {
         endpoint->uses_supported = false;

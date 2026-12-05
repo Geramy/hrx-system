@@ -224,3 +224,41 @@ func.def @single_tail(%left: vector<1x2xbf16>, %right: vector<1x2xbf16>, %active
   %result = vector.broadcast %7 : vector<2xbf16> -> vector<1x2xbf16>
   func.return %result, %7 : vector<1x2xbf16>, vector<2xbf16>
 }
+
+// ====
+// RUN: pass sroa-vector-banks,canonicalize,cse
+
+// A runtime row read after the recurrence names no slot. It consumes the
+// reconstructed result, so the loop still carries one value per row.
+func.def @dynamic_result_row(%initial: vector<4x2xf32>, %increment: vector<2xf32>, %row: index, %end: index) -> (vector<2xf32>) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %result = scf.for %i = [%begin to %end step %step](%bank = %initial : vector<4x2xf32>) -> (vector<4x2xf32>) {
+    %old = vector.extract %bank[1] : vector<4x2xf32> -> vector<2xf32>
+    %sum = vector.addf %old, %increment : vector<2xf32>
+    %updated = vector.insert %sum into %bank[1] : vector<2xf32>, vector<4x2xf32>
+    scf.yield %updated : vector<4x2xf32>
+  }
+  %selected = vector.extract %result[%row] : vector<4x2xf32> -> vector<2xf32>
+  func.return %selected : vector<2xf32>
+}
+
+// ----
+func.def @dynamic_result_row(%initial: vector<4x2xf32>, %increment: vector<2xf32>, %row: index, %end: index) -> (vector<2xf32>) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %initial_slot_0 = vector.extract %initial[0] : vector<4x2xf32> -> vector<2xf32>
+  %initial_slot_1 = vector.extract %initial[1] : vector<4x2xf32> -> vector<2xf32>
+  %initial_slot_2 = vector.extract %initial[2] : vector<4x2xf32> -> vector<2xf32>
+  %initial_slot_3 = vector.extract %initial[3] : vector<4x2xf32> -> vector<2xf32>
+  %result_slot_1 = scf.for %i = [%begin to %end step %step](%bank_slot_1 = %initial_slot_1 : vector<2xf32>) -> (vector<2xf32>) {
+    %sum = vector.addf %bank_slot_1, %increment : vector<2xf32>
+    scf.yield %sum : vector<2xf32>
+  }
+  %31 = vector.broadcast %initial_slot_0 : vector<2xf32> -> vector<4x2xf32>
+  %32 = vector.insert %result_slot_1 into %31[1] : vector<2xf32>, vector<4x2xf32>
+  %33 = vector.insert %initial_slot_2 into %32[2] : vector<2xf32>, vector<4x2xf32>
+  %result = vector.insert %initial_slot_3 into %33[3] : vector<2xf32>, vector<4x2xf32>
+  %selected = vector.extract %result[%row] : vector<4x2xf32> -> vector<2xf32>
+  func.return %selected : vector<2xf32>
+}
