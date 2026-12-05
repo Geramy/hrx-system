@@ -40,10 +40,14 @@ typedef struct loom_testbench_case_command_program_t {
 // Scalar values produced by executable generators or invocations are not
 // available to host-only planning. A launch that consumes one fails at that
 // operand instead of compiling with an invented value.
+//
+// A nonzero |minimum_binding_alignment| is the power-of-two alignment the
+// caller's allocator guarantees for every binding it supplies; the program
+// states it on each binding so launches specialize on it. Zero states nothing.
 iree_status_t loom_testbench_case_command_program_build(
     loom_module_t* module, const loom_testbench_module_plan_t* module_plan,
     const loom_testbench_case_plan_t* case_plan,
-    loom_testbench_case_sample_t sample,
+    loom_testbench_case_sample_t sample, uint64_t minimum_binding_alignment,
     loom_testbench_case_command_program_t* out_program);
 
 #ifdef __cplusplus

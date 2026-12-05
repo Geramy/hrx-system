@@ -12,6 +12,10 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 
+// Minimum byte alignment of every buffer the harness device pool allocates.
+// Benchmark wrappers may state it on the storage roots they bind.
+#define LOOM_RUN_HAL_DEVICE_POOL_MINIMUM_ALIGNMENT 16
+
 #ifdef __cplusplus
 extern "C" {
 #endif

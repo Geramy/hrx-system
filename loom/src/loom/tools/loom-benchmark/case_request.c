@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "iree/base/internal/arena.h"
+#include "loom/tooling/execution/hal/runtime.h"
 #include "loom/tooling/testbench/case_command_program.h"
 #include "loom/tools/loom-benchmark/output.h"
 #include "loomc/interop.h"
@@ -101,7 +102,8 @@ static iree_status_t loom_benchmark_case_request_build(
   loom_testbench_case_command_program_t program = {0};
   if (iree_status_is_ok(status)) {
     status = loom_testbench_case_command_program_build(
-        view.module, &module_plan, case_plan, options->case_sample, &program);
+        view.module, &module_plan, case_plan, options->case_sample,
+        LOOM_RUN_HAL_DEVICE_POOL_MINIMUM_ALIGNMENT, &program);
   }
   if (iree_status_is_ok(status)) {
     status = loom_benchmark_case_request_copy_program_metadata(

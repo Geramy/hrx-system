@@ -45,6 +45,8 @@ typedef struct loom_testbench_case_command_program_build_t {
   const loom_testbench_case_plan_t* case_plan;
   // Concrete case sample being projected.
   loom_testbench_case_sample_t sample;
+  // Alignment stated on every binding, or zero for none.
+  uint64_t minimum_binding_alignment;
   // Transient storage returned before this build completes.
   iree_arena_allocator_t* scratch_arena;
   // Concrete host-known scalar recipes.
@@ -623,6 +625,14 @@ static iree_status_t loom_testbench_case_command_program_build_impl(
 
   const loom_builder_ip_t module_ip = loom_builder_enter_region(
       &build->builder, program_op, loom_command_def_body(program_op));
+  if (build->minimum_binding_alignment > 1 && build->binding_count != 0) {
+    loom_op_t* assume_op = NULL;
+    IREE_RETURN_IF_ERROR(loom_buffer_assume_alignment_build(
+        &build->builder, build->wrapper_arguments, build->binding_count,
+        (int64_t)build->minimum_binding_alignment, binding_types,
+        build->binding_count, build->case_plan->op->location, &assume_op));
+    build->wrapper_arguments = loom_op_results(assume_op);
+  }
   IREE_RETURN_IF_ERROR(
       loom_testbench_case_command_program_prepare_values(build));
   IREE_RETURN_IF_ERROR(
@@ -652,9 +662,11 @@ static iree_status_t loom_testbench_case_command_program_build_impl(
 iree_status_t loom_testbench_case_command_program_build(
     loom_module_t* module, const loom_testbench_module_plan_t* module_plan,
     const loom_testbench_case_plan_t* case_plan,
-    loom_testbench_case_sample_t sample,
+    loom_testbench_case_sample_t sample, uint64_t minimum_binding_alignment,
     loom_testbench_case_command_program_t* out_program) {
   IREE_ASSERT_ARGUMENT(module);
+  IREE_ASSERT(minimum_binding_alignment == 0 ||
+              iree_is_power_of_two_uint64(minimum_binding_alignment));
   IREE_ASSERT_ARGUMENT(module_plan);
   IREE_ASSERT_ARGUMENT(case_plan);
   IREE_ASSERT_ARGUMENT(out_program);
@@ -669,6 +681,7 @@ iree_status_t loom_testbench_case_command_program_build(
       .module_plan = module_plan,
       .case_plan = case_plan,
       .sample = sample,
+      .minimum_binding_alignment = minimum_binding_alignment,
       .scratch_arena = &scratch_arena,
   };
   const iree_status_t status =

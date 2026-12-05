@@ -100,6 +100,9 @@ static iree_status_t loom_run_hal_runtime_create_pools(
         iree_hal_device_spec(runtime->device);
     const iree_hal_device_dispatch_spec_t* dispatch_spec =
         iree_hal_device_spec_dispatch(device_spec);
+    static_assert(LOOM_RUN_HAL_DEVICE_POOL_MINIMUM_ALIGNMENT <=
+                      IREE_HAL_MEMORY_TLSF_MIN_ALIGNMENT,
+                  "the stated pool alignment exceeds the TLSF minimum");
     const iree_device_size_t pool_alignment = iree_max(
         (iree_device_size_t)IREE_HAL_MEMORY_TLSF_MIN_ALIGNMENT,
         dispatch_spec->addressing.minimum_buffer_device_address_alignment);

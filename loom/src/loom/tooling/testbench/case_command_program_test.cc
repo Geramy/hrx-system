@@ -284,7 +284,7 @@ TEST_F(CaseCommandProgramTest,
   const iree_host_size_t assignments[] = {0, 0, 1};
   IREE_ASSERT_OK(loom_testbench_case_command_program_build(
       module_, &module_plan, &case_plan, {.assignments = assignments},
-      &program));
+      /*minimum_binding_alignment=*/0, &program));
   ASSERT_TRUE(loom_symbol_ref_is_valid(program.root_ref));
   ASSERT_EQ(program.binding_count, 1u);
   ASSERT_NE(program.binding_value_ids, nullptr);
@@ -450,7 +450,8 @@ TEST_F(CaseCommandProgramTest, RejectsRuntimeScalarWithoutMutatingTheModule) {
   IREE_EXPECT_STATUS_IS(IREE_STATUS_FAILED_PRECONDITION,
                         loom_testbench_case_command_program_build(
                             module_, &module_plan, &module_plan.cases[0],
-                            {.ordinal = 0}, &program));
+                            {.ordinal = 0}, /*minimum_binding_alignment=*/0,
+                            &program));
   EXPECT_FALSE(loom_symbol_ref_is_valid(program.root_ref));
   EXPECT_EQ(module_->symbols.count, symbol_count);
   EXPECT_EQ(module_->values.count, value_count);
