@@ -40,6 +40,15 @@ MetalTargetKind = EnumDef(
                 "v2.8 libraries."
             ),
         ),
+        EnumCase(
+            "apple10",
+            2,
+            doc=(
+                "Apple GPU family 10 (M5 class) loading AIR v2.8 libraries, with "
+                "GPU neural accelerators reached through Metal 4 tensor "
+                "operations on macOS 26.2 and later."
+            ),
+        ),
     ],
     doc="Metal target row selected by metal.target.",
 )

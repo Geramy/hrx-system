@@ -24,6 +24,18 @@ loom_target_profile(
     ]),
 )
 
+# Apple GPU family 10 (M5 class): selects the GPU neural accelerators for
+# matrix operations through Metal 4 tensor operations. Not in :all; tests
+# select it explicitly until it is qualified as a default.
+loom_target_profile(
+    name = "apple10",
+    family = "metal",
+    selector = "apple10",
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/emit:metal_metallib",
+    ]),
+)
+
 loom_target_set(
     name = "all",
     allow_empty = True,

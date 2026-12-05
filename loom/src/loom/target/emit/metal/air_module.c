@@ -39,6 +39,7 @@ enum {
   LOOM_METAL_AIR_MODULE_VERSION = 1,
   LOOM_METAL_AIR_MODULE_TRIPLE = 2,
   LOOM_METAL_AIR_MODULE_DATALAYOUT = 3,
+  LOOM_METAL_AIR_MODULE_SECTIONNAME = 5,
   LOOM_METAL_AIR_MODULE_GLOBALVAR = 7,
   LOOM_METAL_AIR_MODULE_FUNCTION = 8,
   LOOM_METAL_AIR_MODULE_VSTOFFSET = 13,
@@ -248,6 +249,9 @@ typedef struct loom_metal_air_function_record_t {
   loom_metal_air_type_t function_type;
   loom_metal_air_attribute_list_t attributes;
   bool is_definition;
+  // Declaration placed in the "air.externally_defined" section, which Apple's
+  // pipeline compiler resolves (Metal 4 tensor operations).
+  bool is_externally_defined;
   // Handle of parameter 0; parameters have consecutive handles.
   loom_metal_air_value_t first_parameter;
   // Blocks of a definition in layout order, as a linked list of handles.
@@ -1253,6 +1257,21 @@ iree_status_t loom_metal_air_module_get_or_declare_function(
   }
   return loom_metal_air_function_create(module, name, function_type,
                                         attributes, false, out_function);
+}
+
+iree_status_t loom_metal_air_module_get_or_declare_externally_defined_function(
+    loom_metal_air_module_t* module, iree_string_view_t name,
+    loom_metal_air_type_t function_type,
+    loom_metal_air_attribute_list_t attributes,
+    loom_metal_air_value_t* out_function) {
+  IREE_RETURN_IF_ERROR(loom_metal_air_module_get_or_declare_function(
+      module, name, function_type, attributes, out_function));
+  loom_metal_air_function_record_t* record =
+      &LOOM_METAL_AIR_AT(&module->functions, loom_metal_air_function_record_t,
+                         loom_metal_air_value_at(module, *out_function)->index);
+  IREE_ASSERT(!record->is_definition);
+  record->is_externally_defined = true;
+  return iree_ok_status();
 }
 
 iree_status_t loom_metal_air_module_define_function(
@@ -2733,7 +2752,8 @@ static iree_status_t loom_metal_air_emit_global_values(
     loom_metal_air_record_push(&s->record, LOOM_METAL_AIR_LINKAGE_EXTERNAL);
     loom_metal_air_record_push(&s->record, function->attributes);
     loom_metal_air_record_push(&s->record, 0);  // alignment
-    loom_metal_air_record_push(&s->record, 0);  // section
+    loom_metal_air_record_push(&s->record,
+                               function->is_externally_defined ? 1 : 0);
     loom_metal_air_record_push(&s->record, 0);  // visibility
     loom_metal_air_record_push(&s->record, 0);  // gc
     loom_metal_air_record_push(&s->record, 2);  // local_unnamed_addr
@@ -3327,6 +3347,18 @@ static iree_status_t loom_metal_air_serialize_module(
     IREE_RETURN_IF_ERROR(loom_metal_air_emit_string_record(
         s, LOOM_METAL_AIR_MODULE_SOURCE_FILENAME, NULL, 0,
         module->source_filename));
+  }
+  // One section name, referenced as section 1 by externally defined
+  // declarations.
+  for (uint32_t i = 0; i < module->functions.count; ++i) {
+    if (LOOM_METAL_AIR_AT(&module->functions, loom_metal_air_function_record_t,
+                          i)
+            .is_externally_defined) {
+      IREE_RETURN_IF_ERROR(loom_metal_air_emit_string_record(
+          s, LOOM_METAL_AIR_MODULE_SECTIONNAME, NULL, 0,
+          IREE_SV(LOOM_METAL_AIR_EXTERNALLY_DEFINED_SECTION)));
+      break;
+    }
   }
   IREE_RETURN_IF_ERROR(loom_metal_air_emit_global_values(s));
 

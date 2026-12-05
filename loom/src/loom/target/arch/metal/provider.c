@@ -29,9 +29,11 @@
 static iree_status_t loom_metal_profile_project_facts(
     const loom_target_profile_t* profile, iree_arena_allocator_t* arena,
     loom_target_facts_t* out_facts) {
-  (void)profile;
   (void)arena;
-  out_facts->selector = LOOM_METAL_TARGET_KIND_APPLE9;
+  out_facts->selector =
+      profile->target_bundle == &loom_metal_low_target_bundle_apple10
+          ? LOOM_METAL_TARGET_KIND_APPLE10
+          : LOOM_METAL_TARGET_KIND_APPLE9;
   return iree_ok_status();
 }
 
@@ -48,15 +50,23 @@ static const loom_target_profile_t kApple9Profile = {
     .target_bundle = &loom_metal_low_target_bundle_apple9,
 };
 
+static const loom_target_profile_t kApple10Profile = {
+    .type = &kProfileType,
+    .target_bundle = &loom_metal_low_target_bundle_apple10,
+};
+
 static iree_status_t loom_metal_select_profile(
     iree_string_view_t selector, const loom_target_profile_t** out_profile) {
   *out_profile = NULL;
-  if (!iree_string_view_equal(selector, IREE_SV("apple9"))) {
+  if (iree_string_view_equal(selector, IREE_SV("apple9"))) {
+    *out_profile = &kApple9Profile;
+  } else if (iree_string_view_equal(selector, IREE_SV("apple10"))) {
+    *out_profile = &kApple10Profile;
+  } else {
     return iree_make_status(IREE_STATUS_NOT_FOUND,
                             "unknown Metal target profile '%.*s'",
                             (int)selector.size, selector.data);
   }
-  *out_profile = &kApple9Profile;
   return iree_ok_status();
 }
 

@@ -38,6 +38,33 @@ static const loom_target_snapshot_t kMetalApple9Snapshot = {
         },
 };
 
+// Apple GPU family 10 (M5 class) has the family 9 compute limits; it differs
+// in its matrix features (loom_metal_target_matrix_features).
+static const loom_target_snapshot_t kMetalApple10Snapshot = {
+    .name = IREE_SVL("metal-apple10"),
+    .codegen_format = LOOM_TARGET_CODEGEN_FORMAT_AIR,
+    .artifact_format = LOOM_TARGET_ARTIFACT_FORMAT_METALLIB,
+    .subgroup_partition = LOOM_TARGET_SUBGROUP_PARTITION_LINEAR,
+    .default_pointer_bitwidth = 64,
+    .index_bitwidth = 32,
+    .maximum_index_bitwidth = 64,
+    .offset_bitwidth = 64,
+    .max_workgroup_size = {.x = 1024, .y = 1024, .z = 1024},
+    .max_flat_workgroup_size = 1024,
+    .max_workgroup_storage_bytes = 65536,
+    .subgroup_size = 32,
+    .memory_spaces =
+        {
+            .generic = LOOM_METAL_ADDRESS_SPACE_DEVICE,
+            .global = LOOM_METAL_ADDRESS_SPACE_DEVICE,
+            .workgroup = LOOM_METAL_ADDRESS_SPACE_THREADGROUP,
+            .constant = LOOM_METAL_ADDRESS_SPACE_CONSTANT,
+            .private_memory = LOOM_METAL_ADDRESS_SPACE_THREAD,
+            .host = UINT32_MAX,
+            .descriptor = UINT32_MAX,
+        },
+};
+
 static const loom_target_export_plan_t kMetalHalKernelExportPlan = {
     .name = IREE_SVL("metal-hal-kernel"),
     .abi_kind = LOOM_TARGET_ABI_HAL_KERNEL,
@@ -61,12 +88,37 @@ const loom_target_bundle_t loom_metal_low_target_bundle_apple9 = {
     .config = &kMetalAirCoreConfig,
 };
 
+const loom_target_bundle_t loom_metal_low_target_bundle_apple10 = {
+    .name = IREE_SVL("metal-apple10"),
+    .snapshot = &kMetalApple10Snapshot,
+    .export_plan = &kMetalHalKernelExportPlan,
+    .config = &kMetalAirCoreConfig,
+};
+
 static const loom_target_bundle_t* const kMetalTargetBundleValues[] = {
     NULL,
     &loom_metal_low_target_bundle_apple9,
+    &loom_metal_low_target_bundle_apple10,
 };
 
 const loom_target_bundle_table_t loom_metal_target_bundles = {
     .values = kMetalTargetBundleValues,
     .count = IREE_ARRAYSIZE(kMetalTargetBundleValues),
 };
+
+// Indexed by loom_metal_target_kind_t. Every Metal 4 device runs tensor
+// operations, but only family 10 runs them on neural accelerators; elsewhere
+// they would be Apple's shader-core emulation, so only apple10 claims them.
+static const loom_metal_matrix_feature_bits_t kMetalMatrixFeatures[] = {
+    0,
+    LOOM_METAL_MATRIX_FEATURE_SIMDGROUP_MATRIX,
+    LOOM_METAL_MATRIX_FEATURE_SIMDGROUP_MATRIX |
+        LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS,
+};
+
+loom_metal_matrix_feature_bits_t loom_metal_target_matrix_features(
+    uint32_t target_kind) {
+  return target_kind < IREE_ARRAYSIZE(kMetalMatrixFeatures)
+             ? kMetalMatrixFeatures[target_kind]
+             : 0;
+}

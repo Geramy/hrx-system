@@ -558,6 +558,20 @@ iree_status_t loom_metal_air_module_get_or_declare_function(
     loom_metal_air_attribute_list_t attributes,
     loom_metal_air_value_t* out_function);
 
+// Section of declarations that Apple's pipeline compiler resolves when it
+// builds the pipeline rather than at metallib link time. Metal 4 tensor
+// operations (MetalPerformancePrimitives, `__tensorops_impl_*`) are spelled
+// this way; without the section the metallib linker reports them undefined.
+#define LOOM_METAL_AIR_EXTERNALLY_DEFINED_SECTION "air.externally_defined"
+
+// As loom_metal_air_module_get_or_declare_function, and places the declaration
+// in LOOM_METAL_AIR_EXTERNALLY_DEFINED_SECTION.
+iree_status_t loom_metal_air_module_get_or_declare_externally_defined_function(
+    loom_metal_air_module_t* module, iree_string_view_t name,
+    loom_metal_air_type_t function_type,
+    loom_metal_air_attribute_list_t attributes,
+    loom_metal_air_value_t* out_function);
+
 // Defines a function with external linkage and a body. The name must not
 // already name a function.
 iree_status_t loom_metal_air_module_define_function(

@@ -27,6 +27,16 @@ loom_test(
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
 
+# Neural-accelerator matmul2d is selected only for metal:apple10 (M5 class) and
+# needs macOS 26.2 or later; it stays off the default Metal target.
+loom_test(
+    name = "tensor_ops_matmul_tests",
+    srcs = ["tensor_ops_matmul.loom"],
+    args = ["--target=metal:apple10"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
 loom_test(
     name = "bfloat_conversion_tests",
     srcs = ["bfloat_conversion.loom"],

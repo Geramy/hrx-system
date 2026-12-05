@@ -29,7 +29,8 @@ enum {
 // Metal target row selected by metal.target.
 typedef enum loom_metal_target_kind_e {
   LOOM_METAL_TARGET_KIND_APPLE9 = 1,
-  LOOM_METAL_TARGET_KIND_COUNT_ = 2,
+  LOOM_METAL_TARGET_KIND_APPLE10 = 2,
+  LOOM_METAL_TARGET_KIND_COUNT_ = 3,
 } loom_metal_target_kind_t;
 
 // LOOM_OP_METAL_TARGET: Metal target-family record. The selector chooses an authored Apple GPU row; optional attrs structurally override common target fields.

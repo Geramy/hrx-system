@@ -11,6 +11,7 @@
 #include "loom/ops/vector/fragment.h"
 #include "loom/ops/vector/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/target/arch/metal/records/target_records.h"
 #include "loom/util/fact_table.h"
 
 // Apple GPUs execute 32-wide SIMD-groups; an 8x8 simdgroup_matrix holds two
@@ -74,6 +75,88 @@ static bool loom_metal_matrix_types_are_native(
          loom_metal_matrix_operand_is_native(&request->accumulator,
                                              accumulator) &&
          loom_metal_matrix_operand_is_native(&request->result, accumulator);
+}
+
+// Metal 4 tensor-operation matmul2d over register operands of one SIMD-group
+// (execution_simdgroup, every operand a cooperative tensor), measured on M5
+// (bd-28z.8.7.7). Each operand is a row-major grid of 16x16 blocks holding 8
+// elements per lane, so an RxC operand holds R*C/32 elements per lane.
+typedef struct loom_metal_tensor_ops_shape_t {
+  uint8_t m;
+  uint8_t n;
+  uint8_t k;
+} loom_metal_tensor_ops_shape_t;
+
+// MPPTensorOpsMatMul2dImpl.h requires M, N and K in {16, 32} with at least one
+// 32 when both inputs are cooperative tensors; 16x16x16 needs a memory operand.
+// Shapes with a 32x32 operand hold 32 elements per lane, past the 16-lane
+// metal.value carrier, so source legality rejects them before this table.
+static const loom_metal_tensor_ops_shape_t kLoomMetalTensorOpsShapes[] = {
+    {16, 32, 16}, {32, 16, 16}, {16, 16, 32}, {32, 32, 16},
+    {16, 32, 32}, {32, 16, 32}, {32, 32, 32},
+};
+
+typedef struct loom_metal_tensor_ops_types_t {
+  loom_contract_numeric_type_t input;
+  loom_contract_numeric_type_t accumulator;
+} loom_metal_tensor_ops_types_t;
+
+// Input and accumulator types with `run_cooperative_<in>_<in>_<acc>` helpers in
+// the macOS 26.2 ABI.
+static const loom_metal_tensor_ops_types_t kLoomMetalTensorOpsTypes[] = {
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F16},
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_BF16},
+};
+
+static bool loom_metal_tensor_ops_types_match(
+    const loom_contract_request_t* request) {
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(kLoomMetalTensorOpsTypes);
+       ++i) {
+    const loom_metal_tensor_ops_types_t* types = &kLoomMetalTensorOpsTypes[i];
+    if (request->lhs.numeric_type == types->input &&
+        request->rhs.numeric_type == types->input &&
+        request->accumulator.numeric_type == types->accumulator &&
+        request->result.numeric_type == types->accumulator) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool loom_metal_tensor_ops_shape_matches(
+    const loom_metal_tensor_ops_shape_t* shape,
+    const loom_contract_request_t* request) {
+  const uint32_t accumulator_elements = (uint32_t)shape->m * shape->n / 32;
+  return request->shape.block_count == 1 && request->shape.m == shape->m &&
+         request->shape.n == shape->n && request->shape.k == shape->k &&
+         request->lhs.payload_element_count ==
+             (uint32_t)shape->m * shape->k / 32 &&
+         request->rhs.payload_element_count ==
+             (uint32_t)shape->k * shape->n / 32 &&
+         request->accumulator.payload_element_count == accumulator_elements &&
+         request->result.payload_element_count == accumulator_elements;
+}
+
+static bool loom_metal_tensor_ops_matmul_is_legal(
+    const loom_target_contract_query_environment_t* environment,
+    const loom_contract_request_t* request) {
+  if (environment->target_facts == NULL ||
+      !iree_all_bits_set(loom_metal_target_matrix_features(
+                             environment->target_facts->selector),
+                         LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS) ||
+      !loom_metal_tensor_ops_types_match(request)) {
+    return false;
+  }
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(kLoomMetalTensorOpsShapes);
+       ++i) {
+    if (loom_metal_tensor_ops_shape_matches(&kLoomMetalTensorOpsShapes[i],
+                                            request)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 #define LOOM_METAL_TERM(source, destination, divisor, modulus, multiplier)    \
@@ -254,6 +337,19 @@ iree_status_t loom_metal_descriptor_matrix_query(
     return loom_low_lower_descriptor_matrix_reject(
         environment, rule, source_op, IREE_SV("matrix_request"),
         LOOM_CONTRACT_REJECTION_INVALID_REQUEST, 0, 0, out_result);
+  }
+  // The neural accelerators take every request they can express; the shader
+  // cores' simdgroup_matrix takes the rest.
+  if (loom_metal_tensor_ops_matmul_is_legal(environment, contract_request)) {
+    const loom_low_descriptor_t* descriptor =
+        loom_low_descriptor_set_descriptor_at(
+            environment->descriptor_set,
+            METAL_AIR_CORE_DESCRIPTOR_REF_TENSOR_OPS_MATMUL2D);
+    if (descriptor != NULL) {
+      out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_LEGAL;
+      out_result->selected_descriptor = descriptor;
+      return iree_ok_status();
+    }
   }
   if (loom_metal_matrix_is_wave32_request(contract_request)) {
     IREE_RETURN_IF_ERROR(loom_low_lower_descriptor_matrix_reject(

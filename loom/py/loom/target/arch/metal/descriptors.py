@@ -784,6 +784,13 @@ def _simdgroup_descriptors() -> tuple[Descriptor, ...]:
         _convergent(
             "simdgroup_matrix_mma", ("lhs", "rhs", "acc"), CATEGORY_SIMDGROUP
         ),
+        # One Metal 4 tensor-operation matmul2d (MetalPerformancePrimitives),
+        # multiply-accumulate over cooperative tensors of one SIMD-group, run on
+        # the GPU neural accelerators. Each lane carries its elements of every
+        # operand and of the result; lower/matrix.c owns the legal shapes.
+        _convergent(
+            "tensor_ops_matmul2d", ("lhs", "rhs", "acc"), CATEGORY_SIMDGROUP
+        ),
     )
 
 
