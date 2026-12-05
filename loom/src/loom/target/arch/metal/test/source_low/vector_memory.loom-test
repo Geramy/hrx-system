@@ -1,0 +1,86 @@
+// RUN: emit source-low output=low
+
+// AIR accesses vectors of 2, 3, 4, 8 and 16 lanes. A 7-lane load and store
+// split into the packet policy's 4- and 3-lane accesses.
+metal.target<apple9> @target
+
+kernel.def target(@target) @odd_lanes() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %lane = kernel.workitem.id<x> : index
+  %base = index.constant 0 : offset
+  %source = buffer.view %input[%base] : buffer -> view<32x7xi8>
+  %target = buffer.view %output[%base] : buffer -> view<32x7xi8>
+  %value = vector.load %source[%lane, 0] : view<32x7xi8> -> vector<7xi8>
+  vector.store %value, %target[%lane, 0] : vector<7xi8>, view<32x7xi8>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @odd_lanes() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %22 = sext %lane
+  %23 = const 7 : reg<metal.value : offset>
+  %24 = mul %22, %23
+  %25 = ptr.offset.device %input, %24
+  %26 = load.device %25 : reg<metal.value : vector<4xi8>>
+  %30 = const 4 : reg<metal.value : offset>
+  %31 = add %24, %30
+  %32 = ptr.offset.device %input, %31
+  %33 = load.device %32 : reg<metal.value : vector<3xi8>>
+  %37 = ptr.offset.device %output, %24
+  store.device %37, %26
+  %43 = ptr.offset.device %output, %31
+  store.device %43, %33
+  return
+}
+
+// ====
+
+// SIMD-group lane exchanges have no i1 overloads: predicates travel as i32
+// lanes.
+metal.target<apple9> @target
+
+kernel.def target(@target) @predicate_broadcast() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %lane = kernel.workitem.id<x> : index
+  %lane_i32 = index.cast %lane : index to i32
+  %two = scalar.constant 2 : i32
+  %parity = scalar.remui %lane_i32, %two : i32
+  %zero = scalar.constant 0 : i32
+  %even = scalar.cmpi eq, %parity, %zero : i32
+  %source_lane = scalar.constant 3 : i32
+  %shared = kernel.subgroup.broadcast %even from %source_lane : i1, i32
+  %base = index.constant 0 : offset
+  %target = buffer.view %output[%base] : buffer -> view<32xi8>
+  %byte = scalar.extui %shared : i1 to i8
+  view.store %byte, %target[%lane] : i8, view<32xi8>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @predicate_broadcast() asm {
+  %output = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %lane_i32 = bitcast %lane : reg<metal.value : i32>
+  %22 = const 1 : reg<metal.value : i32>
+  %parity = and %lane_i32, %22 : reg<metal.value : i32>
+  %zero = const 0 : reg<metal.value : i32>
+  %even = icmp.eq %parity, %zero : reg<metal.value : i1>
+  %source_lane = const 3 : reg<metal.value : i32>
+  %27 = zext %even : reg<metal.value : i32>
+  %28 = simd.broadcast %27, %source_lane : reg<metal.value : i32>
+  %shared = trunc %28 : reg<metal.value : i1>
+  %byte = zext %shared : reg<metal.value : i8>
+  %31 = sext %lane
+  %32 = ptr.offset.device %output, %31
+  store.device %32, %byte
+  return
+}

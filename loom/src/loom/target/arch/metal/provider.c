@@ -18,6 +18,7 @@
 #include "loom/target/arch/metal/ops/ops.h"
 #include "loom/target/arch/metal/ops/registry.h"
 #include "loom/target/arch/metal/records/target_records.h"
+#include "loom/transforms/kernel/target_legalization.h"
 #include "loom/transforms/pipeline/workgroup.h"
 #include "loom/transforms/vector/packet_legalization.h"
 #include "loom/transforms/vector/shape_legalization.h"
@@ -193,7 +194,74 @@ static iree_status_t loom_metal_legalize_vector_structure(
   return iree_ok_status();
 }
 
+// AIR memory access covers 2, 3, 4, 8 and 16 lanes. Other dense loads and
+// stores split into the packet policy's native widths; the shared scalar
+// fallback handles any access that admits no exact split.
+static iree_status_t loom_metal_legalize_vector_memory(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  (void)entry;
+  const bool is_load = loom_vector_load_isa(op);
+  const loom_type_t value_type = loom_module_value_type(
+      context->module,
+      is_load ? loom_vector_load_result(op) : loom_vector_store_value(op));
+  bool rewritten = false;
+  if (loom_type_rank(value_type) > 1) {
+    IREE_RETURN_IF_ERROR(
+        loom_vector_static_shape_memory_rewrite_op(context, op, &rewritten));
+  }
+  if (!rewritten && is_load &&
+      (context->boundary_representation ==
+           LOOM_TARGET_BOUNDARY_REPRESENTATION_PROJECTED ||
+       context->mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL)) {
+    IREE_RETURN_IF_ERROR(loom_vector_packet_legalize_load(
+        context, op, context->vector_packet_policy, &rewritten));
+  } else if (!rewritten && !is_load) {
+    IREE_RETURN_IF_ERROR(loom_vector_packet_legalize_store(
+        context, op, context->vector_packet_policy, &rewritten));
+  }
+  if (!rewritten && is_load &&
+      context->mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
+    IREE_RETURN_IF_ERROR(loom_vector_to_scalar_rewrite_op(
+        context->pass, context->rewriter, op, &rewritten));
+  }
+  loom_target_legalizer_action_t action = LOOM_TARGET_LEGALIZER_ACTION_DEFER;
+  if (rewritten) {
+    action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
+  } else if (context->mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
+    action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT;
+  }
+  *out_result = (loom_target_legalizer_result_t){.action = action};
+  return iree_ok_status();
+}
+
 static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
+    // SIMD-group lane exchanges have no i1 overloads; predicates travel as
+    // i32 lanes.
+    {
+        .root_kind = LOOM_OP_KERNEL_SUBGROUP_SHUFFLE,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_I1,
+        .legalize = loom_kernel_target_legalize_subgroup_predicate,
+    },
+    {
+        .root_kind = LOOM_OP_KERNEL_SUBGROUP_BROADCAST,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_I1,
+        .legalize = loom_kernel_target_legalize_subgroup_predicate,
+    },
+    {
+        .root_kind = LOOM_OP_KERNEL_SUBGROUP_BROADCAST_FIRST,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_I1,
+        .legalize = loom_kernel_target_legalize_subgroup_predicate,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_LOAD,
+        .legalize = loom_metal_legalize_vector_memory,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_STORE,
+        .legalize = loom_metal_legalize_vector_memory,
+    },
     {
         .root_kind = LOOM_OP_VECTOR_SLICE,
         .legalize = loom_metal_legalize_vector_structure,

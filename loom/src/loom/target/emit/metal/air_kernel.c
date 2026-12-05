@@ -1640,6 +1640,67 @@ static iree_status_t loom_metal_air_simd_bit_carrier(
                                     out_carrier);
 }
 
+// SIMD-group functions accept scalars and 2- to 4-lane vectors. A wider value
+// exchanges each 4-lane part (a 1-lane tail as a scalar) with the same
+// trailing arguments and reassembles the lanes.
+static iree_status_t loom_metal_air_call_simd_parts(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const char* prefix, const loom_metal_air_value_t* args,
+    iree_host_size_t arg_count, loom_metal_air_value_t* out_value) {
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, args[0]);
+  if (loom_metal_air_type_kind(state->air, type) !=
+          LOOM_METAL_AIR_TYPE_VECTOR ||
+      loom_metal_air_type_count(state->air, type) <= 4) {
+    return loom_metal_air_call_overloaded(state, block, prefix, args, arg_count,
+                                          LOOM_METAL_AIR_ATTRS_CONVERGENT,
+                                          out_value);
+  }
+  const uint32_t lane_count = (uint32_t)loom_metal_air_type_count(state->air,
+                                                                  type);
+  loom_metal_air_value_t result = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_poison(state->air, type, &result));
+  loom_metal_air_value_t part_args[2] = {LOOM_METAL_AIR_NONE,
+                                         LOOM_METAL_AIR_NONE};
+  for (iree_host_size_t i = 1; i < arg_count; ++i) part_args[i] = args[i];
+  for (uint32_t offset = 0; offset < lane_count; offset += 4) {
+    const uint32_t part_lane_count = iree_min(4u, lane_count - offset);
+    if (part_lane_count == 1) {
+      loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
+      IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, offset, &index));
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
+          state->air, block, args[0], index, &part_args[0]));
+    } else {
+      int32_t mask[4];
+      for (uint32_t j = 0; j < part_lane_count; ++j) {
+        mask[j] = (int32_t)(offset + j);
+      }
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_shuffle_vector(
+          state->air, block, args[0], args[0], mask, part_lane_count,
+          &part_args[0]));
+    }
+    loom_metal_air_value_t part = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+        state, block, prefix, part_args, arg_count,
+        LOOM_METAL_AIR_ATTRS_CONVERGENT, &part));
+    for (uint32_t j = 0; j < part_lane_count; ++j) {
+      loom_metal_air_value_t lane = part;
+      if (part_lane_count != 1) {
+        loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
+        IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, j, &index));
+        IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
+            state->air, block, part, index, &lane));
+      }
+      loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
+      IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, offset + j, &index));
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_insert_element(
+          state->air, block, result, lane, index, &result));
+    }
+  }
+  *out_value = result;
+  return iree_ok_status();
+}
+
 // air.simd_<op>[.s].<T>(value[, i16 lane]) with the value carried in a type
 // SIMD-group functions accept.
 static iree_status_t loom_metal_air_emit_simd_bits(
@@ -1671,9 +1732,8 @@ static iree_status_t loom_metal_air_emit_simd_bits(
   loom_metal_air_prefix(state, base, carrier, /*is_signed=*/true, prefix,
                         sizeof(prefix));
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
-      state, block, prefix, args, has_lane ? 2 : 1,
-      LOOM_METAL_AIR_ATTRS_CONVERGENT, &value));
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_simd_parts(
+      state, block, prefix, args, has_lane ? 2 : 1, &value));
   if (carrier != value_type) {
     IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, block,
                                                    LOOM_METAL_AIR_CAST_BITCAST,

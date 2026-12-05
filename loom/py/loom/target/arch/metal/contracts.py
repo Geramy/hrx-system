@@ -1415,11 +1415,12 @@ def _dot4_rules() -> tuple[DescriptorRule, ...]:
 # ============================================================================
 
 # Lane exchanges move bits: the AIR writer carries i64 lanes as two i32 lanes
-# and bf16 lanes as i16, the types SIMD-group functions accept.
+# and bf16 lanes as i16, the types SIMD-group functions accept, and exchanges
+# vectors wider than four lanes in 4-lane parts.
 _COLLECTIVE_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
 _COLLECTIVE_VALUE_TYPES = (
     Scalar(_COLLECTIVE_ELEMENTS),
-    Vector(_COLLECTIVE_ELEMENTS, minimum_lanes=2, maximum_lanes=4),
+    _vector(_COLLECTIVE_ELEMENTS),
 )
 
 _SHUFFLE_MODES = (
