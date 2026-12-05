@@ -1310,13 +1310,59 @@ static iree_status_t iree_hal_metal_queue_atomic_rmw(
                           "Metal queues do not support atomic read-modify-write");
 }
 
+// Writes the device's current GPU-domain tick once the timestamp's waits are
+// reached. Metal exposes no queue-ordered timestamp write outside counter
+// sample buffers, so the tick is read with sampleTimestamps:gpuTimestamp: and
+// stored through the host mapping every Metal buffer has on Apple GPUs. The
+// tick trails the completion of the awaited work by the host's wake-up latency.
+static iree_status_t iree_hal_metal_queue_write_timestamp(void* user_data, const uint64_t args[4],
+                                                          iree_hal_host_call_context_t* context) {
+  (void)context;
+  iree_hal_metal_queue_t* queue = (iree_hal_metal_queue_t*)user_data;
+  iree_hal_buffer_t* target_buffer = (iree_hal_buffer_t*)(uintptr_t)args[0];
+  uint8_t* target = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_metal_queue_host_pointer(target_buffer, (iree_device_size_t)args[1], &target));
+  MTLTimestamp cpu_timestamp = 0;
+  MTLTimestamp gpu_timestamp = 0;
+  [queue->device sampleTimestamps:&cpu_timestamp gpuTimestamp:&gpu_timestamp];
+  const uint64_t tick = gpu_timestamp;
+  memcpy(target, &tick, sizeof(tick));
+  return iree_ok_status();
+}
+
 static iree_status_t iree_hal_metal_queue_timestamp(
     iree_hal_queue_t* base_queue, const iree_hal_semaphore_list_t wait_semaphore_list,
     const iree_hal_semaphore_list_t signal_semaphore_list, iree_hal_buffer_t* target_buffer,
     iree_device_size_t target_offset, const iree_hal_queue_barriers_t* barriers,
     iree_hal_timestamp_flags_t flags) {
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                          "Metal device-side timestamps are not implemented");
+  if (!iree_hal_queue_family_spec(iree_hal_queue_family(base_queue))->timestamp_frequency_hz) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "this Metal device publishes no timestamp domain");
+  }
+  if (flags != IREE_HAL_TIMESTAMP_FLAG_NONE) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "unsupported timestamp flags 0x%" PRIx64, flags);
+  }
+  if (!target_buffer || (target_offset % sizeof(uint64_t)) != 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "timestamp target must be 8-byte aligned");
+  }
+  const iree_device_size_t byte_length = iree_hal_buffer_byte_length(target_buffer);
+  if (target_offset > byte_length || byte_length - target_offset < sizeof(uint64_t)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "timestamp target [%" PRIu64 ", +8) exceeds buffer length %" PRIu64,
+                            (uint64_t)target_offset, (uint64_t)byte_length);
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_metal_queue_validate_barriers(barriers));
+  const iree_hal_host_call_t call = {
+      .fn = iree_hal_metal_queue_write_timestamp,
+      .user_data = iree_hal_metal_queue_cast(base_queue),
+      .resource = (iree_hal_resource_t*)target_buffer,
+  };
+  const uint64_t args[4] = {(uint64_t)(uintptr_t)target_buffer, (uint64_t)target_offset, 0, 0};
+  return iree_hal_metal_queue_host_call(base_queue, wait_semaphore_list, signal_semaphore_list,
+                                        call, args, IREE_HAL_HOST_CALL_FLAG_NONE);
 }
 
 static iree_status_t iree_hal_metal_queue_flush(iree_hal_queue_t* base_queue) {

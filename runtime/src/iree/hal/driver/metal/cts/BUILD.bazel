@@ -84,6 +84,21 @@ iree_runtime_cc_test(
 )
 
 iree_runtime_cc_test(
+    name = "queue_timestamp_tests",
+    srcs = ["queue_timestamp_test.cc"],
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+    deps = [
+        ":backends",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/cts/util:registry",
+        "//runtime/src/iree/hal/cts/util:test_base",
+        "//runtime/src/iree/hal/cts/util:test_main",
+        "//runtime/src/iree/testing:gtest",
+    ],
+)
+
+iree_runtime_cc_test(
     name = "core_driver_tests",
     deps = [
         ":backends",

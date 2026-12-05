@@ -241,6 +241,22 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
                     IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_HOST_CALL,
       .flags = IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_NONE,
   };
+  // Queue timestamps are GPU-domain ticks from sampleTimestamps:gpuTimestamp:.
+  // On Apple GPUs that domain is the CPU timestamp domain, nanoseconds of
+  // mach_absolute_time; the family publishes it only when the device reports
+  // that identity, so a device with a different GPU clock stays unsupported
+  // rather than advertising a wrong rate.
+  MTLTimestamp cpu_timestamp = 0;
+  MTLTimestamp gpu_timestamp = 0;
+  [mtl_device sampleTimestamps:&cpu_timestamp gpuTimestamp:&gpu_timestamp];
+  iree_hal_device_timing_spec_t timing = {0};
+  if (gpu_timestamp != 0 && gpu_timestamp == cpu_timestamp) {
+    queue_family.timestamp_frequency_hz = 1000000000ull;
+    queue_family.timestamp_valid_bits = 64;
+    timing.timestamp_frequency_hz = queue_family.timestamp_frequency_hz;
+    timing.timestamp_valid_bits = queue_family.timestamp_valid_bits;
+    timing.flags = IREE_HAL_DEVICE_TIMING_SPEC_FLAG_DEVICE_TIMESTAMPS;
+  }
   iree_hal_device_queue_spec_t queues = {
       .family_count = 1,
       .families = &queue_family,
@@ -324,6 +340,9 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
   }
   if (iree_status_is_ok(status)) {
     status = iree_hal_device_spec_builder_set_dispatch(&builder, &dispatch);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_spec_builder_set_timing(&builder, &timing);
   }
   if (iree_status_is_ok(status) && !iree_string_view_is_empty(exact_executable_target.target_key)) {
     status = iree_hal_device_spec_builder_add_executable_target(&builder, &exact_executable_target);
