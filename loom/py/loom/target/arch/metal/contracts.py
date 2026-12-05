@@ -655,14 +655,14 @@ def _index_carrier_rules(
         }
     )
     has_index_result = Guard.value_type("result", _INDEX) in rule.guards
-    computes_wide = (
-        Guard.value_materializable(index_operands[0], WIDE_INDEX_MATERIALIZER.name),
-    )
     wide_result = (
         Guard.low_value_representation("result", _INDEX_WIDE_REPRESENTATION),
     )
     variants: list[DescriptorRule] = []
     if not native_only:
+        computes_wide = (
+            Guard.value_materializable(index_operands[0], WIDE_INDEX_MATERIALIZER.name),
+        )
         if has_index_result:
             variants.append(
                 _index_carrier_variant(
@@ -1195,113 +1195,123 @@ def _float8_narrowing_rules() -> tuple[DescriptorRule, ...]:
 
 
 def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
-    element_types = _PAYLOAD_ELEMENTS
     rules: list[DescriptorRule] = []
-    for element in element_types:
-        element_type = Scalar(element)
-        vector_type = _vector((element,))
-        rules.append(
-            DescriptorRule(
-                source_op=vector.vector_extract,
-                descriptor=_descriptor("metal.extractelement"),
-                guards=(
-                    Guard.value_type("source", vector_type),
-                    Guard.value_type("result", element_type),
-                    Guard.operand_segment_count("indices", 0),
-                ),
-                emit=(
-                    _emit(
-                        "metal.extractelement",
-                        operands={"vector": ValueRef.operand("source")},
-                        results={"dst": ValueRef.result("result")},
-                        immediates={
-                            "lane": AttrProject.i64_array_element("static_indices", element=0)
-                        },
-                    ),
-                ),
-            )
-        )
-        rules.append(
-            DescriptorRule(
-                source_op=vector.vector_insert,
-                descriptor=_descriptor("metal.insertelement"),
-                guards=(
-                    Guard.value_type("value", element_type),
-                    Guard.value_type("dest", vector_type),
-                    Guard.value_type("result", vector_type),
-                    Guard.operand_segment_count("indices", 0),
-                ),
-                emit=(
-                    _emit(
-                        "metal.insertelement",
-                        operands={
-                            "vector": ValueRef.operand("dest"),
-                            "value": ValueRef.operand("value"),
-                        },
-                        results={"dst": ValueRef.result("result")},
-                        immediates={
-                            "lane": AttrProject.i64_array_element("static_indices", element=0)
-                        },
-                    ),
-                ),
-            )
-        )
-        # A runtime lane index maps to AIR extractelement/insertelement with
-        # an index operand.
-        rules.append(
-            DescriptorRule(
-                source_op=vector.vector_extract,
-                descriptor=_descriptor("metal.extractelement.dynamic"),
-                guards=(
-                    Guard.value_type("source", vector_type),
-                    Guard.value_type("result", element_type),
-                    Guard.operand_segment_count("indices", 1),
-                ),
-                emit=(
-                    _emit(
-                        "metal.extractelement.dynamic",
-                        operands={
-                            "vector": ValueRef.operand("source"),
-                            "index": ValueRef.operand("indices", element=0),
-                        },
-                        results={"dst": ValueRef.result("result")},
-                    ),
-                ),
-            )
-        )
-        rules.append(
-            DescriptorRule(
-                source_op=vector.vector_insert,
-                descriptor=_descriptor("metal.insertelement.dynamic"),
-                guards=(
-                    Guard.value_type("value", element_type),
-                    Guard.value_type("dest", vector_type),
-                    Guard.value_type("result", vector_type),
-                    Guard.operand_segment_count("indices", 1),
-                ),
-                emit=(
-                    _emit(
-                        "metal.insertelement.dynamic",
-                        operands={
-                            "vector": ValueRef.operand("dest"),
-                            "value": ValueRef.operand("value"),
-                            "index": ValueRef.operand("indices", element=0),
-                        },
-                        results={"dst": ValueRef.result("result")},
-                    ),
-                ),
-            )
-        )
-        rules.append(
-            _direct(
-                vector.vector_splat,
-                "metal.splat",
-                {"scalar": element_type, "result": vector_type},
-                operands={"value": "scalar"},
-            )
-        )
-        rules.extend(_from_elements_rule(element, lanes) for lanes in _VECTOR_ACCESS_LANES)
+    for element in _PAYLOAD_ELEMENTS:
+        rules.extend(_vector_lane_element_rules(element))
+    # Index vector lanes hold the native carrier (lower/registry.c maps index
+    # vectors to i32 lanes), so a wide scalar entering a lane truncates and a
+    # lane leaving into a wide carrier sign-extends.
+    for rule in _vector_lane_element_rules("index"):
+        rules.extend(_index_carrier_rules(rule, native_only=True))
     rules.extend(_singleton_rules())
+    return tuple(rules)
+
+
+def _vector_lane_element_rules(element: str) -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    element_type = Scalar(element)
+    vector_type = _vector((element,))
+    rules.append(
+        DescriptorRule(
+            source_op=vector.vector_extract,
+            descriptor=_descriptor("metal.extractelement"),
+            guards=(
+                Guard.value_type("source", vector_type),
+                Guard.value_type("result", element_type),
+                Guard.operand_segment_count("indices", 0),
+            ),
+            emit=(
+                _emit(
+                    "metal.extractelement",
+                    operands={"vector": ValueRef.operand("source")},
+                    results={"dst": ValueRef.result("result")},
+                    immediates={
+                        "lane": AttrProject.i64_array_element("static_indices", element=0)
+                    },
+                ),
+            ),
+        )
+    )
+    rules.append(
+        DescriptorRule(
+            source_op=vector.vector_insert,
+            descriptor=_descriptor("metal.insertelement"),
+            guards=(
+                Guard.value_type("value", element_type),
+                Guard.value_type("dest", vector_type),
+                Guard.value_type("result", vector_type),
+                Guard.operand_segment_count("indices", 0),
+            ),
+            emit=(
+                _emit(
+                    "metal.insertelement",
+                    operands={
+                        "vector": ValueRef.operand("dest"),
+                        "value": ValueRef.operand("value"),
+                    },
+                    results={"dst": ValueRef.result("result")},
+                    immediates={
+                        "lane": AttrProject.i64_array_element("static_indices", element=0)
+                    },
+                ),
+            ),
+        )
+    )
+    # A runtime lane index maps to AIR extractelement/insertelement with
+    # an index operand.
+    rules.append(
+        DescriptorRule(
+            source_op=vector.vector_extract,
+            descriptor=_descriptor("metal.extractelement.dynamic"),
+            guards=(
+                Guard.value_type("source", vector_type),
+                Guard.value_type("result", element_type),
+                Guard.operand_segment_count("indices", 1),
+            ),
+            emit=(
+                _emit(
+                    "metal.extractelement.dynamic",
+                    operands={
+                        "vector": ValueRef.operand("source"),
+                        "index": ValueRef.operand("indices", element=0),
+                    },
+                    results={"dst": ValueRef.result("result")},
+                ),
+            ),
+        )
+    )
+    rules.append(
+        DescriptorRule(
+            source_op=vector.vector_insert,
+            descriptor=_descriptor("metal.insertelement.dynamic"),
+            guards=(
+                Guard.value_type("value", element_type),
+                Guard.value_type("dest", vector_type),
+                Guard.value_type("result", vector_type),
+                Guard.operand_segment_count("indices", 1),
+            ),
+            emit=(
+                _emit(
+                    "metal.insertelement.dynamic",
+                    operands={
+                        "vector": ValueRef.operand("dest"),
+                        "value": ValueRef.operand("value"),
+                        "index": ValueRef.operand("indices", element=0),
+                    },
+                    results={"dst": ValueRef.result("result")},
+                ),
+            ),
+        )
+    )
+    rules.append(
+        _direct(
+            vector.vector_splat,
+            "metal.splat",
+            {"scalar": element_type, "result": vector_type},
+            operands={"value": "scalar"},
+        )
+    )
+    rules.extend(_from_elements_rule(element, lanes) for lanes in _VECTOR_ACCESS_LANES)
     return tuple(rules)
 
 
@@ -1391,6 +1401,7 @@ def _from_elements_rule(element: str, lanes: int) -> DescriptorRule:
         descriptor=_descriptor("metal.insertelement"),
         guards=(
             Guard.operand_segment_count("elements", lanes),
+            Guard.value_type("elements", Scalar(element)),
             Guard.value_type("result", vector_type),
         ),
         emit=tuple(emits),

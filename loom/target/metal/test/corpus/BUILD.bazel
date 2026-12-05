@@ -227,7 +227,6 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/matrix/publication.loom:@matrix_publication_values": "TARGET/002",
     "numeric/vector/constants.loom:@vector_f64_constant_selection_values": "TARGET/002",
     "numeric/vector/constants.loom:@vector_float_constant_values": "TARGET/002",
-    "numeric/vector/coordinates.loom:@runtime_coordinate_values": "TARGET/002",
     "numeric/vector/dynamic_windows.loom:@large_captured_tail_values": "TARGET/002",
     "numeric/vector/f32.loom:@vector_bf16_origin_scale_values": "EXPECT/002",
     "numeric/vector/float_comparison.loom:@vector_float_comparison_bf16_values": "EXPECT/002",
