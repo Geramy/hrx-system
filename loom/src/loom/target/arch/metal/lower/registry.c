@@ -18,6 +18,8 @@
 #include "loom/target/arch/metal/lower/index.h"
 #include "loom/target/arch/metal/lower/lower.h"
 #include "loom/target/arch/metal/lower/matrix.h"
+#include "loom/target/arch/metal/lower/matrix_fragment.h"
+#include "loom/target/arch/metal/lower/source_representation.h"
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/util/fact_extensions.h"
 
@@ -134,6 +136,35 @@ static iree_status_t loom_metal_map_type(void* user_data,
 }
 
 #include "loom/target/arch/metal/contracts/tables.inl"
+
+static iree_status_t loom_metal_preselect_op(void* user_data,
+                                             loom_low_lower_context_t* context,
+                                             const loom_op_t* source_op,
+                                             loom_low_lower_plan_t* out_plan) {
+  (void)user_data;
+  return loom_metal_matrix_fragment_select_op(context, source_op, out_plan);
+}
+
+static iree_status_t loom_metal_finalize_plan(void* user_data,
+                                              loom_low_lower_context_t* context,
+                                              const loom_op_t* source_op,
+                                              loom_low_lower_plan_t plan) {
+  (void)user_data;
+  if (loom_metal_matrix_fragment_plan_isa(plan)) {
+    return loom_metal_matrix_fragment_finalize_plan(context, source_op, plan);
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_metal_lower_emit_op(void* user_data,
+                                              loom_low_lower_context_t* context,
+                                              const loom_op_t* source_op,
+                                              loom_low_lower_plan_t plan) {
+  if (loom_metal_matrix_fragment_plan_isa(plan)) {
+    return loom_metal_matrix_fragment_emit_op(context, source_op, plan);
+  }
+  return loom_metal_emit_op(user_data, context, source_op, plan);
+}
 
 static const uint16_t kMetalVectorPacketBitCounts[] = {
     256u, 128u, 64u, 32u, 16u, 8u,
@@ -358,9 +389,11 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
     .control_operand = {.accepts = loom_metal_control_operand_accepts,
                         .prepare = loom_metal_prepare_control_operand,
                         .emit = loom_metal_emit_control_operand},
-    .source_plan_observer = &loom_metal_index_observer,
+    .source_plan_observer = &loom_metal_source_representation_observer,
+    .preselect_op = {.fn = loom_metal_preselect_op, .user_data = NULL},
     .select_op = {.fn = loom_metal_select_op, .user_data = NULL},
-    .emit_op = {.fn = loom_metal_emit_op, .user_data = NULL},
+    .finalize_plan = {.fn = loom_metal_finalize_plan, .user_data = NULL},
+    .emit_op = {.fn = loom_metal_lower_emit_op, .user_data = NULL},
     .descriptor_matrix =
         {
             .options = loom_metal_descriptor_matrix_options,

@@ -17,6 +17,7 @@
 #define LOOM_TARGET_ARCH_METAL_LOWER_INDEX_H_
 
 #include "loom/codegen/low/lower/lower.h"
+#include "loom/codegen/low/lower/representation_observer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,9 +33,46 @@ enum {
   LOOM_METAL_INDEX_REPRESENTATION_WIDE = 2,
 };
 
-// Observes index producers, consumers and SSA relations during the common
-// source-plan traversal and solves one carrier per index value.
-extern const loom_low_lower_source_plan_observer_t loom_metal_index_observer;
+// Index carrier observation composed into the Metal source representation
+// provider (source_representation.c). Callbacks record only index values.
+
+typedef enum loom_metal_index_boundary_action_e {
+  // Results are index producers with no carrier inherited from operands.
+  LOOM_METAL_INDEX_BOUNDARY_RESULT = 0,
+  // An unproven result inherits the carrier of every unproven index operand.
+  LOOM_METAL_INDEX_BOUNDARY_ARITHMETIC = 1,
+  // As ARITHMETIC, but only the shifted operand; counts never set the width.
+  LOOM_METAL_INDEX_BOUNDARY_SHIFT = 2,
+  // index.cast: a fixed-width input outside the native domain is wide.
+  LOOM_METAL_INDEX_BOUNDARY_CAST = 3,
+  // scf.for: the induction variable covers every bound.
+  LOOM_METAL_INDEX_BOUNDARY_LOOP = 4,
+} loom_metal_index_boundary_action_t;
+
+// Returns true when |relation| joins two index values into one carrier.
+bool loom_metal_index_representation_relation(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_op, const loom_value_relation_t* relation,
+    loom_low_lower_representation_recorder_t* recorder);
+
+// Observes the index results of one boundary row.
+void loom_metal_index_representation_observe_boundary(
+    loom_metal_index_boundary_action_t action, loom_low_lower_context_t* context,
+    const loom_op_t* source_op,
+    loom_low_lower_representation_recorder_t* recorder);
+
+// Observes the index operands and results of a callable boundary.
+void loom_metal_index_representation_observe_callable_boundary(
+    void* user_data,
+    loom_low_lower_representation_callable_boundary_kind_t kind,
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_low_lower_representation_recorder_t* recorder);
+
+// Observes an index operand no boundary or relation claimed.
+void loom_metal_index_representation_observe_unclaimed_operand(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_op, uint16_t source_operand_index,
+    loom_low_lower_representation_recorder_t* recorder);
 
 // Maps an index source value to its selected carrier register type.
 iree_status_t loom_metal_map_index_value(loom_low_lower_context_t* context,

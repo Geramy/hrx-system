@@ -414,10 +414,6 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
         .legalize = loom_metal_legalize_vector_structure,
     },
     {
-        .root_kind = LOOM_OP_VECTOR_MMA,
-        .legalize = loom_metal_legalize_wave32_mma,
-    },
-    {
         .root_kind = LOOM_OP_VECTOR_FRAGMENT,
         .legalize = loom_metal_legalize_wave32_fragment_memory,
     },

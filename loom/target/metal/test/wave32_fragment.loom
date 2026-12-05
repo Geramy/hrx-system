@@ -64,6 +64,84 @@ check.scenario @mma16_values {
   check.return
 }
 
+// The two half-waves hold different operands: lane L holds row L%16 of A_p
+// and column L%16 of B_p with p = L/16, here rows L of x and w. Half p owns
+// result rows 2e + p, so y[r][n] = sum over k of x[16*(r%2) + r][k] *
+// w[16*(r%2) + n][k], accumulated over |tiles| K tiles of 16 through a loop.
+kernel.def @mma16_halves() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %xv = buffer.view %x[%origin] : buffer -> view<32x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x32xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.load %xv[%lane, %k] : view<32x32xf16> -> vector<16xf16>
+    %af = vector.fragment<lhs> %a shape [%c16, %c16] : vector<16xf16>
+    %b = vector.load %wv[%lane, %k] : view<32x32xf16> -> vector<16xf16>
+    %bf = vector.fragment<rhs> %b shape [%c16, %c16] : vector<16xf16>
+    %d = vector.mma %af, %bf, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  vector.fragment.store<result> %sum, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_halves_oracle(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<32x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x32xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %c = [%c0 to %c16 step %c1] {
+      %parity = index.rem %r, %c2 : index
+      %half = index.mul %parity, %c16 : index
+      %xr = index.add %half, %r : index
+      %wr = index.add %half, %c : index
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %zero : f32) -> (f32) {
+        %xa = view.load %xv[%xr, %k] : view<32x32xf16> -> f16
+        %wb = view.load %wv[%wr, %k] : view<32x32xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %n = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %n : f32
+      }
+      view.store %sum, %yv[%r, %c] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_halves_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x32xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_halves, @mma16_halves_oracle>(%x, %w, %y) : (tensor<32x32xf16>, tensor<32x32xf16>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
 kernel.def @mma16b() {
   %unit = index.constant 1 : index
   %width = index.constant 32 : index
@@ -196,6 +274,796 @@ check.scenario @mma16_chain_values {
     %c = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<16x16xf32>
     %y = check.generate.fill value(0.0) : tensor<16x16xf32>
     check.compare<@mma16_chain, @mma16_chain_oracle>(%x, %w, %c, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// A loop-carried accumulator over two K tiles from a zero init. Every product
+// in the chain stays in the native 8x8 tile realization and the store after
+// the loop converts the final value once.
+kernel.def @mma16_loop() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %d = vector.mma %a, %b, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  vector.fragment.store<result> %sum, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.scenario @mma16_loop_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.fill value(0.0) : tensor<16x16xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop, @mma16_chain_oracle>(%x, %w, %c, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// A raw vector carried by the loop and wrapped as an accumulator fragment
+// inside it. The carrier and its fragment alias share one representation
+// however early the fragment is visited relative to the back-edge, so native
+// products are never reinterpreted as wave32 data.
+kernel.def @mma16_loop_raw_carrier() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %d = vector.mma %a, %b, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  vector.fragment.store<result> %sum, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.scenario @mma16_loop_raw_carrier_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.fill value(0.0) : tensor<16x16xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_raw_carrier, @mma16_chain_oracle>(%x, %w, %c, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// Two raw carriers combined lanewise after the loop. Their sum and its scaled
+// mean lose fragment facts with the carriers, yet they stay in the carriers'
+// representation and convert once at the store.
+kernel.def @mma16_loop_raw_carrier_mean() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %sum0, %sum1 = scf.for %t = [%c0 to %c2 step %c1](%acc0 = %zero8 : vector<8xf32>, %acc1 = %zero8 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %i0 = vector.fragment<init> %acc0 shape [%c16, %c16] : vector<8xf32>
+    %d0 = vector.mma %a, %b, %i0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %i1 = vector.fragment<init> %acc1 shape [%c16, %c16] : vector<8xf32>
+    %d1 = vector.mma %a, %b, %i1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d0, %d1 : vector<8xf32>, vector<8xf32>
+  }
+  %total = vector.addf %sum0, %sum1 : vector<8xf32>
+  %half = vector.splatf 0.5 : vector<8xf32>
+  %mean = vector.mulf %total, %half : vector<8xf32>
+  vector.fragment.store<result> %mean, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.scenario @mma16_loop_raw_carrier_mean_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.fill value(0.0) : tensor<16x16xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_raw_carrier_mean, @mma16_chain_oracle>(%x, %w, %c, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// A loaded init whose loop result is scaled lane by lane: the loaded init and
+// the loaded scale are lane-built payloads, each converted once where it is
+// built, so the loop-carried accumulator stays in native tiles.
+kernel.def @mma16_loop_scaled() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %sv = buffer.view %s[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %init = vector.fragment.load<init> %cv[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %d = vector.mma %a, %b, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  %scale = vector.fragment.load<result> %sv[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<8xf32>
+  %v = vector.mulf %sum, %scale : vector<8xf32>
+  vector.fragment.store<result> %v, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_loop_scaled_oracle(%x: buffer, %w: buffer, %c: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %sv = buffer.view %s[%origin] : buffer -> view<16x16xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %init = view.load %cv[%r, %n] : view<16x16xf32> -> f32
+      %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %init : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+        %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %next = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %next : f32
+      }
+      %sc = view.load %sv[%r, %n] : view<16x16xf32> -> f32
+      %out = scalar.mulf %sum, %sc : f32
+      view.store %out, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_loop_scaled_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<16x16xf32>
+    %s = check.generate.random.uniform seed(%seed) range(0.5 to 2.0) : tensor<16x16xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_scaled, @mma16_loop_scaled_oracle>(%x, %w, %c, %s, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(4.0e-3) rtol(2.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// Each lane's scalar, splatted, rescales the accumulator every iteration, as
+// an online-softmax correction does. Lane L's scalar covers wave32 elements at
+// column L%16 of rows with parity L/16, so y[r][n] is scaled by s[n + 16*(r%2)]
+// after each product.
+kernel.def @mma16_loop_lane_rescale() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %sv = buffer.view %s[%origin] : buffer -> view<32xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %alpha = view.load %sv[%lane] : view<32xf32> -> f32
+  %init = vector.fragment.load<init> %cv[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %d = vector.mma %a, %b, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %scale = vector.splat %alpha : vector<8xf32>
+    %scaled = vector.mulf %d, %scale : vector<8xf32>
+    scf.yield %scaled : vector<8xf32>
+  }
+  vector.fragment.store<result> %sum, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_loop_lane_rescale_oracle(%x: buffer, %w: buffer, %c: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %sv = buffer.view %s[%origin] : buffer -> view<32xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %parity = index.rem %r, %c2 : index
+      %half = index.mul %parity, %c16 : index
+      %owner = index.add %n, %half : index
+      %alpha = view.load %sv[%owner] : view<32xf32> -> f32
+      %init = view.load %cv[%r, %n] : view<16x16xf32> -> f32
+      %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : f32) -> (f32) {
+        %k0 = index.mul %t, %c16 : index
+        %k1 = index.add %k0, %c16 : index
+        %dot = scf.for %k = [%k0 to %k1 step %c1](%part = %acc : f32) -> (f32) {
+          %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+          %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+          %xa32 = scalar.extf %xa : f16 to f32
+          %wb32 = scalar.extf %wb : f16 to f32
+          %next = scalar.fmaf %xa32, %wb32, %part : f32
+          scf.yield %next : f32
+        }
+        %scaled = scalar.mulf %dot, %alpha : f32
+        scf.yield %scaled : f32
+      }
+      view.store %sum, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_loop_lane_rescale_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<16x16xf32>
+    %s = check.generate.random.uniform seed(%seed) range(0.5 to 2.0) : tensor<32xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_lane_rescale, @mma16_loop_lane_rescale_oracle>(%x, %w, %c, %s, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<32xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(8.0e-3) rtol(4.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// The rescaled accumulator stays in native tiles through the loop and is
+// truncated to f16 there; each lane then extracts its wave32 elements, so the
+// f16 tiles convert back to the wave32 layout once after the loop.
+kernel.def @mma16_loop_lane_rescale_half() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %c: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c8 = index.constant 8 : index
+  %c10 = index.constant 10 : index
+  %c12 = index.constant 12 : index
+  %c14 = index.constant 14 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %column = index.rem %lane, %c16 : index
+  %row_half = index.div %lane, %c16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %sv = buffer.view %s[%origin] : buffer -> view<32xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf16>
+  %alpha = view.load %sv[%lane] : view<32xf32> -> f32
+  %init = vector.fragment.load<init> %cv[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %d = vector.mma %a, %b, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %scale = vector.splat %alpha : vector<8xf32>
+    %scaled = vector.mulf %d, %scale : vector<8xf32>
+    scf.yield %scaled : vector<8xf32>
+  }
+  %half = vector.fptrunc %sum : vector<8xf32> to vector<8xf16>
+  %h0 = vector.extract %half[0] : vector<8xf16> -> f16
+  %r0 = index.add %row_half, %c0 : index
+  view.store %h0, %yv[%r0, %column] : f16, view<16x16xf16>
+  %h1 = vector.extract %half[1] : vector<8xf16> -> f16
+  %r1 = index.add %row_half, %c2 : index
+  view.store %h1, %yv[%r1, %column] : f16, view<16x16xf16>
+  %h2 = vector.extract %half[2] : vector<8xf16> -> f16
+  %r2 = index.add %row_half, %c4 : index
+  view.store %h2, %yv[%r2, %column] : f16, view<16x16xf16>
+  %h3 = vector.extract %half[3] : vector<8xf16> -> f16
+  %r3 = index.add %row_half, %c6 : index
+  view.store %h3, %yv[%r3, %column] : f16, view<16x16xf16>
+  %h4 = vector.extract %half[4] : vector<8xf16> -> f16
+  %r4 = index.add %row_half, %c8 : index
+  view.store %h4, %yv[%r4, %column] : f16, view<16x16xf16>
+  %h5 = vector.extract %half[5] : vector<8xf16> -> f16
+  %r5 = index.add %row_half, %c10 : index
+  view.store %h5, %yv[%r5, %column] : f16, view<16x16xf16>
+  %h6 = vector.extract %half[6] : vector<8xf16> -> f16
+  %r6 = index.add %row_half, %c12 : index
+  view.store %h6, %yv[%r6, %column] : f16, view<16x16xf16>
+  %h7 = vector.extract %half[7] : vector<8xf16> -> f16
+  %r7 = index.add %row_half, %c14 : index
+  view.store %h7, %yv[%r7, %column] : f16, view<16x16xf16>
+  kernel.return
+}
+
+func.def @mma16_loop_lane_rescale_half_oracle(%x: buffer, %w: buffer, %c: buffer, %s: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<16x16xf32>
+  %sv = buffer.view %s[%origin] : buffer -> view<32xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf16>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %parity = index.rem %r, %c2 : index
+      %half = index.mul %parity, %c16 : index
+      %owner = index.add %n, %half : index
+      %alpha = view.load %sv[%owner] : view<32xf32> -> f32
+      %init = view.load %cv[%r, %n] : view<16x16xf32> -> f32
+      %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : f32) -> (f32) {
+        %k0 = index.mul %t, %c16 : index
+        %k1 = index.add %k0, %c16 : index
+        %dot = scf.for %k = [%k0 to %k1 step %c1](%part = %acc : f32) -> (f32) {
+          %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+          %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+          %xa32 = scalar.extf %xa : f16 to f32
+          %wb32 = scalar.extf %wb : f16 to f32
+          %next = scalar.fmaf %xa32, %wb32, %part : f32
+          scf.yield %next : f32
+        }
+        %scaled = scalar.mulf %dot, %alpha : f32
+        scf.yield %scaled : f32
+      }
+      %rounded = scalar.fptrunc %sum : f32 to f16
+      view.store %rounded, %yv[%r, %n] : f16, view<16x16xf16>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_loop_lane_rescale_half_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %c = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<16x16xf32>
+    %s = check.generate.random.uniform seed(%seed) range(0.5 to 2.0) : tensor<32xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf16>
+    check.compare<@mma16_loop_lane_rescale_half, @mma16_loop_lane_rescale_half_oracle>(%x, %w, %c, %s, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>, tensor<32xf32>, tensor<16x16xf16>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(1.6e-2) rtol(4.0e-3) nan(different) : tensor<16x16xf16>, tensor<16x16xf16>
+    }
+  }
+  check.return
+}
+
+// Accumulators carried in raw vectors. cw is a 32x8 buffer in the wave32 lane
+// layout: cw[L][e] holds C[2e + L/16][L%16].
+
+// Shared oracle: y[r][n] = C[r][n] + sum over k < 32 of x[r][k] * w[k][n],
+// C read from the lane layout.
+func.def @lane_chain_oracle(%x: buffer, %w: buffer, %cw: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %cw[%origin] : buffer -> view<32x8xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %p = index.rem %r, %c2 : index
+      %e = index.div %r, %c2 : index
+      %ph = index.mul %p, %c16 : index
+      %l = index.add %ph, %n : index
+      %init = view.load %cv[%l, %e] : view<32x8xf32> -> f32
+      %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %init : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+        %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %next = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %next : f32
+      }
+      view.store %sum, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+// A loaded seed carried as the iter-arg and wrapped as fragment<init>.
+kernel.def @mma16_loop_loaded_seed() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %cw: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %cw[%origin] : buffer -> view<32x8xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %seed = vector.load %cv[%lane, %c0] : view<32x8xf32> -> vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %seed : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %d = vector.mma %a, %b, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  vector.fragment.store<result> %sum, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.scenario @mma16_loop_loaded_seed_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %cw = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<32x8xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_loaded_seed, @lane_chain_oracle>(%x, %w, %cw, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<32x8xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// The raw-carrier loop result written with a plain vector.store in the
+// lane layout: yw[L][e] = Y[2e + L/16][L%16].
+kernel.def @mma16_loop_lane_store() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %yw: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %yw[%origin] : buffer -> view<32x8xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %d = vector.mma %a, %b, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  vector.store %sum, %yv[%lane, %c0] : vector<8xf32>, view<32x8xf32>
+  kernel.return
+}
+
+func.def @lane_store_oracle(%x: buffer, %w: buffer, %yw: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %yw[%origin] : buffer -> view<32x8xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %p = index.rem %r, %c2 : index
+      %e = index.div %r, %c2 : index
+      %ph = index.mul %p, %c16 : index
+      %l = index.add %ph, %n : index
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %zero : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+        %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %next = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %next : f32
+      }
+      view.store %sum, %yv[%l, %e] : f32, view<32x8xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_loop_lane_store_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %yw = check.generate.fill value(0.0) : tensor<32x8xf32>
+    check.compare<@mma16_loop_lane_store, @lane_store_oracle>(%x, %w, %yw) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<32x8xf32>) -> () {
+      check.expect.approximate actual(%yw) expected(%yw) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<32x8xf32>, tensor<32x8xf32>
+    }
+  }
+  check.return
+}
+
+// A loaded vector carried through the loop beside a native accumulator
+// and added to it lane by lane after the loop.
+kernel.def @mma16_loop_carried_bias() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %cw: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %cv = buffer.view %cw[%origin] : buffer -> view<32x8xf32>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %bias = vector.load %cv[%lane, %c0] : view<32x8xf32> -> vector<8xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %sum, %kept = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>, %carried = %bias : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %d = vector.mma %a, %b, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d, %carried : vector<8xf32>, vector<8xf32>
+  }
+  %out = vector.addf %sum, %kept : vector<8xf32>
+  vector.fragment.store<result> %out, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+check.scenario @mma16_loop_carried_bias_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %cw = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<32x8xf32>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_carried_bias, @lane_chain_oracle>(%x, %w, %cw, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<32x8xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// The raw carrier is rescaled before the fragment wrap:
+// acc <- 0.5 * acc + X_t W_t, so Y = 0.5 X_0 W_0 + X_1 W_1.
+kernel.def @mma16_loop_rescaled_carrier() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %half = vector.splatf 0.5 : vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %zero8 : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %scaled = vector.mulf %acc, %half : vector<8xf32>
+    %init = vector.fragment<init> %scaled shape [%c16, %c16] : vector<8xf32>
+    %d = vector.mma %a, %b, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  vector.fragment.store<result> %sum, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_loop_rescaled_carrier_oracle(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %half = scalar.constant 0.5 : f32
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %zero : f32) -> (f32) {
+        %kb = index.mul %t, %c16 : index
+        %scaled = scalar.mulf %acc, %half : f32
+        %tile = scf.for %kk = [%c0 to %c16 step %c1](%part = %scaled : f32) -> (f32) {
+          %k = index.add %kb, %kk : index
+          %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+          %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+          %xa32 = scalar.extf %xa : f16 to f32
+          %wb32 = scalar.extf %wb : f16 to f32
+          %next = scalar.fmaf %xa32, %wb32, %part : f32
+          scf.yield %next : f32
+        }
+        scf.yield %tile : f32
+      }
+      view.store %sum, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_loop_rescaled_carrier_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_rescaled_carrier, @mma16_loop_rescaled_carrier_oracle>(%x, %w, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+// Lane extracts of a native accumulator under divergent control. Lanes
+// below 20 store their eight elements; the rest leave y untouched.
+kernel.def @mma16_loop_divergent_extract() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c20 = index.constant 20 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %sum = scf.for %t = [%c0 to %c2 step %c1](%acc = %init : vector<8xf32>) -> (vector<8xf32>) {
+    %k = index.mul %t, %c16 : index
+    %a = vector.fragment.load<lhs> %xv[%c0, %k] shape [%c16, %c16] : view<16x32xf16> -> vector<16xf16>
+    %b = vector.fragment.load<rhs> %wv[%k, %c0] shape [%c16, %c16] : view<32x16xf16> -> vector<16xf16>
+    %d = vector.mma %a, %b, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %d : vector<8xf32>
+  }
+  %p = index.div %lane, %c16 : index
+  %n = index.rem %lane, %c16 : index
+  %live = index.cmp ult, %lane, %c20 : index
+  scf.if %live {
+    scf.for %e = [%c0 to %c8 step %c1] unroll {
+      %v = vector.extract %sum[%e] : vector<8xf32> -> f32
+      %r2 = index.mul %e, %c2 : index
+      %r = index.add %r2, %p : index
+      view.store %v, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  kernel.return
+}
+
+func.def @mma16_loop_divergent_extract_oracle(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c20 = index.constant 20 : index
+  %c32 = index.constant 32 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x32xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %p = index.rem %r, %c2 : index
+      %ph = index.mul %p, %c16 : index
+      %l = index.add %ph, %n : index
+      %live = index.cmp ult, %l, %c20 : index
+      scf.if %live {
+        %zero = scalar.constant 0.0 : f32
+        %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %zero : f32) -> (f32) {
+          %xa = view.load %xv[%r, %k] : view<16x32xf16> -> f16
+          %wb = view.load %wv[%k, %n] : view<32x16xf16> -> f16
+          %xa32 = scalar.extf %xa : f16 to f32
+          %wb32 = scalar.extf %wb : f16 to f32
+          %next = scalar.fmaf %xa32, %wb32, %acc : f32
+          scf.yield %next : f32
+        }
+        view.store %sum, %yv[%r, %n] : f32, view<16x16xf32>
+      }
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_loop_divergent_extract_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x32xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_loop_divergent_extract, @mma16_loop_divergent_extract_oracle>(%x, %w, %y) : (tensor<16x32xf16>, tensor<32x16xf16>, tensor<16x16xf32>) -> () {
       check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
     }
   }

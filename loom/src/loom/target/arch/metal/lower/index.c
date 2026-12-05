@@ -322,19 +322,6 @@ iree_status_t loom_metal_emit_index_operand(loom_low_lower_context_t* context,
 // Representation observation
 //===----------------------------------------------------------------------===//
 
-typedef enum loom_metal_index_boundary_action_e {
-  // Results are index producers with no carrier inherited from operands.
-  LOOM_METAL_INDEX_BOUNDARY_RESULT = 0,
-  // An unproven result inherits the carrier of every unproven index operand.
-  LOOM_METAL_INDEX_BOUNDARY_ARITHMETIC = 1,
-  // As ARITHMETIC, but only the shifted operand; counts never set the width.
-  LOOM_METAL_INDEX_BOUNDARY_SHIFT = 2,
-  // index.cast: a fixed-width input outside the native domain is wide.
-  LOOM_METAL_INDEX_BOUNDARY_CAST = 3,
-  // scf.for: the induction variable covers every bound.
-  LOOM_METAL_INDEX_BOUNDARY_LOOP = 4,
-} loom_metal_index_boundary_action_t;
-
 static const loom_low_representation_candidate_t kMetalIndexAnyCarrier[] = {
     {.representation = LOOM_METAL_INDEX_REPRESENTATION_NATIVE},
     // Apple GPUs emulate 64-bit integer arithmetic.
@@ -394,7 +381,7 @@ static void loom_metal_index_inherit(
   }
 }
 
-static bool loom_metal_index_observe_relation(
+bool loom_metal_index_representation_relation(
     void* user_data, loom_low_lower_context_t* context,
     const loom_op_t* source_op, const loom_value_relation_t* relation,
     loom_low_lower_representation_recorder_t* recorder) {
@@ -463,17 +450,14 @@ static void loom_metal_index_observe_loop(
   }
 }
 
-static void loom_metal_index_observe_boundary(
-    void* user_data, uint8_t action,
-    loom_low_lower_representation_boundary_flags_t flags,
-    loom_low_lower_context_t* context, const loom_op_t* source_op,
+void loom_metal_index_representation_observe_boundary(
+    loom_metal_index_boundary_action_t action, loom_low_lower_context_t* context,
+    const loom_op_t* source_op,
     loom_low_lower_representation_recorder_t* recorder) {
-  (void)user_data;
-  (void)flags;
   const loom_value_id_t* results = loom_op_const_results(source_op);
   loom_metal_index_constrain_all(context, results, source_op->result_count,
                                  recorder);
-  switch ((loom_metal_index_boundary_action_t)action) {
+  switch (action) {
     case LOOM_METAL_INDEX_BOUNDARY_RESULT:
       return;
     case LOOM_METAL_INDEX_BOUNDARY_ARITHMETIC:
@@ -505,7 +489,7 @@ static void loom_metal_index_observe_boundary(
   }
 }
 
-static void loom_metal_index_observe_callable(
+void loom_metal_index_representation_observe_callable_boundary(
     void* user_data,
     loom_low_lower_representation_callable_boundary_kind_t kind,
     loom_low_lower_context_t* context, const loom_op_t* source_op,
@@ -541,7 +525,7 @@ static void loom_metal_index_observe_callable(
   }
 }
 
-static void loom_metal_index_observe_operand(
+void loom_metal_index_representation_observe_unclaimed_operand(
     void* user_data, loom_low_lower_context_t* context,
     const loom_op_t* source_op, uint16_t source_operand_index,
     loom_low_lower_representation_recorder_t* recorder) {
@@ -550,62 +534,3 @@ static void loom_metal_index_observe_operand(
       context, loom_op_const_operands(source_op)[source_operand_index],
       recorder);
 }
-
-#define LOOM_METAL_INDEX_BOUNDARY(op_kind, action) \
-  {op_kind, LOOM_METAL_INDEX_BOUNDARY_##action,    \
-   LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_RESULTS}
-
-// Rows are ordered by operation kind within each dialect span.
-static const loom_low_lower_representation_boundary_t kMetalIndexBoundaries[] =
-    {
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_SCF_FOR, LOOP),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_SCF_SELECT, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_CONSTANT, RESULT),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_CAST, CAST),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_ADD, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_SUB, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_MUL, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_DIV, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_REM, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_DIVREM, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_MIN, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_MAX, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_MADD, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_ANDI, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_ORI, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_XORI, ARITHMETIC),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_SHLI, SHIFT),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_SHRSI, SHIFT),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_SHRUI, SHIFT),
-        // Bit counts are defined on the native carrier.
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_CTLZI, RESULT),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_CTTZI, RESULT),
-        LOOM_METAL_INDEX_BOUNDARY(LOOM_OP_INDEX_CTPOPI, RESULT),
-};
-static const loom_low_lower_representation_boundary_span_t
-    kMetalIndexBoundarySpans[LOOM_DIALECT_INDEX - LOOM_DIALECT_SCF + 1] = {
-        [LOOM_DIALECT_SCF - LOOM_DIALECT_SCF] = {0, 2},
-        [LOOM_DIALECT_INDEX - LOOM_DIALECT_SCF] = {2, 20},
-};
-static_assert(IREE_ARRAYSIZE(kMetalIndexBoundaries) == 22,
-              "index boundary spans must cover every row");
-
-static const loom_low_lower_representation_provider_t kMetalIndexProvider = {
-    .relation = loom_metal_index_observe_relation,
-    .observe_boundary = loom_metal_index_observe_boundary,
-    .observe_callable_boundary = loom_metal_index_observe_callable,
-    .observe_unclaimed_operand = loom_metal_index_observe_operand,
-    .boundaries = kMetalIndexBoundaries,
-    .boundary_spans = kMetalIndexBoundarySpans,
-    .boundary_count = IREE_ARRAYSIZE(kMetalIndexBoundaries),
-    .boundary_dialect_base_id = LOOM_DIALECT_SCF,
-    .boundary_dialect_count = IREE_ARRAYSIZE(kMetalIndexBoundarySpans),
-    .relation_mask = LOOM_VALUE_RELATION_MASK_ALL,
-};
-
-const loom_low_lower_source_plan_observer_t loom_metal_index_observer = {
-    .begin = loom_low_lower_representation_observer_begin,
-    .observe = loom_low_lower_representation_observer_observe,
-    .end = loom_low_lower_representation_observer_end,
-    .user_data = (void*)&kMetalIndexProvider,
-};

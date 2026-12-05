@@ -293,7 +293,22 @@ iree_status_t loom_metal_descriptor_matrix_query(
       return iree_ok_status();
     }
   }
-  if (loom_metal_matrix_is_wave32_request(contract_request)) {
+  // Lowering executes a wave32 product as eight native steps
+  // (lower/matrix_fragment.c).
+  const bool is_wave32 = loom_metal_matrix_is_wave32_request(contract_request);
+  if (is_wave32 &&
+      contract_request->lhs.numeric_type == LOOM_CONTRACT_NUMERIC_F16 &&
+      contract_request->accumulator.numeric_type == LOOM_CONTRACT_NUMERIC_F32 &&
+      loom_metal_matrix_is_wave32_mma(environment->module,
+                                      environment->fact_table, source_op)) {
+    out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_LEGAL;
+    out_result->selected_descriptor = loom_low_descriptor_set_descriptor_at(
+        environment->descriptor_set,
+        METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA);
+    out_result->selected_matrix_fragment_layout = &kLoomMetalWave32Layout;
+    return iree_ok_status();
+  }
+  if (is_wave32) {
     IREE_RETURN_IF_ERROR(loom_low_lower_descriptor_matrix_reject(
         environment, rule, source_op, IREE_SV("simdgroup_matrix_8x8x8_shape"),
         LOOM_CONTRACT_REJECTION_SHAPE, 0, 0, out_result));
