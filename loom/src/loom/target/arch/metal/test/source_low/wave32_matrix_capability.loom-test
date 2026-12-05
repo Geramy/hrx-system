@@ -1,0 +1,528 @@
+// Each wave32 16x16x16 tile appears twice per family: once selecting a provider
+// through #target.matrix.mma and once as the vector.mma lowering accepts or
+// rejects. The pair shares one expectation, so the requirement holds exactly
+// when lowering accepts: f16 and bf16 operands with an f32 accumulator run
+// natively; f32 operands, mixed operands and 16-bit accumulators do not.
+
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f16_f16_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f16_f16_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 1 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple9> @target
+
+func.def target(@target) @f16_f16_f32_lowering(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = bf16, rhs = bf16, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @bf16_bf16_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @bf16_bf16_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 1 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple9> @target
+
+func.def target(@target) @bf16_bf16_f32_lowering(%lhs_data: vector<16xbf16>, %rhs_data: vector<16xbf16>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xbf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f32, rhs = f32, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f32_f32_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f32_f32_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple9> @target
+
+func.def target(@target) @f32_f32_f32_lowering(%lhs_data: vector<16xf32>, %rhs_data: vector<16xf32>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf32>, vector<16xf32>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = bf16, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f16_bf16_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f16_bf16_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple9> @target
+
+func.def target(@target) @f16_bf16_f32_lowering(%lhs_data: vector<16xf16>, %rhs_data: vector<16xbf16>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xbf16>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f16>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f16_f16_f16_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f16_f16_f16_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple9> @target
+
+func.def target(@target) @f16_f16_f16_lowering(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>, %init_data: vector<8xf16>) -> (f16) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf16>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf16>
+  %e = vector.extract %d[3] : vector<8xf16> -> f16
+  func.return %e : f16
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = bf16, rhs = bf16, accumulator = bf16>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @bf16_bf16_bf16_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @bf16_bf16_bf16_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple9> @target
+
+func.def target(@target) @bf16_bf16_bf16_lowering(%lhs_data: vector<16xbf16>, %rhs_data: vector<16xbf16>, %init_data: vector<8xbf16>) -> (bf16) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xbf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xbf16>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xbf16>, vector<16xbf16>, vector<8xbf16>
+  %e = vector.extract %d[3] : vector<8xbf16> -> bf16
+  func.return %e : bf16
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple10> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f16_f16_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f16_f16_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 1 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple10> @target
+
+func.def target(@target) @f16_f16_f32_lowering(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple10> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = bf16, rhs = bf16, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @bf16_bf16_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @bf16_bf16_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 1 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple10> @target
+
+func.def target(@target) @bf16_bf16_f32_lowering(%lhs_data: vector<16xbf16>, %rhs_data: vector<16xbf16>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xbf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple10> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f32, rhs = f32, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f32_f32_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f32_f32_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple10> @target
+
+func.def target(@target) @f32_f32_f32_lowering(%lhs_data: vector<16xf32>, %rhs_data: vector<16xf32>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf32>, vector<16xf32>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple10> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = bf16, accumulator = f32>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f16_bf16_f32_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f16_bf16_f32_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple10> @target
+
+func.def target(@target) @f16_bf16_f32_lowering(%lhs_data: vector<16xf16>, %rhs_data: vector<16xbf16>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xbf16>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple10> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f16>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @f16_f16_f16_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @f16_f16_f16_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple10> @target
+
+func.def target(@target) @f16_f16_f16_lowering(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>, %init_data: vector<8xf16>) -> (f16) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf16>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf16>
+  %e = vector.extract %d[3] : vector<8xf16> -> f16
+  func.return %e : f16
+}
+
+// ====
+// RUN: emit source-low output=low
+
+metal.target<apple10> @target
+
+template.decl @check.wave32_tile() -> (i32)
+
+template.def<@check.wave32_tile> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = bf16, rhs = bf16, accumulator = bf16>] priority(10) @native() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+template.def<@check.wave32_tile> priority(1) @reference() -> (i32) {
+  %provider = scalar.constant 0 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @bf16_bf16_bf16_capability() -> (i32) {
+  %provider = template.apply<@check.wave32_tile>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @bf16_bf16_bf16_capability() -> (reg<metal.value : i32>) asm {
+  %provider = const 0 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=none
+
+metal.target<apple10> @target
+
+func.def target(@target) @bf16_bf16_bf16_lowering(%lhs_data: vector<16xbf16>, %rhs_data: vector<16xbf16>, %init_data: vector<8xbf16>) -> (bf16) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xbf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xbf16>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xbf16>, vector<16xbf16>, vector<8xbf16>
+  %e = vector.extract %d[3] : vector<8xbf16> -> bf16
+  func.return %e : bf16
+}

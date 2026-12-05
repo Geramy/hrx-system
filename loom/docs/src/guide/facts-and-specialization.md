@@ -394,8 +394,9 @@ template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 1
 }
 ```
 
-`#target.matrix.mma` holds when the target executes one native
-multiply-accumulate of the M x N x K tile, with these `lhs` (M x K), `rhs`
+`#target.matrix.mma` holds when the target executes the M x N x K
+multiply-accumulate natively, as one instruction or a fixed sequence of native
+steps rather than a reference expansion, with these `lhs` (M x K), `rhs`
 (K x N), and `accumulator` (M x N, also the result) element types, in the
 registers of one subgroup. Element types are `f16`, `bf16`, `f32`, `f64`, `i8`
 and `i32`. Each target family answers from the legality data its own lowering
@@ -407,15 +408,16 @@ lowers to a native primitive:
   processor proves only the rows common to its members; the rest are unknown.
 - Metal answers from its tensor-operation and `simdgroup_matrix` tables.
   Apple GPU family 10 runs every tile with M, N and K in {16, 32} except
-  16x16x16 on its neural accelerators; every family runs 8x8x8
-  `simdgroup_matrix` tiles.
+  16x16x16 on its neural accelerators. Every family runs 8x8x8
+  `simdgroup_matrix` tiles, and runs a wave32 16x16x16 tile with f16 or bf16
+  operands and an f32 accumulator as eight of those steps.
 - Families without a matrix capability answer false.
 
 The requirement does not imply a subgroup size. CDNA3 runs a 16x16x16 f16 tile
 on wave64 MFMA, so a provider whose body depends on the wave32 WMMA fragment
 layout states both `#target.subgroup.size<32>` and the tile. Conversely,
-`#target.subgroup.size<32>` alone also holds on Metal, which runs 16x16x16
-tiles only through a distributed reference.
+`#target.subgroup.size<32>` alone holds on every Metal family, which lowers a
+wave32 16x16x16 product only for the operand and accumulator types above.
 
 Use an exact `target(@symbol)` provider only when target identity itself is an
 applicability requirement. Most reusable providers stay targetless and name the

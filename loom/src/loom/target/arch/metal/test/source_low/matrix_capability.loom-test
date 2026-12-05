@@ -1,9 +1,8 @@
 // RUN: emit source-low output=low
 
 // Providers select on matrix capability. Family 10 runs a 16x32x16 f16 tile
-// natively on its neural accelerators. Its 16x16x16 tile is a distributed
-// reference over simdgroup_matrix steps, so the WMMA-shaped provider does not
-// apply even though the subgroup size is 32.
+// natively on its neural accelerators, so that provider outranks the
+// WMMA-shaped one its simdgroup_matrix tiles also satisfy.
 metal.target<apple10> @target
 
 template.decl @guide.tile_mma() -> (i32)
@@ -37,8 +36,8 @@ low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @selected_pr
 // ====
 // RUN: emit source-low output=low
 
-// Family 9 has neither a neural accelerator nor a native 16x16x16 tile, so the
-// portable provider applies.
+// Family 9 has no neural accelerator. Its simdgroup_matrix runs the wave32
+// 16x16x16 tile as eight 8x8x8 steps, so the WMMA-shaped provider applies.
 metal.target<apple9> @target
 
 template.decl @guide.tile_mma() -> (i32)
@@ -65,6 +64,6 @@ func.def public target(@target) @selected_provider() -> (i32) {
 
 // ----
 low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @selected_provider() -> (reg<metal.value : i32>) asm {
-  %provider = const 1 : reg<metal.value : i32>
+  %provider = const 20 : reg<metal.value : i32>
   return %provider
 }

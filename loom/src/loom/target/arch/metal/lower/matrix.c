@@ -317,11 +317,7 @@ iree_status_t loom_metal_descriptor_matrix_query(
     if (!loom_metal_simdgroup_matrix_is_available(environment)) {
       reason = IREE_SV("simdgroup_matrix_feature");
       rejection = LOOM_CONTRACT_REJECTION_CAPABILITY;
-    } else if (contract_request->accumulator.numeric_type !=
-                   LOOM_CONTRACT_NUMERIC_F32 ||
-               contract_request->lhs.numeric_type ==
-                   LOOM_CONTRACT_NUMERIC_F32 ||
-               !loom_metal_simdgroup_matrix_types_are_supported(
+    } else if (!loom_metal_wave32_mma_types_are_supported(
                    contract_request->lhs.numeric_type,
                    contract_request->rhs.numeric_type,
                    contract_request->accumulator.numeric_type,

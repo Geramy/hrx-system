@@ -79,12 +79,23 @@ TEST(MetalMatrixCapabilityTest, TensorOpsConfigCarriesTheDescriptorFeature) {
             0u);
 }
 
+TEST(MetalMatrixCapabilityTest, Wave32TileRunsOnSimdgroupMatrix) {
+  for (uint8_t selector : {kApple9, kApple10}) {
+    EXPECT_EQ(Evaluate(selector, 16, 16, 16, kF16, kF32),
+              LOOM_TARGET_CONDITION_MATCH);
+    EXPECT_EQ(Evaluate(selector, 16, 16, 16, kBF16, kF32),
+              LOOM_TARGET_CONDITION_MATCH);
+    // The native tiles accumulate in f32 and convert 16-bit operands only.
+    EXPECT_EQ(Evaluate(selector, 16, 16, 16, kF16, kF16),
+              LOOM_TARGET_CONDITION_REJECT);
+    EXPECT_EQ(Evaluate(selector, 16, 16, 16, kBF16, kBF16),
+              LOOM_TARGET_CONDITION_REJECT);
+    EXPECT_EQ(Evaluate(selector, 16, 16, 16, kF32, kF32),
+              LOOM_TARGET_CONDITION_REJECT);
+  }
+}
+
 TEST(MetalMatrixCapabilityTest, RejectsShapesWithoutNativeMultiplyAccumulate) {
-  // 16x16x16 is the distributed wave32 reference over 8x8x8 steps.
-  EXPECT_EQ(Evaluate(kApple10, 16, 16, 16, kF16, kF32),
-            LOOM_TARGET_CONDITION_REJECT);
-  EXPECT_EQ(Evaluate(kApple9, 16, 16, 16, kF16, kF32),
-            LOOM_TARGET_CONDITION_REJECT);
   // Family 9 has no neural accelerators.
   EXPECT_EQ(Evaluate(kApple9, 16, 32, 16, kF16, kF32),
             LOOM_TARGET_CONDITION_REJECT);

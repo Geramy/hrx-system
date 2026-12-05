@@ -157,12 +157,13 @@ typedef struct loom_target_matrix_mma_query_t {
 } loom_target_matrix_mma_query_t;
 
 // Answers whether the target described by |facts| executes the multiply-
-// accumulate in |query| as one native instruction that its source lowering
-// accepts for a plain register-resident vector.mma. The answer comes from the
-// family's own legality data: MATCH exactly when lowering selects a native
-// primitive, REJECT when it does not, and UNKNOWN when |facts| leave a choice
-// lowering depends on open (for example a generic processor or an unselected
-// subgroup size). Cannot fail.
+// accumulate in |query| natively, without a reference expansion, when its
+// source lowering meets a plain register-resident vector.mma of that tile. The
+// native form may be one instruction or a fixed sequence of native steps. The
+// answer comes from the family's own legality data: MATCH exactly when lowering
+// selects a native primitive, REJECT when it does not, and UNKNOWN when |facts|
+// leave a choice lowering depends on open (for example a generic processor or
+// an unselected subgroup size). Cannot fail.
 typedef loom_target_condition_outcome_t (
     *loom_target_fact_evaluate_matrix_mma_fn_t)(
     const loom_target_facts_t* facts,

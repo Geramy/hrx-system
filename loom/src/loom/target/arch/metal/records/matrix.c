@@ -24,6 +24,16 @@ bool loom_metal_simdgroup_matrix_types_are_supported(
           accumulator == LOOM_CONTRACT_NUMERIC_F16);
 }
 
+bool loom_metal_wave32_mma_types_are_supported(
+    loom_contract_numeric_type_t lhs, loom_contract_numeric_type_t rhs,
+    loom_contract_numeric_type_t accumulator,
+    loom_contract_numeric_type_t result) {
+  return lhs != LOOM_CONTRACT_NUMERIC_F32 &&
+         accumulator == LOOM_CONTRACT_NUMERIC_F32 &&
+         loom_metal_simdgroup_matrix_types_are_supported(lhs, rhs, accumulator,
+                                                         result);
+}
+
 // Metal 4 tensor-operation matmul2d over register operands of one SIMD-group
 // (execution_simdgroup, every operand a cooperative tensor), measured on M5
 // (bd-28z.8.7.7). Each operand is a row-major grid of 16x16 blocks holding 8
@@ -97,9 +107,8 @@ static bool loom_metal_tensor_ops_matmul_fits_carrier(int64_t m, int64_t n,
 }
 
 // Mirrors the order of loom_metal_descriptor_matrix_query: neural-accelerator
-// matmul2d first, then the shader cores' simdgroup_matrix. The 16x16x16 wave32
-// realization is a distributed reference over 8x8x8 steps, not one native
-// multiply-accumulate.
+// matmul2d first, then the shader cores' simdgroup_matrix, which runs a wave32
+// 16x16x16 product as eight 8x8x8 steps on native accumulator tiles.
 loom_target_condition_outcome_t loom_metal_target_facts_evaluate_matrix_mma(
     const loom_target_facts_t* facts,
     const loom_target_matrix_mma_query_t* query) {
@@ -127,6 +136,14 @@ loom_target_condition_outcome_t loom_metal_target_facts_evaluate_matrix_mma(
                                                 query->k) &&
       loom_metal_tensor_ops_matmul_types_are_supported(lhs, rhs, accumulator,
                                                        accumulator)) {
+    return LOOM_TARGET_CONDITION_MATCH;
+  }
+  if (iree_all_bits_set(features, LOOM_METAL_MATRIX_FEATURE_SIMDGROUP_MATRIX) &&
+      query->m == LOOM_METAL_WAVE32_MMA_SIZE &&
+      query->n == LOOM_METAL_WAVE32_MMA_SIZE &&
+      query->k == LOOM_METAL_WAVE32_MMA_SIZE &&
+      loom_metal_wave32_mma_types_are_supported(lhs, rhs, accumulator,
+                                                accumulator)) {
     return LOOM_TARGET_CONDITION_MATCH;
   }
   if (iree_all_bits_set(features, LOOM_METAL_MATRIX_FEATURE_SIMDGROUP_MATRIX) &&
