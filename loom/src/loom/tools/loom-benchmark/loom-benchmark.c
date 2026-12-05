@@ -18,6 +18,9 @@
 #ifndef LOOM_BENCHMARK_HAVE_AMDGPU
 #define LOOM_BENCHMARK_HAVE_AMDGPU 0
 #endif  // LOOM_BENCHMARK_HAVE_AMDGPU
+#ifndef LOOM_BENCHMARK_HAVE_METAL_METALLIB
+#define LOOM_BENCHMARK_HAVE_METAL_METALLIB 0
+#endif  // LOOM_BENCHMARK_HAVE_METAL_METALLIB
 #ifndef LOOM_BENCHMARK_HAVE_SPIRV
 #define LOOM_BENCHMARK_HAVE_SPIRV 0
 #endif  // LOOM_BENCHMARK_HAVE_SPIRV
@@ -31,14 +34,18 @@
 #define LOOM_BENCHMARK_HAVE_VM 0
 #endif  // LOOM_BENCHMARK_HAVE_VM
 
-#define LOOM_BENCHMARK_HAVE_ANY_DEVICE_PROVIDER               \
-  (LOOM_BENCHMARK_HAVE_AMDGPU || LOOM_BENCHMARK_HAVE_SPIRV || \
-   LOOM_BENCHMARK_HAVE_TASK || LOOM_BENCHMARK_HAVE_XDNA)
+#define LOOM_BENCHMARK_HAVE_ANY_DEVICE_PROVIDER                        \
+  (LOOM_BENCHMARK_HAVE_AMDGPU || LOOM_BENCHMARK_HAVE_METAL_METALLIB || \
+   LOOM_BENCHMARK_HAVE_SPIRV || LOOM_BENCHMARK_HAVE_TASK ||            \
+   LOOM_BENCHMARK_HAVE_XDNA)
 
 #if LOOM_BENCHMARK_HAVE_AMDGPU
 #include "loom/tooling/target/amdgpu/testbench_requirements.h"
 #include "loomc/target/amdgpu/iree_hal.h"
 #endif  // LOOM_BENCHMARK_HAVE_AMDGPU
+#if LOOM_BENCHMARK_HAVE_METAL_METALLIB
+#include "loomc/target/metal/iree_hal.h"
+#endif  // LOOM_BENCHMARK_HAVE_METAL_METALLIB
 #if LOOM_BENCHMARK_HAVE_SPIRV
 #include "loom/tooling/target/spirv/testbench_requirements.h"
 #include "loomc/target/spirv/iree_hal.h"
@@ -137,6 +144,12 @@ int main(int argc, char** argv) {
           .provider = loomc_amdgpu_iree_hal_target_provider(),
       },
 #endif  // LOOM_BENCHMARK_HAVE_AMDGPU
+#if LOOM_BENCHMARK_HAVE_METAL_METALLIB
+      {
+          .driver_name = IREE_SV("metal"),
+          .provider = loomc_metal_metallib_iree_hal_target_provider(),
+      },
+#endif  // LOOM_BENCHMARK_HAVE_METAL_METALLIB
 #if LOOM_BENCHMARK_HAVE_SPIRV
       {
           .driver_name = IREE_SV("vulkan"),

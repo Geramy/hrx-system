@@ -75,3 +75,5 @@ check.scenario @wide_values {
   }
   check.return
 }
+
+check.benchmark<@wide_values> @wide_benchmark

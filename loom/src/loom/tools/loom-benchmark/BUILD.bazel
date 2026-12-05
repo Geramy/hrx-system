@@ -49,6 +49,16 @@ _SPIRV_VULKAN_TARGET_DEPS = iree_select({
     "//conditions:default": [],
 })
 
+_METAL_TARGET_COPTS = iree_select({
+    "//loom/config/execute:metal_metallib_hal": ["-DLOOM_BENCHMARK_HAVE_METAL_METALLIB=1"],
+    "//conditions:default": [],
+})
+
+_METAL_TARGET_DEPS = iree_select({
+    "//loom/config/execute:metal_metallib_hal": ["//loom/binding/c/target/metal:iree_hal"],
+    "//conditions:default": [],
+})
+
 _XDNA_TARGET_COPTS = iree_select({
     "//loom/config/execute:aie2p_xdna_hal": ["-DLOOM_BENCHMARK_HAVE_XDNA=1"],
     "//conditions:default": [],
@@ -83,6 +93,7 @@ _VM_TARGET_DEPS = iree_select({
 
 _LOOM_BENCHMARK_TARGET_COPTS = (
     _AMDGPU_TARGET_COPTS +
+    _METAL_TARGET_COPTS +
     _SPIRV_VULKAN_TARGET_COPTS +
     _TASK_TARGET_COPTS +
     _VM_TARGET_COPTS +
@@ -91,6 +102,7 @@ _LOOM_BENCHMARK_TARGET_COPTS = (
 
 _LOOM_BENCHMARK_TARGET_DEPS = (
     _AMDGPU_TARGET_DEPS +
+    _METAL_TARGET_DEPS +
     _SPIRV_VULKAN_TARGET_DEPS +
     _TASK_TARGET_DEPS +
     _VM_TARGET_DEPS +
