@@ -82,14 +82,15 @@ run_ctest_phase() {
 }
 
 run_ctest_phase sync_debug LOOM_METAL_JOURNAL_SYNC=full LOOM_METAL_JOURNAL_DEBUG_GROUPS=1
-check_phase sync_debug --expect-kernel copy_i32 --expect-debug-groups
+check_phase sync_debug --expect-kernel copy_i32 --expect-debug-groups \
+  --expect-abandon INVALID_ARGUMENT
 if ! grep -h ' ev=device_create ' "$OUT_DIR"/sync_debug/journal.*.log | grep -q ' sync=full '; then
   echo "FAIL [sync_debug] device_create does not report sync=full"
   FAILED=1
 fi
 
 run_ctest_phase defaults LOOM_METAL_JOURNAL_OSLOG=1
-check_phase defaults --expect-kernel copy_i32
+check_phase defaults --expect-kernel copy_i32 --expect-abandon INVALID_ARGUMENT
 
 if [[ ${#WORKLOAD[@]} -gt 0 ]]; then
   mkdir -p "$OUT_DIR/workload"

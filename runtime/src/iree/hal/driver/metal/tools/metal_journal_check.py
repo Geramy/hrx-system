@@ -182,7 +182,9 @@ def report(records):
     return 0
 
 
-def check(records, errors, expect_kernels, expect_debug_groups):
+def check(records, errors, expect_kernels, expect_debug_groups,
+          expect_abandons=()):
+    allowed_abandons = list(expect_abandons)
     devices = group_by_device(records)
     if not devices:
         errors.append("journal has no records")
@@ -222,6 +224,9 @@ def check(records, errors, expect_kernels, expect_debug_groups):
             if seq not in commits:
                 errors.append(f"{name}: complete without commit for seq={seq}")
         for record in device_records:
+            if record["ev"] == "abandon" and record.get("status") in allowed_abandons:
+                allowed_abandons.remove(record["status"])
+                continue
             if record["ev"] in ("watchdog", "abandon"):
                 event, where = record["ev"], record["_where"]
                 errors.append(f"{name}: unexpected {event}: {where}")
@@ -257,6 +262,9 @@ def main():
     check_parser.add_argument("journals", nargs="+")
     check_parser.add_argument("--expect-kernel", action="append", default=[])
     check_parser.add_argument("--expect-debug-groups", action="store_true")
+    check_parser.add_argument(
+        "--expect-abandon", action="append", default=[], metavar="STATUS",
+        help="allow one abandoned submission with this status per use")
     args = parser.parse_args()
     errors = []
     records = read_records(args.journals, errors)
@@ -264,7 +272,8 @@ def main():
         for error in errors:
             print(f"MALFORMED {error}")
         return report(records)
-    return check(records, errors, args.expect_kernel, args.expect_debug_groups)
+    return check(records, errors, args.expect_kernel, args.expect_debug_groups,
+                 args.expect_abandon)
 
 
 if __name__ == "__main__":
