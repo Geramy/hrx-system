@@ -11,6 +11,7 @@
 #include "iree/base/internal/math.h"
 #include "loom/decision/predicate.h"
 #include "loom/ir/structural_hash.h"
+#include "loom/util/fact_extensions.h"
 #include "loom/util/adaptive_sort.h"
 
 static iree_status_t loom_kernel_class_allocate_array(
@@ -1079,6 +1080,35 @@ static iree_status_t loom_kernel_class_collection_initialize(
   return iree_ok_status();
 }
 
+// Returns the proven alignment of the address a launch passes for one argument.
+// A view passes its base address, aligned to both its byte origin and its
+// offset from that origin.
+static uint32_t loom_kernel_class_site_alignment(
+    const loom_fact_context_t* context, loom_value_facts_t facts) {
+  uint64_t alignment = 1;
+  loom_value_fact_buffer_reference_t buffer = {0};
+  loom_value_fact_view_reference_t view = {0};
+  if (loom_value_facts_query_buffer_reference(context, facts, &buffer)) {
+    alignment = buffer.minimum_alignment;
+  } else if (loom_value_facts_query_view_reference(context, facts, &view)) {
+    alignment = loom_value_fact_view_root_alignment(&view);
+    int64_t offset = 0;
+    if (!loom_value_facts_as_exact_i64(view.base_byte_offset, &offset) ||
+        offset != 0) {
+      const uint64_t offset_alignment =
+          view.minimum_alignment ? view.minimum_alignment : 1;
+      alignment = iree_min(alignment, offset_alignment);
+    }
+  }
+  if (alignment <= 1) {
+    return 1;
+  }
+  // Keep the largest power of two dividing the proof, within uint32_t.
+  alignment &= ~(alignment - 1);
+  return alignment > (UINT64_C(1) << 31) ? (uint32_t)1 << 31
+                                         : (uint32_t)alignment;
+}
+
 static iree_status_t loom_kernel_class_collection_finalize(
     const loom_kernel_class_collection_state_t* state,
     const loom_module_t* site_module, iree_arena_allocator_t* arena,
@@ -1089,18 +1119,28 @@ static iree_status_t loom_kernel_class_collection_finalize(
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       arena, partition->class_count, sizeof(*classes), (void**)&classes));
   memset(classes, 0, partition->class_count * sizeof(*classes));
+  const iree_host_size_t argument_slot_count =
+      (iree_host_size_t)partition->class_count *
+      classifier->kernel_argument_count;
   loom_value_facts_t* argument_facts = NULL;
   IREE_RETURN_IF_ERROR(loom_kernel_class_allocate_array(
-      arena,
-      (iree_host_size_t)partition->class_count *
-          classifier->kernel_argument_count,
-      sizeof(*argument_facts), (void**)&argument_facts));
+      arena, argument_slot_count, sizeof(*argument_facts),
+      (void**)&argument_facts));
+  uint32_t* argument_alignments = NULL;
+  IREE_RETURN_IF_ERROR(loom_kernel_class_allocate_array(
+      arena, argument_slot_count, sizeof(*argument_alignments),
+      (void**)&argument_alignments));
   for (uint32_t i = 0; i < partition->class_count; ++i) {
     classes[i].trace_id = state->trace_ids[i];
     classes[i].argument_facts =
         argument_facts ? argument_facts + (iree_host_size_t)i *
                                               classifier->kernel_argument_count
                        : NULL;
+    classes[i].argument_alignments =
+        argument_alignments
+            ? argument_alignments +
+                  (iree_host_size_t)i * classifier->kernel_argument_count
+            : NULL;
     const loom_kernel_class_shape_binding_t* binding =
         state->bindings ? state->bindings[i] : NULL;
     if (!binding) {
@@ -1119,14 +1159,21 @@ static iree_status_t loom_kernel_class_collection_finalize(
   for (iree_host_size_t i = 0; i < state->site_count; ++i) {
     loom_kernel_class_t* entry = &classes[partition->site_classes[i]];
     loom_value_facts_t* facts = (loom_value_facts_t*)entry->argument_facts;
+    uint32_t* alignments = (uint32_t*)entry->argument_alignments;
     for (uint16_t j = 0; j < classifier->kernel_argument_count; ++j) {
       loom_value_facts_t observed = loom_value_fact_table_lookup(
           state->sites[i].facts, state->sites[i].argument_values[j]);
+      // Reference facts are context-local, so carry their alignment out of
+      // the site's context before the join drops the extension.
+      const uint32_t alignment = loom_kernel_class_site_alignment(
+          &state->sites[i].facts->context, observed);
       observed.extension_id = LOOM_VALUE_FACT_EXTENSION_ID_NONE;
       if (!entry->member_count) {
         facts[j] = observed;
+        alignments[j] = alignment;
       } else {
         loom_value_facts_meet(&facts[j], &observed, &facts[j]);
+        alignments[j] = iree_min(alignments[j], alignment);
       }
     }
     ++entry->member_count;

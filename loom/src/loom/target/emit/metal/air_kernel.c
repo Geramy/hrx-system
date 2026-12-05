@@ -1009,6 +1009,23 @@ static iree_status_t loom_metal_air_emit_workgroup_storage_exit(
   return iree_ok_status();
 }
 
+// Returns the per-binding alignments the ABI layout publishes, in binding
+// order, or an empty attribute when no binding states one.
+static loom_attribute_t loom_metal_air_binding_alignments(
+    const loom_module_t* module, const loom_op_t* function_op) {
+  const loom_named_attr_slice_t layout =
+      loom_low_function_abi_layout(function_op);
+  for (iree_host_size_t i = 0; i < layout.count; ++i) {
+    if (layout.entries[i].value.kind == LOOM_ATTR_I64_ARRAY &&
+        iree_string_view_equal(
+            loom_string_table_get(&module->strings, layout.entries[i].name_id),
+            IREE_SV("binding_alignments"))) {
+      return layout.entries[i].value;
+    }
+  }
+  return loom_attr_absent();
+}
+
 static const loom_func_type_data_t* loom_metal_air_logical_signature(
     const loom_module_t* module, const loom_op_t* function_op) {
   const loom_named_attr_slice_t layout =
@@ -1160,6 +1177,25 @@ static iree_status_t loom_metal_air_emit_prologue(
         metadata, "%s[%.*s].workgroup_storage_pool=%u,%u\n", prefix,
         (int)name.size, name.data, state->workgroup_storage_offset,
         state->workgroup_storage_bytes));
+  }
+  const loom_attribute_t binding_alignments =
+      loom_metal_air_binding_alignments(state->module, state->function_op);
+  if (binding_alignments.kind == LOOM_ATTR_I64_ARRAY &&
+      binding_alignments.count != binding_count) {
+    return loom_metal_air_reject(
+        state, state->function_op,
+        "binding alignments matching the kernel's bindings");
+  }
+  for (uint16_t i = 0; binding_alignments.kind == LOOM_ATTR_I64_ARRAY &&
+                       i < binding_alignments.count;
+       ++i) {
+    const int64_t alignment = binding_alignments.i64_array[i];
+    if (alignment <= 1) {
+      continue;
+    }
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+        metadata, "%s[%.*s].binding.%u=%" PRId64 ",0\n", prefix,
+        (int)name.size, name.data, (unsigned)i, alignment));
   }
   if (signature == NULL) {
     return iree_ok_status();

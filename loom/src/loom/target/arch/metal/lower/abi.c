@@ -114,11 +114,24 @@ iree_status_t loom_metal_map_abi_layout(
   }
   iree_host_size_t direct_argument_count = 0;
   loom_module_t* module = loom_low_lower_context_module(context);
+  // Bindings in signature order, each with the alignment the kernel states.
+  int64_t* binding_alignments = NULL;
+  uint16_t binding_count = 0;
+  bool has_binding_alignment = false;
+  if (parameter_count != 0) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        &module->arena, parameter_count, sizeof(*binding_alignments),
+        (void**)&binding_alignments));
+  }
   for (uint16_t i = 0; i < parameter_count; ++i) {
     if (argument_map[i].kind == LOOM_LOW_LOWER_ABI_ARGUMENT_RESOURCE) {
       // The HAL interface receives bindings as buffers; the low carrier is the
       // device address read from the binding table.
       parameter_types[i] = loom_type_buffer();
+      const uint64_t alignment =
+          loom_low_lower_context_argument_alignment(context, i);
+      binding_alignments[binding_count++] = (int64_t)alignment;
+      has_binding_alignment |= alignment > 1;
     } else {
       parameter_types[i] = loom_module_value_type(module, source_arguments[i]);
       ++direct_argument_count;
@@ -134,13 +147,26 @@ iree_status_t loom_metal_map_abi_layout(
   loom_string_id_t signature_key = LOOM_STRING_ID_INVALID;
   IREE_RETURN_IF_ERROR(
       loom_module_intern_string(module, IREE_SV("signature"), &signature_key));
-  loom_named_attr_t* field = NULL;
-  IREE_RETURN_IF_ERROR(
-      iree_arena_allocate(scratch_arena, sizeof(*field), (void**)&field));
-  *field = (loom_named_attr_t){
+  loom_named_attr_t* fields = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(scratch_arena, 2,
+                                                 sizeof(*fields),
+                                                 (void**)&fields));
+  uint16_t field_count = 0;
+  if (has_binding_alignment) {
+    // The emitter publishes these so the runtime rejects a dispatch whose
+    // binding address breaks the kernel's stated precondition.
+    loom_string_id_t alignments_key = LOOM_STRING_ID_INVALID;
+    IREE_RETURN_IF_ERROR(loom_module_intern_string(
+        module, IREE_SV("binding_alignments"), &alignments_key));
+    fields[field_count++] = (loom_named_attr_t){
+        .name_id = alignments_key,
+        .value = loom_attr_i64_array(binding_alignments, binding_count),
+    };
+  }
+  fields[field_count++] = (loom_named_attr_t){
       .name_id = signature_key,
       .value = loom_attr_type(loom_module_lookup_type_id(module, signature)),
   };
-  *out_abi_layout = loom_make_named_attr_slice(field, 1);
+  *out_abi_layout = loom_make_named_attr_slice(fields, field_count);
   return iree_ok_status();
 }

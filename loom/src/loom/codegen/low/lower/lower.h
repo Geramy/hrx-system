@@ -1430,6 +1430,13 @@ uint16_t loom_low_lower_source_memory_root_argument_index(
     const loom_low_lower_context_t* context,
     const loom_low_source_memory_access_plan_t* source_plan);
 
+// Returns the address alignment the source function states for entry argument
+// |argument_index| through a buffer.assume.alignment in its entry block, or one
+// when it states none. Such a statement is an unconditional precondition of
+// every invocation, so a target ABI may publish it as a binding requirement.
+uint64_t loom_low_lower_context_argument_alignment(
+    const loom_low_lower_context_t* context, uint16_t argument_index);
+
 // Returns the mapped ABI argument records for every source function argument.
 // Resource entries may not appear in the emitted low function signature; this
 // preserves the authored source boundary for target ABI metadata callbacks.

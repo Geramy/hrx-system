@@ -14,6 +14,7 @@
 #include "loom/ir/input_contract.h"
 #include "loom/ir/module.h"
 #include "loom/ir/scalar_type.h"
+#include "loom/ops/buffer/ops.h"
 #include "loom/ops/index/ops.h"
 #include "loom/ops/scalar/ops.h"
 #include "loom/ops/special_values.h"
@@ -423,6 +424,31 @@ static iree_status_t loom_kernel_class_materialize_argument_facts(
       loom_attr_predicate_list(predicates, (uint16_t)count));
 }
 
+// States the address alignment every launch site of the class proves for its
+// buffer arguments. The specialized kernel takes it as a precondition; the
+// target ABI may publish it so a dispatch that violates it is rejected.
+static iree_status_t loom_kernel_class_materialize_argument_alignments(
+    loom_func_like_t kernel, const uint32_t* argument_alignments,
+    uint16_t specialization_count, loom_rewriter_t* rewriter) {
+  loom_block_t* block = loom_region_entry_block(loom_func_like_body(kernel));
+  for (uint16_t i = specialization_count; i < block->arg_count; ++i) {
+    const loom_value_id_t argument = block->arg_ids[i];
+    const loom_type_t type = loom_module_value_type(rewriter->module, argument);
+    if (argument_alignments[i] <= 1 || !loom_type_is_buffer(type) ||
+        !loom_module_value_has_uses(rewriter->module, argument)) {
+      continue;
+    }
+    loom_builder_set_before(&rewriter->builder, block->first_op);
+    loom_op_t* assume = NULL;
+    IREE_RETURN_IF_ERROR(loom_buffer_assume_alignment_build(
+        &rewriter->builder, &argument, 1, (int64_t)argument_alignments[i],
+        &type, 1, kernel.op->location, &assume));
+    IREE_RETURN_IF_ERROR(loom_rewriter_replace_all_uses_except(
+        rewriter, argument, loom_op_results(assume)[0], assume));
+  }
+  return iree_ok_status();
+}
+
 // A required extent can be an affine expression of several arguments whose
 // individual values vary within the class. Preserve that expression's proven
 // value without falsely specializing its inputs.
@@ -701,6 +727,12 @@ iree_status_t loom_kernel_class_materialize(
     status = loom_kernel_class_materialize_argument_facts(
         kernel, classifier->argument_facts,
         collection->classes[class_ordinal].argument_facts,
+        classifier->specialization_count, &rewriter);
+  }
+  if (iree_status_is_ok(status) && valid &&
+      classifier->kernel_argument_count != 0) {
+    status = loom_kernel_class_materialize_argument_alignments(
+        kernel, collection->classes[class_ordinal].argument_alignments,
         classifier->specialization_count, &rewriter);
   }
   if (iree_status_is_ok(status) && valid &&

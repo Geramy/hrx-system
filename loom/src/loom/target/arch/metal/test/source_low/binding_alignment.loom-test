@@ -1,0 +1,68 @@
+// RUN: emit source-low output=low
+
+// An alignment the kernel states for an entry argument in its entry block holds
+// at every dispatch. The ABI layout publishes it per binding so the runtime can
+// reject a dispatch that breaks it, and accesses through the root assume it.
+metal.target<apple9> @target
+
+kernel.def target(@target) export("copy_rows") @copy_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %input = buffer.assume.alignment %input_arg {minimum_alignment = 16} : buffer
+  %origin = index.constant 0 : offset
+  %in = buffer.view %input[%origin] : buffer -> view<64xi16>
+  %out = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %in[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %out[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({binding_alignments = [16, 1], signature = (buffer, buffer) -> ()}) export("copy_rows") workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @copy_rows() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output_arg = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %10 = const 0 : reg<metal.value : offset>
+  %11 = ptr.offset.device %input, %10
+  %value = load.device %11 {alignment = 16} : reg<metal.value : vector<8xi16>>
+  %14 = ptr.offset.device %output_arg, %10
+  store.device %14, %value {alignment = 2}
+  return
+}
+
+// ====
+
+// A statement that holds only on one path is not a dispatch precondition and
+// publishes nothing.
+metal.target<apple9> @target
+
+kernel.def target(@target) export("guarded") @guarded() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%flag: i1, %input_arg: buffer, %output_arg: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  scf.if %flag {
+    %input = buffer.assume.alignment %input_arg {minimum_alignment = 16} : buffer
+    %in = buffer.view %input[%origin] : buffer -> view<64xi16>
+    %value = vector.load %in[0] : view<64xi16> -> vector<8xi16>
+    vector.store %value, %out[0] : vector<8xi16>, view<64xi16>
+  }
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (i1, buffer, buffer) -> ()}) export("guarded") workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @guarded(%flag: reg<metal.value : i1>) asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output_arg = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  low.cond_br %flag, ^_bb1, ^_bb2 : reg<metal.value : i1>
+^_bb1:
+  %12 = const 0 : reg<metal.value : offset>
+  %13 = ptr.offset.device %input, %12
+  %value = load.device %13 {alignment = 16} : reg<metal.value : vector<8xi16>>
+  %16 = ptr.offset.device %output_arg, %12
+  store.device %16, %value {alignment = 2}
+  low.br ^_bb2
+^_bb2:
+  return
+}

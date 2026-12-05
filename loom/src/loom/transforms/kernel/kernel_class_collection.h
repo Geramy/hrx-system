@@ -112,6 +112,10 @@ typedef struct loom_kernel_class_t {
   // Context-local extensions are not retained across publication.
   const loom_value_facts_t* argument_facts;
 
+  // Minimum power-of-two byte alignment of each argument's address at every
+  // site in this class, in ABI order. One for scalars and unproven addresses.
+  const uint32_t* argument_alignments;
+
   // Structural facts shared by every site, independently of argument joins.
   const loom_kernel_class_shape_value_t* shape_values;
 

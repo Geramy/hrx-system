@@ -16,6 +16,7 @@
 #include "loom/error/error_catalog.h"
 #include "loom/ir/context.h"
 #include "loom/ir/module.h"
+#include "loom/ops/buffer/ops.h"
 #include "loom/ops/cfg/ops.h"
 #include "loom/ops/low/ops.h"
 #include "loom/ops/type_registry.h"
@@ -346,6 +347,36 @@ uint16_t loom_low_lower_source_memory_root_argument_index(
     return UINT16_MAX;
   }
   return loom_value_def_index(root_value);
+}
+
+uint64_t loom_low_lower_context_argument_alignment(
+    const loom_low_lower_context_t* context, uint16_t argument_index) {
+  if (!loom_func_like_isa(context->source_function)) {
+    return 1;
+  }
+  const loom_region_t* body = loom_func_like_body(context->source_function);
+  if (body == NULL || body->block_count == 0) {
+    return 1;
+  }
+  const loom_block_t* entry = loom_region_const_entry_block(body);
+  if (argument_index >= entry->arg_count) {
+    return 1;
+  }
+  const loom_value_t* argument =
+      loom_module_value(context->module, entry->arg_ids[argument_index]);
+  uint64_t alignment = 1;
+  const loom_use_t* use = NULL;
+  loom_value_for_each_use(argument, use) {
+    const loom_op_t* user = loom_use_user_op(*use);
+    if (!loom_buffer_assume_alignment_isa(user) ||
+        user->parent_block != entry) {
+      continue;
+    }
+    const uint64_t stated =
+        (uint64_t)loom_buffer_assume_alignment_minimum_alignment(user);
+    alignment = iree_max(alignment, stated);
+  }
+  return alignment;
 }
 
 const loom_low_lower_abi_argument_t* loom_low_lower_context_argument_map(

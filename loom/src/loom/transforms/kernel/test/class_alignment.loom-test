@@ -1,0 +1,105 @@
+// Every launch site of the class proves its buffer address alignment from the
+// allocation it passes. The published kernel states the smallest of them as a
+// precondition on that argument, so its accesses may assume it.
+// RUN: emit command-program @aligned kernels
+
+kernel.def @copy_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %origin = index.constant 0 : offset
+  %input = buffer.view %input_arg[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %input[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+command.def public @aligned() launch(%output: buffer) {
+  %bytes = index.constant 128 : offset
+  %wide = buffer.alloca<global> align(256) %bytes : buffer
+  %narrow = buffer.alloca<global> align(16) %bytes : buffer
+  kernel.launch @copy_rows(%wide, %output) : (buffer, buffer)
+  kernel.launch @copy_rows(%narrow, %output) : (buffer, buffer)
+  command.return
+}
+
+// ----
+low.func.def public retain target<cmd.core> abi(command_program) abi_layout({entry_count = 1, executable_count = 1, fixed_buffer_count = 0, rebindable_binding_count = 2}) @aligned() asm {
+  %19 = resource<command_input> {index = 0, source_type = buffer} : reg<cmd.binding>
+  %20 = resource<command_input> {index = 1, source_type = buffer} : reg<cmd.binding>
+  %21 = resource<command_input> {index = 0, source_type = index} : reg<cmd.executable>
+  %22 = resource<command_input> {index = 0, source_type = index} : reg<cmd.entry>
+  %23 = cmd.constant.u64 0
+  %24 = cmd.constant.u64 -1
+  %25 = cmd.constant.u64 128
+  %26 = cmd.constant.u32 1
+  cmd.dispatch.direct<%21, %22>[%26, %26, %26](%20, %23, %25, %19, %23, %24)
+  cmd.dispatch.direct.barrier<%21, %22>[%26, %26, %26](%20, %25, %25, %19, %23, %24)
+  return
+}
+kernel.def retain @copy_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %3 = buffer.assume.alignment %input_arg {minimum_alignment = 16} : buffer
+  %origin = index.constant 0 : offset
+  %input = buffer.view %3[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %input[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+// ====
+
+// One site passes a command input whose address is not proven. The class
+// minimum is one, so the kernel states nothing about that argument.
+// RUN: emit command-program @mixed kernels
+
+kernel.def @copy_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %origin = index.constant 0 : offset
+  %input = buffer.view %input_arg[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %input[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+command.def public @mixed() launch(%input: buffer, %output: buffer) {
+  %bytes = index.constant 128 : offset
+  %wide = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @copy_rows(%wide, %output) : (buffer, buffer)
+  kernel.launch @copy_rows(%input, %output) : (buffer, buffer)
+  command.return
+}
+
+// ----
+low.func.def public retain target<cmd.core> abi(command_program) abi_layout({entry_count = 1, executable_count = 1, fixed_buffer_count = 0, rebindable_binding_count = 3}) @mixed() asm {
+  %19 = resource<command_input> {index = 0, source_type = buffer} : reg<cmd.binding>
+  %20 = resource<command_input> {index = 1, source_type = buffer} : reg<cmd.binding>
+  %21 = resource<command_input> {index = 2, source_type = buffer} : reg<cmd.binding>
+  %22 = resource<command_input> {index = 0, source_type = index} : reg<cmd.executable>
+  %23 = resource<command_input> {index = 0, source_type = index} : reg<cmd.entry>
+  %24 = cmd.constant.u64 0
+  %25 = cmd.constant.u64 -1
+  %26 = cmd.constant.u64 128
+  %27 = cmd.constant.u32 1
+  cmd.dispatch.direct<%22, %23>[%27, %27, %27](%21, %24, %26, %20, %24, %25)
+  cmd.dispatch.direct.barrier<%22, %23>[%27, %27, %27](%19, %24, %25, %20, %24, %25)
+  return
+}
+kernel.def retain @copy_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %origin = index.constant 0 : offset
+  %input = buffer.view %input_arg[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %input[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}

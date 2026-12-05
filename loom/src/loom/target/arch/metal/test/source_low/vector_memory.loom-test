@@ -112,7 +112,7 @@ kernel.def target(@target) @aligned_rows() {
 }
 
 // ----
-low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @aligned_rows() asm {
+low.kernel.def target<metal.air.core>(@target) abi_layout({binding_alignments = [16, 16, 1], signature = (buffer, buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @aligned_rows() asm {
   %aligned_input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
   %aligned_output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
   %plain = resource<hal_binding> {index = 2, source_type = hal.buffer} : reg<metal.ptr.device>
