@@ -21,8 +21,6 @@
   _(OP_SUPPORTED, op_supported, "math.op.supported")                         \
   _(RECIPE_RSQRT_SQRT_DIV, recipe_rsqrt_sqrt_div,                            \
     "math.recipe.rsqrt_sqrt_div")                                            \
-  _(RECIPE_SQRT_FMA_CORRECTION_F32, recipe_sqrt_fma_correction_f32,          \
-    "math.recipe.sqrt_fma_correction_f32")                                   \
   _(RECIPE_WIDEN_F32_ROUND, recipe_widen_f32_round,                          \
     "math.recipe.widen_f32_round")                                           \
   _(RECIPE_LOGISTIC_EXP2_F32, recipe_logistic_exp2_f32,                      \
@@ -252,8 +250,9 @@ enum loom_metal_math_rule_e {
   LOOM_METAL_MATH_RULE_WIDEN_FP8 = 0,
   // bf16 arithmetic widens to f32 and rounds back.
   LOOM_METAL_MATH_RULE_WIDEN_BF16,
-  // Strict f32 square root through the shared exact-fma correction recipe.
-  LOOM_METAL_MATH_RULE_SQRT_EXACT_F32,
+  // Strict f32 square root as the precise AIR library function: correctly
+  // rounded for normal inputs, subnormal inputs flushed to signed zero.
+  LOOM_METAL_MATH_RULE_SQRT_PRECISE_F32,
   // Strict f32 reciprocal square root as correctly rounded sqrt then divide.
   LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32,
   // Strict f32 exp2 as the precise AIR library function: within 1.18 ulp for
@@ -286,15 +285,14 @@ static const loom_target_math_policy_rule_t
                 .decision_constraint =
                     LOOM_METAL_MATH_CONSTRAINT_RECIPE_WIDEN_F32_ROUND,
             },
-        [LOOM_METAL_MATH_RULE_SQRT_EXACT_F32] =
+        [LOOM_METAL_MATH_RULE_SQRT_PRECISE_F32] =
             {
                 .match = LOOM_METAL_MATH_MATCH(
                     LOOM_SCALAR_TYPE_SET_F32,
                     LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
-                .recipe = LOOM_TARGET_MATH_RECIPE_SQRT_FMA_CORRECTION_F32,
-                .recipe_fastmath_flags = LOOM_TARGET_MATH_FASTMATH_FLAG_AFN,
+                .recipe = LOOM_TARGET_MATH_RECIPE_UNKNOWN,
                 .decision_constraint =
-                    LOOM_METAL_MATH_CONSTRAINT_RECIPE_SQRT_FMA_CORRECTION_F32,
+                    LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,
             },
         [LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32] =
             {
@@ -392,7 +390,7 @@ static const loom_target_math_policy_rule_span_t
         [LOOM_TARGET_MATH_OP_TANHF] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_POWF] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_SQRTF] = LOOM_METAL_MATH_SPAN(
-            LOOM_METAL_MATH_RULE_SQRT_EXACT_F32, 1,
+            LOOM_METAL_MATH_RULE_SQRT_PRECISE_F32, 1,
             LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN),
         [LOOM_TARGET_MATH_OP_RSQRTF] = LOOM_METAL_MATH_SPAN(
             LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32, 1,

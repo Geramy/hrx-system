@@ -208,13 +208,19 @@ TEST(MetalMathPolicyTest, InverseHyperbolicsUseSharedRecipe) {
   }
 }
 
-TEST(MetalMathPolicyTest, StrictRootsUseExactRecipes) {
-  const auto sqrt_decision = Query(LOOM_TARGET_MATH_OP_SQRTF,
-                                   LOOM_SCALAR_TYPE_F32, 0,
-                                   LOOM_TARGET_MATH_FASTMATH_FLAG_NONE);
-  EXPECT_EQ(sqrt_decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
-  EXPECT_EQ(sqrt_decision.recipe,
-            LOOM_TARGET_MATH_RECIPE_SQRT_FMA_CORRECTION_F32);
+TEST(MetalMathPolicyTest, StrictRootsUseExactForms) {
+  // air.sqrt.f32 is correctly rounded on every non-subnormal input.
+  for (int lanes : {0, 1, 4}) {
+    SCOPED_TRACE(lanes);
+    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_SQRTF, LOOM_SCALAR_TYPE_F32, lanes,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                  .action,
+              LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+  }
+  EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_SQRTF, LOOM_SCALAR_TYPE_F16, 0,
+                  LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                .action,
+            LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
   const auto rsqrt_decision = Query(LOOM_TARGET_MATH_OP_RSQRTF,
                                     LOOM_SCALAR_TYPE_F32, 4,
                                     LOOM_TARGET_MATH_FASTMATH_FLAG_NONE);
