@@ -126,3 +126,24 @@ loom_metal_matrix_feature_bits_t loom_metal_target_matrix_features(
              ? kMetalMatrixFeatures[target_kind]
              : 0;
 }
+
+// Indexed by loom_metal_target_kind_t, as bits of loom_metal_target_kind_t:
+// the target rows whose records each row satisfies. Apple GPU families are
+// cumulative (MTLGPUFamily): a family 10 device supports everything a family 9
+// device does, so a family 9 record runs on it, but not the reverse.
+static const uint32_t kMetalSatisfiedTargetKinds[] = {
+    0,
+    1u << 1,
+    (1u << 1) | (1u << 2),
+};
+static_assert(IREE_ARRAYSIZE(kMetalSatisfiedTargetKinds) ==
+                  IREE_ARRAYSIZE(kMetalTargetBundleValues),
+              "every Metal target row states the rows it satisfies");
+
+bool loom_metal_target_kind_satisfies(uint32_t effective_kind,
+                                      uint32_t required_kind) {
+  return effective_kind < IREE_ARRAYSIZE(kMetalSatisfiedTargetKinds) &&
+         required_kind < IREE_ARRAYSIZE(kMetalSatisfiedTargetKinds) &&
+         iree_all_bits_set(kMetalSatisfiedTargetKinds[effective_kind],
+                           1u << required_kind);
+}

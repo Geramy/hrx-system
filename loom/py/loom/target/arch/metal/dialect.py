@@ -16,7 +16,6 @@ from loom.dsl import (
     Op,
     OpPhase,
     SymbolDefinition,
-    TargetFactSpecialization,
     TargetLikeInterface,
 )
 
@@ -66,8 +65,7 @@ metal_target = Op(
             symbol="symbol",
             selector="kind",
             bundle_table="loom_metal_target_bundles",
-            fact_specialization=TargetFactSpecialization.STRUCTURAL,
-            matrix_mma_evaluator="loom_metal_target_facts_evaluate_matrix_mma",
+            fact_type="loom_metal_target_fact_type",
         )
     ],
     symbol_def=SymbolDefinition(

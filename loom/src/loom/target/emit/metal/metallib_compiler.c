@@ -15,6 +15,7 @@
 #include "loom/error/emitter.h"
 #include "loom/ir/module.h"
 #include "loom/ops/low/ops.h"
+#include "loom/target/arch/metal/facts.h"
 #include "loom/target/arch/metal/ops/ops.h"
 #include "loom/target/arch/metal/provider.h"
 #include "loom/target/artifact_diagnostics.h"

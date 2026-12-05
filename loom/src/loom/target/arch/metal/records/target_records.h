@@ -58,6 +58,13 @@ enum loom_metal_matrix_feature_bits_e {
 loom_metal_matrix_feature_bits_t loom_metal_target_matrix_features(
     uint32_t target_kind);
 
+// Returns whether a function version specialized for the Metal target row
+// |effective_kind| satisfies a record authored for |required_kind| (both
+// loom_metal_target_kind_t). Apple GPU families are cumulative, so a newer
+// family satisfies an older family's records.
+bool loom_metal_target_kind_satisfies(uint32_t effective_kind,
+                                      uint32_t required_kind);
+
 extern const loom_target_bundle_table_t loom_metal_target_bundles;
 
 #ifdef __cplusplus

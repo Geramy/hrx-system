@@ -22,6 +22,36 @@ _METAL_PROVIDER_VISIBILITY = [
 ]
 
 loom_cc_library(
+    name = "facts",
+    srcs = ["facts.c"],
+    hdrs = ["facts.h"],
+    visibility = [
+        "//loom/src/loom/target/arch/metal/ops:__pkg__",
+        "//loom/src/loom/target/emit/metal:__pkg__",
+    ],
+    deps = [
+        "//loom/src/loom/target:facts",
+        "//loom/src/loom/target/arch/metal/records:matrix",
+        "//loom/src/loom/target/arch/metal/records:target_records",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_test(
+    name = "facts_test",
+    srcs = ["facts_test.cc"],
+    deps = [
+        ":facts",
+        "//loom/src/loom/target:facts",
+        "//loom/src/loom/target:types",
+        "//loom/src/loom/target/arch/metal/ops:op_defs",
+        "//loom/src/loom/target/arch/metal/records:target_records",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
     name = "math_policy",
     srcs = ["math_policy.c"],
     hdrs = ["math_policy.h"],
@@ -70,6 +100,7 @@ loom_cc_library(
     hdrs = ["ir_provider.h"],
     visibility = ["//loom/src/loom/target/configured:__pkg__"],
     deps = [
+        ":facts",
         "//loom/src/loom/target:provider",
         "//loom/src/loom/target/arch/metal/descriptors:low_registry",
         "//loom/src/loom/target/arch/metal/ops",
@@ -89,6 +120,7 @@ loom_cc_library(
     ],
     visibility = _METAL_PROVIDER_VISIBILITY,
     deps = [
+        ":facts",
         ":low_verify",
         ":math_policy",
         "//loom/src/loom/ir",

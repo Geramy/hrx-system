@@ -19,8 +19,6 @@
 extern "C" {
 #endif
 
-extern const loom_target_fact_type_t loom_metal_target_fact_type;
-
 enum {
   LOOM_OP_METAL_TARGET = LOOM_OP_KIND(LOOM_DIALECT_METAL, 0),
   LOOM_OP_METAL_COUNT_ = 1,

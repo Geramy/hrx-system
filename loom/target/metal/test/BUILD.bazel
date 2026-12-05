@@ -107,6 +107,14 @@ loom_test(
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
 
+# Runs with the device-selected profile: an apple9 record on any later family.
+loom_test(
+    name = "family_records_tests",
+    srcs = ["family_records.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
 loom_test(
     name = "wide_vector_tests",
     srcs = ["wide_vector.loom"],

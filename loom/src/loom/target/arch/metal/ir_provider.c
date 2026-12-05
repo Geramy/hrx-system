@@ -7,6 +7,7 @@
 #include "loom/target/arch/metal/ir_provider.h"
 
 #include "loom/target/arch/metal/descriptors/low_registry.h"
+#include "loom/target/arch/metal/facts.h"
 #include "loom/target/arch/metal/ops/ops.h"
 #include "loom/target/arch/metal/ops/registry.h"
 

@@ -1,0 +1,144 @@
+// RUN: emit source-low target=metal:apple10 output=low
+
+// Apple GPU families are cumulative, so a function authored for family 9
+// specializes on family 10 and keeps the family 10 facts: the
+// neural-accelerator provider applies.
+metal.target<apple9> @apple9
+
+template.decl @guide.tile_mma() -> (i32)
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(30) @neural_accelerator_tile_mma() -> (i32) {
+  %provider = scalar.constant 30 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> priority(1) @portable_tile_mma() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@apple9) @apple9_record_on_apple10() -> (i32) {
+  %provider = template.apply<@guide.tile_mma>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@apple9) abi(hal_kernel) @apple9_record_on_apple10() -> (reg<metal.value : i32>) asm {
+  %provider = const 30 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low target=metal:apple9 output=none
+
+// A family 10 record does not run on family 9.
+metal.target<apple10> @apple10
+
+// ERROR@+1: TARGET/052
+func.def public target(@apple10) @apple10_record_on_apple9() -> (i32) {
+  %value = scalar.constant 10 : i32
+  func.return %value : i32
+}
+
+// ====
+// RUN: emit source-low target=metal:apple9 output=low
+
+// A provider bound to a Metal record applies to a targetless function whose
+// specialization satisfies the record: the family 9 provider on family 9.
+metal.target<apple9> @apple9
+
+metal.target<apple10> @apple10
+
+template.decl @guide.family_provider() -> (i32)
+
+template.def<@guide.family_provider> target(@apple10) priority(20) @apple10_provider() -> (i32) {
+  %provider = scalar.constant 10 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.family_provider> target(@apple9) priority(10) @apple9_provider() -> (i32) {
+  %provider = scalar.constant 9 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.family_provider> priority(1) @portable_provider() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public @targetless_on_apple9() -> (i32) {
+  %provider = template.apply<@guide.family_provider>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core> abi(hal_kernel) @targetless_on_apple9() -> (reg<metal.value : i32>) asm {
+  %provider = const 9 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low target=metal:apple10 output=low
+
+// On family 10 both Metal providers apply and the family 10 one wins by
+// priority.
+metal.target<apple9> @apple9
+
+metal.target<apple10> @apple10
+
+template.decl @guide.family_provider() -> (i32)
+
+template.def<@guide.family_provider> target(@apple10) priority(20) @apple10_provider() -> (i32) {
+  %provider = scalar.constant 10 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.family_provider> target(@apple9) priority(10) @apple9_provider() -> (i32) {
+  %provider = scalar.constant 9 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.family_provider> priority(1) @portable_provider() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public @targetless_on_apple10() -> (i32) {
+  %provider = template.apply<@guide.family_provider>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core> abi(hal_kernel) @targetless_on_apple10() -> (reg<metal.value : i32>) asm {
+  %provider = const 10 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low target=metal:apple10 output=low
+
+// A family 9 provider alone also applies on family 10.
+metal.target<apple9> @apple9
+
+template.decl @guide.family_provider() -> (i32)
+
+template.def<@guide.family_provider> target(@apple9) priority(10) @apple9_provider() -> (i32) {
+  %provider = scalar.constant 9 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.family_provider> priority(1) @portable_provider() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public @targetless_on_apple10() -> (i32) {
+  %provider = template.apply<@guide.family_provider>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core> abi(hal_kernel) @targetless_on_apple10() -> (reg<metal.value : i32>) asm {
+  %provider = const 9 : reg<metal.value : i32>
+  return %provider
+}

@@ -12,6 +12,7 @@
 #include "loom/pass/builder.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/descriptors/low_registry.h"
+#include "loom/target/arch/metal/facts.h"
 #include "loom/target/arch/metal/fragment_legalization.h"
 #include "loom/target/arch/metal/low_verify.h"
 #include "loom/target/arch/metal/lower/lower.h"

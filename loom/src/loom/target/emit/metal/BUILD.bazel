@@ -65,6 +65,7 @@ loom_cc_library(
         "//loom/src/loom/target:function_version",
         "//loom/src/loom/target:provider",
         "//loom/src/loom/target:types",
+        "//loom/src/loom/target/arch/metal:facts",
         "//loom/src/loom/target/arch/metal:provider",
         "//loom/src/loom/target/arch/metal/ops",
         "//loom/src/loom/target/reporting:artifact_manifest_collect",
