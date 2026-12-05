@@ -55,6 +55,10 @@ typedef struct iree_hal_metal_device_t {
   iree_hal_device_topology_info_t topology_info;
   iree_hal_queue_family_t queue_family;
 
+  // Submission journal enabled by LOOM_METAL_JOURNAL, or NULL. Outlives the
+  // queue, whose teardown drains completion handlers that write to it.
+  iree_hal_metal_journal_t* journal;
+
   iree_host_size_t queue_count;
   iree_hal_metal_queue_t queue;
   // + trailing identifier storage
@@ -123,6 +127,60 @@ static bool iree_hal_metal_executable_target_key_is_supported(iree_string_view_t
   return iree_string_view_equal(target_key, IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY)) ||
          iree_string_view_equal(target_key, IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE9)) ||
          iree_string_view_equal(target_key, IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE10));
+}
+
+// Returns the newest Apple GPU family |mtl_device| supports, for the journal.
+static iree_string_view_t iree_hal_metal_device_gpu_family_name(id<MTLDevice> mtl_device) {
+  if (@available(macOS 26.2, *)) {
+    if ([mtl_device supportsFamily:MTLGPUFamilyApple10]) {
+      return IREE_SV("apple10");
+    }
+  }
+  if ([mtl_device supportsFamily:MTLGPUFamilyApple9]) {
+    return IREE_SV("apple9");
+  }
+  if ([mtl_device supportsFamily:MTLGPUFamilyApple8]) {
+    return IREE_SV("apple8");
+  }
+  if ([mtl_device supportsFamily:MTLGPUFamilyApple7]) {
+    return IREE_SV("apple7");
+  }
+  return IREE_SV("unknown");
+}
+
+// Opens the journal named by LOOM_METAL_JOURNAL, if any, and records the
+// device. Leaves |out_journal| NULL when the variable is unset.
+static iree_status_t iree_hal_metal_device_open_journal(id<MTLDevice> mtl_device,
+                                                        uint32_t gpu_core_count,
+                                                        iree_allocator_t host_allocator,
+                                                        iree_hal_metal_journal_t** out_journal) {
+  *out_journal = NULL;
+  iree_hal_metal_journal_options_t options;
+  iree_hal_metal_journal_options_from_environment(&options);
+  if (!iree_hal_metal_journal_options_enabled(&options)) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_metal_journal_create(&options, host_allocator, out_journal));
+  @autoreleasepool {
+    const char* name = mtl_device.name.UTF8String;
+    const char* architecture = NULL;
+    if (@available(macOS 14.0, *)) {
+      architecture = mtl_device.architecture.name.UTF8String;
+    }
+    const char* os_version = [NSProcessInfo processInfo].operatingSystemVersionString.UTF8String;
+    const iree_hal_metal_journal_device_info_t info = {
+        .name = name ? iree_make_cstring_view(name) : iree_string_view_empty(),
+        .architecture =
+            architecture ? iree_make_cstring_view(architecture) : iree_string_view_empty(),
+        .gpu_family = iree_hal_metal_device_gpu_family_name(mtl_device),
+        .os_version = os_version ? iree_make_cstring_view(os_version) : iree_string_view_empty(),
+        .registry_id = mtl_device.registryID,
+        .gpu_core_count = gpu_core_count,
+        .recommended_working_set_bytes = mtl_device.recommendedMaxWorkingSetSize,
+    };
+    iree_hal_metal_journal_record_device_create(*out_journal, &info);
+  }
+  return iree_ok_status();
 }
 
 static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identifier,
@@ -328,6 +386,10 @@ iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTL
     }
   }
   if (iree_status_is_ok(status)) {
+    status = iree_hal_metal_device_open_journal(mtl_device, reported_gpu_core_count, host_allocator,
+                                                &device->journal);
+  }
+  if (iree_status_is_ok(status)) {
     status = iree_async_proactor_pool_get(device->proactor_pool, 0, &device->proactor);
   }
   if (iree_status_is_ok(status)) {
@@ -359,7 +421,7 @@ iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTL
     status = iree_hal_metal_queue_initialize(&device->queue_family, (iree_hal_device_t*)device,
                                              mtl_device, device->residency_set, &device->builtins,
                                              device->memory_backend.slab_provider, device->proactor,
-                                             host_allocator, &device->queue);
+                                             device->journal, host_allocator, &device->queue);
     if (iree_status_is_ok(status)) {
       device->queue_count = 1;
     }
@@ -396,6 +458,11 @@ static void iree_hal_metal_device_destroy(iree_hal_device_t* base_device) {
     iree_atomic_ref_count_abort_if_uses(&device->queue.base.resource.ref_count);
     iree_hal_queue_release(&device->queue.base);
     device->queue_count = 0;
+  }
+  if (device->journal) {
+    iree_hal_metal_journal_record_device_destroy(device->journal);
+    iree_hal_metal_journal_destroy(device->journal);
+    device->journal = NULL;
   }
   iree_hal_slab_provider_release(device->memory_backend.mapping_provider);
   iree_hal_slab_provider_release(device->memory_backend.slab_provider);
@@ -547,6 +614,7 @@ static iree_status_t iree_hal_metal_device_load_executable(
       .device = device->device,
       .slab_provider = device->memory_backend.slab_provider,
       .resident_thread_capacity = device->resident_thread_capacity,
+      .journal = device->journal,
   };
   return iree_hal_metal_executable_create(&executable_device, queue_family, load_params,
                                           device->host_allocator, out_executable);

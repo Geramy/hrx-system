@@ -222,12 +222,17 @@ iree_status_t iree_hal_metal_executable_create(const iree_hal_metal_executable_d
                                          sizeof(executable->pipelines[0]),
                                          (void**)&executable->pipelines);
   }
+  iree_time_t library_start_time = 0;
+  iree_time_t pipeline_start_time = 0;
+  iree_time_t pipeline_end_time = 0;
   @autoreleasepool {
     if (iree_status_is_ok(status)) {
       memset(executable->pipelines, 0,
              executable->info.export_count * sizeof(executable->pipelines[0]));
+      library_start_time = iree_time_now();
       status = iree_hal_metal_executable_load_library(device->device, &executable->info,
                                                       &executable->library);
+      pipeline_start_time = iree_time_now();
     }
     for (iree_host_size_t i = 0; iree_status_is_ok(status) && i < executable->info.export_count;
          ++i) {
@@ -237,6 +242,22 @@ iree_status_t iree_hal_metal_executable_create(const iree_hal_metal_executable_d
         ++executable->pipeline_count;
       }
     }
+    pipeline_end_time = iree_time_now();
+  }
+
+  if (device->journal) {
+    const iree_hal_metal_journal_executable_info_t journal_info = {
+        .library_hash = iree_hal_metal_journal_hash_bytes(executable->info.library),
+        .library_length = executable->info.library.data_length,
+        .export_count = executable->info.export_count,
+        .export_names = executable->info.export_count ? &executable->info.exports[0].name : NULL,
+        .export_name_stride = sizeof(executable->info.exports[0]),
+        .library_load_duration = pipeline_start_time ? pipeline_start_time - library_start_time : 0,
+        .pipeline_compile_duration =
+            pipeline_start_time ? pipeline_end_time - pipeline_start_time : 0,
+        .status_code = iree_status_code(status),
+    };
+    iree_hal_metal_journal_record_executable_load(device->journal, &journal_info);
   }
 
   if (iree_status_is_ok(status)) {

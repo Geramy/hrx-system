@@ -15,6 +15,7 @@
 #include "iree/base/threading/mutex.h"
 #include "iree/hal/api.h"
 #include "iree/hal/driver/metal/builtins.h"
+#include "iree/hal/driver/metal/journal.h"
 
 typedef struct iree_async_proactor_t iree_async_proactor_t;
 typedef struct iree_async_frontier_tracker_t iree_async_frontier_tracker_t;
@@ -49,6 +50,9 @@ typedef struct iree_hal_metal_queue_t {
   iree_hal_slab_provider_t* slab_provider;
   iree_hal_device_t* hal_device;
   iree_async_proactor_t* proactor;
+  // Submission journal borrowed from the device, or NULL when journaling is
+  // off.
+  iree_hal_metal_journal_t* journal;
   // Shared frontier tracker assigned by topology, or NULL.
   iree_async_frontier_tracker_t* frontier_tracker;
   iree_async_axis_t axis;
@@ -67,7 +71,8 @@ iree_status_t iree_hal_metal_queue_initialize(
     id<MTLDevice> device, id<MTLResidencySet> residency_set,
     const iree_hal_metal_builtins_t* builtins,
     iree_hal_slab_provider_t* slab_provider, iree_async_proactor_t* proactor,
-    iree_allocator_t host_allocator, iree_hal_metal_queue_t* out_queue);
+    iree_hal_metal_journal_t* journal, iree_allocator_t host_allocator,
+    iree_hal_metal_queue_t* out_queue);
 
 void iree_hal_metal_queue_deinitialize(iree_hal_metal_queue_t* queue);
 

@@ -12,6 +12,7 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/hal/driver/metal/executable_format.h"
+#include "iree/hal/driver/metal/journal.h"
 #include "iree/hal/memory/slab_provider.h"
 
 #ifdef __cplusplus
@@ -66,6 +67,9 @@ typedef struct iree_hal_metal_executable_device_t {
   // core count times IREE_HAL_METAL_MAX_RESIDENT_THREADS_PER_CORE. Sizes
   // workgroup storage pools so that every resident workgroup finds a slot.
   uint32_t resident_thread_capacity;
+  // Receives an executable_load record per load, or NULL when journaling is
+  // off.
+  iree_hal_metal_journal_t* journal;
 } iree_hal_metal_executable_device_t;
 
 // Loads the metallib in |params| and creates one pipeline per export.

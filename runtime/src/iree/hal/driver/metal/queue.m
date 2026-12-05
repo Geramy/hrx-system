@@ -57,6 +57,8 @@ typedef struct iree_hal_metal_queue_op_t {
   // Waits were encoded as GPU event waits and must be checked for failure when
   // the command buffer retires.
   bool waits_encoded;
+  // Time the operation was deferred to the proactor; journal only.
+  iree_time_t journal_defer_time;
   union {
     struct {
       // Transient recording owned by queue-level operations.
@@ -277,12 +279,144 @@ static iree_status_t iree_hal_metal_queue_op_allocate(
   return iree_ok_status();
 }
 
+static const char* iree_hal_metal_queue_op_type_name(iree_hal_metal_queue_op_type_t type) {
+  switch (type) {
+    case IREE_HAL_METAL_QUEUE_OP_BARRIER:
+      return "barrier";
+    case IREE_HAL_METAL_QUEUE_OP_GPU:
+      return "gpu";
+    case IREE_HAL_METAL_QUEUE_OP_HOST_TRANSFER:
+      return "host_transfer";
+    case IREE_HAL_METAL_QUEUE_OP_HOST_CALL:
+      return "host_call";
+    case IREE_HAL_METAL_QUEUE_OP_ALLOCA:
+      return "alloca";
+    case IREE_HAL_METAL_QUEUE_OP_DEALLOCA:
+      return "dealloca";
+    case IREE_HAL_METAL_QUEUE_OP_HOST_FILE:
+      return "host_file";
+  }
+  return "unknown";
+}
+
+// Journals that |op| is waiting before it can issue. Call before handing the
+// operation to a waiter that may complete it inline.
+static void iree_hal_metal_queue_journal_defer(iree_hal_metal_queue_op_t* op, const char* reason) {
+  iree_hal_metal_journal_t* journal = op->queue->journal;
+  if (!journal) {
+    return;
+  }
+  op->journal_defer_time = iree_time_now();
+  iree_hal_metal_journal_record_defer(journal, op->epoch,
+                                      iree_hal_metal_queue_op_type_name(op->type), reason,
+                                      (uint32_t)op->wait_semaphore_list.count);
+}
+
+// Journals that a deferred |op| resumed with |status|.
+static void iree_hal_metal_queue_journal_resume(iree_hal_metal_queue_op_t* op,
+                                                iree_status_t status) {
+  iree_hal_metal_journal_t* journal = op->queue->journal;
+  if (!journal || !op->journal_defer_time) {
+    return;
+  }
+  iree_hal_metal_journal_record_resume(journal, op->epoch, iree_time_now() - op->journal_defer_time,
+                                       iree_status_code(status));
+  op->journal_defer_time = 0;
+}
+
 //===----------------------------------------------------------------------===//
 // GPU execution
 //===----------------------------------------------------------------------===//
 
-static void iree_hal_metal_queue_gpu_completed(iree_hal_metal_queue_op_t* op,
-                                               id<MTLCommandBuffer> buffer) {
+static const char* iree_hal_metal_command_buffer_status_name(MTLCommandBufferStatus status) {
+  switch (status) {
+    case MTLCommandBufferStatusNotEnqueued:
+      return "not_enqueued";
+    case MTLCommandBufferStatusEnqueued:
+      return "enqueued";
+    case MTLCommandBufferStatusCommitted:
+      return "committed";
+    case MTLCommandBufferStatusScheduled:
+      return "scheduled";
+    case MTLCommandBufferStatusCompleted:
+      return "completed";
+    case MTLCommandBufferStatusError:
+      return "error";
+  }
+  return "unknown";
+}
+
+static const char* iree_hal_metal_encoder_error_state_name(MTLCommandEncoderErrorState state) {
+  switch (state) {
+    case MTLCommandEncoderErrorStateUnknown:
+      return "unknown";
+    case MTLCommandEncoderErrorStateCompleted:
+      return "completed";
+    case MTLCommandEncoderErrorStateAffected:
+      return "affected";
+    case MTLCommandEncoderErrorStatePending:
+      return "pending";
+    case MTLCommandEncoderErrorStateFaulted:
+      return "faulted";
+  }
+  return "unknown";
+}
+
+// Formats the per-encoder execution states Metal attaches to a failed command
+// buffer created with MTLCommandBufferErrorOptionEncoderExecutionStatus as
+// "label:state[debug group>...];...". With journal debug groups the debug
+// groups name the dispatch that was executing.
+static void iree_hal_metal_queue_format_encoder_states(NSError* error, char* buffer,
+                                                       iree_host_size_t capacity) {
+  buffer[0] = 0;
+  NSArray* infos = error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+  iree_host_size_t length = 0;
+  for (id<MTLCommandBufferEncoderInfo> info in infos) {
+    if (length + 1 >= capacity) {
+      break;
+    }
+    NSString* signposts = [info.debugSignposts componentsJoinedByString:@">"];
+    const int n = iree_snprintf(buffer + length, capacity - length, "%s%s:%s[%s]",
+                                length ? ";" : "", info.label ? info.label.UTF8String : "",
+                                iree_hal_metal_encoder_error_state_name(info.errorState),
+                                signposts ? signposts.UTF8String : "");
+    if (n < 0) {
+      break;
+    }
+    length = iree_min(length + (iree_host_size_t)n, capacity - 1);
+  }
+}
+
+static void iree_hal_metal_queue_journal_complete(iree_hal_metal_journal_t* journal,
+                                                  const iree_hal_metal_journal_ticket_t* ticket,
+                                                  id<MTLCommandBuffer> buffer,
+                                                  iree_status_code_t status_code) {
+  @autoreleasepool {
+    iree_hal_metal_journal_completion_t completion;
+    memset(&completion, 0, sizeof(completion));
+    completion.status = iree_hal_metal_command_buffer_status_name(buffer.status);
+    completion.status_code = status_code;
+    char encoder_states[512];
+    NSError* error = buffer.error;
+    if (error) {
+      completion.error_domain = error.domain.UTF8String;
+      completion.error_code = (int64_t)error.code;
+      completion.error_description = error.localizedDescription.UTF8String;
+      iree_hal_metal_queue_format_encoder_states(error, encoder_states, sizeof(encoder_states));
+      completion.encoder_states = encoder_states[0] ? encoder_states : NULL;
+    }
+    completion.gpu_start_seconds = buffer.GPUStartTime;
+    completion.gpu_end_seconds = buffer.GPUEndTime;
+    completion.kernel_start_seconds = buffer.kernelStartTime;
+    completion.kernel_end_seconds = buffer.kernelEndTime;
+    iree_hal_metal_journal_record_complete(journal, ticket, &completion);
+  }
+}
+
+// |journal_ticket| is NULL when journaling is off.
+static void iree_hal_metal_queue_gpu_completed(
+    iree_hal_metal_queue_op_t* op, id<MTLCommandBuffer> buffer,
+    const iree_hal_metal_journal_ticket_t* journal_ticket) {
   iree_status_t status = iree_ok_status();
   if (buffer.status == MTLCommandBufferStatusError) {
     NSError* error = buffer.error;
@@ -297,6 +431,10 @@ static void iree_hal_metal_queue_gpu_completed(iree_hal_metal_queue_op_t* op,
     status = iree_hal_semaphore_query(op->wait_semaphore_list.semaphores[i], &value);
   }
   iree_hal_metal_queue_t* queue = op->queue;
+  if (journal_ticket) {
+    iree_hal_metal_queue_journal_complete(queue->journal, journal_ticket, buffer,
+                                          iree_status_code(status));
+  }
   iree_hal_metal_queue_op_complete(op, status);
   iree_atomic_fetch_sub(&queue->gpu_inflight_count, 1, iree_memory_order_release);
 }
@@ -307,12 +445,42 @@ static const iree_hal_metal_recording_t* iree_hal_metal_queue_op_recording(
                                 : &op->gpu.recording;
 }
 
+static void iree_hal_metal_queue_journal_summarize(
+    iree_hal_metal_queue_op_t* op, const iree_hal_metal_recording_t* recording,
+    iree_hal_metal_journal_submission_t* submission) {
+  iree_hal_metal_journal_submission_initialize("execute", submission);
+  iree_hal_metal_recording_summarize(recording, op->gpu.binding_table, submission);
+  if (!op->gpu.command_buffer) {
+    submission->origin = submission->dispatch_count ? "dispatch" : "transfer";
+  }
+  submission->epoch = op->epoch;
+  submission->wait_count = (uint32_t)op->wait_semaphore_list.count;
+  submission->encoded_wait_count = op->waits_encoded ? submission->wait_count : 0;
+  submission->signal_count = (uint32_t)op->signal_semaphore_list.count;
+}
+
+// Commits slower than this are journaled: commit normally returns in
+// microseconds, and a commit that blocks means the GPU submission path is
+// stalled.
+#define IREE_HAL_METAL_QUEUE_JOURNAL_SLOW_COMMIT_MS 10
+
 static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* op) {
   iree_hal_metal_queue_t* queue = op->queue;
   const iree_hal_metal_recording_t* recording = iree_hal_metal_queue_op_recording(op);
   iree_status_t status = iree_ok_status();
   bool committed = false;
   NSMutableArray<id<MTLBuffer>>* transient_buffers = nil;
+  iree_hal_metal_journal_t* journal = queue->journal;
+  iree_hal_metal_journal_submission_t journal_submission;
+  iree_hal_metal_journal_ticket_t journal_ticket = {0, -1, 0};
+  NSString* journal_label = nil;
+  if (journal) {
+    iree_hal_metal_queue_journal_summarize(op, recording, &journal_submission);
+    journal_ticket = iree_hal_metal_journal_begin(journal);
+    char label[128];
+    iree_hal_metal_journal_format_label(&journal_ticket, &journal_submission, label, sizeof(label));
+    journal_label = [[NSString alloc] initWithUTF8String:label];
+  }
   @autoreleasepool {
     if (recording->staging_length) {
       op->gpu.staging = [queue->device newBufferWithLength:recording->staging_length
@@ -327,7 +495,17 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     }
     id<MTLCommandBuffer> command_buffer = nil;
     if (iree_status_is_ok(status)) {
-      command_buffer = [queue->command_queue commandBufferWithUnretainedReferences];
+      if (journal) {
+        // Encoder execution status lets a failed command buffer report which
+        // encoder (and debug group) faulted.
+        MTLCommandBufferDescriptor* descriptor = [[MTLCommandBufferDescriptor new] autorelease];
+        descriptor.retainedReferences = NO;
+        descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+        command_buffer = [queue->command_queue commandBufferWithDescriptor:descriptor];
+        command_buffer.label = journal_label;
+      } else {
+        command_buffer = [queue->command_queue commandBufferWithUnretainedReferences];
+      }
       if (!command_buffer) {
         status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                                   "Metal failed to create a command buffer");
@@ -351,6 +529,9 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     if (iree_status_is_ok(status) && recording->command_count) {
       id<MTLComputeCommandEncoder> encoder =
           [command_buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+      if (journal_label) {
+        encoder.label = journal_label;
+      }
       if (op->gpu.staging) {
         [encoder useResource:op->gpu.staging usage:MTLResourceUsageRead | MTLResourceUsageWrite];
       }
@@ -362,8 +543,11 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
           .encoder = encoder,
           .transient_buffers = transient_buffers,
       };
-      status = iree_hal_metal_recording_encode(recording, &resolver, queue->builtins, encoder,
-                                               op->gpu.staging, 0);
+      status = iree_hal_metal_recording_encode(
+          recording, &resolver, queue->builtins, encoder, op->gpu.staging, 0,
+          iree_hal_metal_journal_debug_groups(journal)
+              ? IREE_HAL_METAL_RECORDING_ENCODE_FLAG_DEBUG_GROUPS
+              : IREE_HAL_METAL_RECORDING_ENCODE_FLAG_NONE);
       [encoder endEncoding];
     }
     if (iree_status_is_ok(status)) {
@@ -374,9 +558,19 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
                                       value:op->signal_semaphore_list.payload_values[i]];
         }
       }
+      iree_time_t commit_start_time = 0;
+      if (journal) {
+        // Written before commit so a commit that never returns, or work that
+        // never retires, is still identified.
+        journal_submission.inflight_count =
+            iree_atomic_load(&queue->gpu_inflight_count, iree_memory_order_relaxed);
+        iree_hal_metal_journal_record_commit(journal, &journal_ticket, &journal_submission);
+        commit_start_time = iree_time_now();
+      }
+      const iree_hal_metal_journal_ticket_t completion_ticket = journal_ticket;
       [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         [transient_buffers release];
-        iree_hal_metal_queue_gpu_completed(op, buffer);
+        iree_hal_metal_queue_gpu_completed(op, buffer, journal ? &completion_ticket : NULL);
       }];
       transient_buffers = nil;
       // Hold the operation across commit: completion may run before the
@@ -391,11 +585,21 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
       }
       iree_slim_mutex_unlock(&queue->commit_mutex);
       committed = true;
+      if (journal) {
+        const iree_duration_t commit_duration = iree_time_now() - commit_start_time;
+        if (commit_duration >= iree_make_duration_ms(IREE_HAL_METAL_QUEUE_JOURNAL_SLOW_COMMIT_MS)) {
+          iree_hal_metal_journal_record_commit_slow(journal, &completion_ticket, commit_duration);
+        }
+      }
     }
   }
+  [journal_label release];
   if (committed) {
     iree_hal_metal_queue_op_release(op);
     return iree_ok_status();
+  }
+  if (journal) {
+    iree_hal_metal_journal_record_abandon(journal, &journal_ticket, iree_status_code(status));
   }
   [transient_buffers release];
   iree_hal_metal_queue_op_complete(op, iree_status_clone(status));
@@ -624,6 +828,7 @@ static iree_status_t iree_hal_metal_queue_alloca_acquire(iree_hal_metal_queue_op
 // Resumes an allocation after a capacity notification or reuse frontier.
 static void iree_hal_metal_queue_alloca_wait_resolved(void* user_data, iree_status_t status) {
   iree_hal_metal_queue_op_t* op = (iree_hal_metal_queue_op_t*)user_data;
+  iree_hal_metal_queue_journal_resume(op, status);
   if (!iree_status_is_ok(status)) {
     op->alloca.frontier_wait_pending = false;
     iree_hal_metal_queue_op_complete(op, status);
@@ -666,6 +871,7 @@ static iree_status_t iree_hal_metal_queue_alloca_wait_for_frontier(iree_hal_meta
     }
   }
   op->alloca.frontier_wait_pending = true;
+  iree_hal_metal_queue_journal_defer(op, "pool_reuse_frontier");
   // The callback may run inline and complete the operation.
   iree_status_t status = iree_async_frontier_tracker_wait(tracker, op->alloca.wait_frontier,
                                                           iree_hal_metal_queue_alloca_wait_resolved,
@@ -705,6 +911,7 @@ static iree_status_t iree_hal_metal_queue_alloca_acquired(iree_hal_metal_queue_o
     case IREE_HAL_POOL_ACQUIRE_OVER_BUDGET:
       if (op->alloca.capacity_prepared) {
         op->alloca.capacity_prepared = false;
+        iree_hal_metal_queue_journal_defer(op, "pool_capacity");
         // The callback may run inline and complete the operation.
         iree_hal_pool_wait_commit(op->alloca.capacity_wait, iree_infinite_timeout(),
                                   (iree_hal_pool_wait_callback_t){
@@ -897,6 +1104,7 @@ static iree_status_t iree_hal_metal_queue_submit(iree_hal_metal_queue_op_t* op) 
       &op->wait_operation.base, IREE_ASYNC_OPERATION_TYPE_SEMAPHORE_WAIT,
       IREE_ASYNC_OPERATION_FLAG_NONE, iree_hal_metal_queue_wait_completion,
       /*user_data=*/NULL);
+  iree_hal_metal_queue_journal_defer(op, "semaphore_wait");
   iree_status_t status =
       iree_async_proactor_submit_one(op->queue->proactor, &op->wait_operation.base);
   if (!iree_status_is_ok(status)) {
@@ -910,6 +1118,7 @@ static void iree_hal_metal_queue_wait_completion(void* user_data,
                                                  iree_status_t status,
                                                  iree_async_completion_flags_t flags) {
   iree_hal_metal_queue_op_t* op = (iree_hal_metal_queue_op_t*)base_operation;
+  iree_hal_metal_queue_journal_resume(op, status);
   iree_hal_metal_queue_op_release_waits(op);
   if (!iree_status_is_ok(status)) {
     iree_hal_metal_queue_op_complete(op, status);
@@ -1491,14 +1700,12 @@ static const iree_hal_queue_vtable_t iree_hal_metal_queue_vtable = {
     .map = NULL,
 };
 
-iree_status_t iree_hal_metal_queue_initialize(const iree_hal_queue_family_t* queue_family,
-                                              iree_hal_device_t* hal_device, id<MTLDevice> device,
-                                              id<MTLResidencySet> residency_set,
-                                              const iree_hal_metal_builtins_t* builtins,
-                                              iree_hal_slab_provider_t* slab_provider,
-                                              iree_async_proactor_t* proactor,
-                                              iree_allocator_t host_allocator,
-                                              iree_hal_metal_queue_t* out_queue) {
+iree_status_t iree_hal_metal_queue_initialize(
+    const iree_hal_queue_family_t* queue_family, iree_hal_device_t* hal_device,
+    id<MTLDevice> device, id<MTLResidencySet> residency_set,
+    const iree_hal_metal_builtins_t* builtins, iree_hal_slab_provider_t* slab_provider,
+    iree_async_proactor_t* proactor, iree_hal_metal_journal_t* journal,
+    iree_allocator_t host_allocator, iree_hal_metal_queue_t* out_queue) {
   memset(out_queue, 0, sizeof(*out_queue));
   id<MTLCommandQueue> command_queue = [device newCommandQueue];
   if (!command_queue) {
@@ -1513,6 +1720,7 @@ iree_status_t iree_hal_metal_queue_initialize(const iree_hal_queue_family_t* que
   out_queue->slab_provider = slab_provider;
   out_queue->hal_device = hal_device;
   out_queue->proactor = proactor;
+  out_queue->journal = journal;
   iree_atomic_store(&out_queue->epoch, 0, iree_memory_order_relaxed);
   iree_arena_block_pool_initialize(/*total_block_size=*/32 * 1024, host_allocator,
                                    &out_queue->block_pool);
@@ -1525,15 +1733,26 @@ iree_status_t iree_hal_metal_queue_initialize(const iree_hal_queue_family_t* que
 }
 
 void iree_hal_metal_queue_deinitialize(iree_hal_metal_queue_t* queue) {
+  const iree_time_t drain_start_time = queue->journal ? iree_time_now() : 0;
+  if (queue->journal) {
+    iree_hal_metal_journal_record_drain_begin(
+        queue->journal, iree_atomic_load(&queue->gpu_inflight_count, iree_memory_order_acquire));
+  }
   @autoreleasepool {
     // Drain in-flight command buffers so completion handlers never observe a
     // destroyed queue.
     id<MTLCommandBuffer> fence = [queue->command_queue commandBuffer];
+    if (queue->journal) {
+      fence.label = @"loom queue drain";
+    }
     [fence commit];
     [fence waitUntilCompleted];
   }
   while (iree_atomic_load(&queue->gpu_inflight_count, iree_memory_order_acquire) != 0) {
     iree_thread_yield();
+  }
+  if (queue->journal) {
+    iree_hal_metal_journal_record_drain_end(queue->journal, iree_time_now() - drain_start_time);
   }
   [queue->command_queue release];
   [queue->device release];

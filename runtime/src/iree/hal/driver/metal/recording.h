@@ -13,6 +13,7 @@
 #include "iree/base/internal/arena.h"
 #include "iree/hal/api.h"
 #include "iree/hal/driver/metal/builtins.h"
+#include "iree/hal/driver/metal/journal.h"
 #include "iree/hal/utils/resource_set.h"
 
 #ifdef __cplusplus
@@ -105,6 +106,15 @@ typedef struct iree_hal_metal_resolver_t {
   NSMutableArray<id<MTLBuffer>>* transient_buffers;
 } iree_hal_metal_resolver_t;
 
+typedef uint32_t iree_hal_metal_recording_encode_flags_t;
+enum iree_hal_metal_recording_encode_flag_bits_e {
+  IREE_HAL_METAL_RECORDING_ENCODE_FLAG_NONE = 0u,
+  // Wraps every command in a Metal debug group named after its kernel (or
+  // "@fill", "@copy", "@update"), so GPU captures and the encoder execution
+  // states of a failed command buffer name the command.
+  IREE_HAL_METAL_RECORDING_ENCODE_FLAG_DEBUG_GROUPS = 1u << 0,
+};
+
 // Encodes |recording| into |encoder|. |staging| must hold
 // recording->staging_length bytes starting at |staging_offset| and must be
 // resident (the caller calls useResource: or keeps it in the residency set).
@@ -113,7 +123,16 @@ iree_status_t iree_hal_metal_recording_encode(
     const iree_hal_metal_resolver_t* resolver,
     const iree_hal_metal_builtins_t* builtins,
     id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging,
-    uint64_t staging_offset);
+    uint64_t staging_offset, iree_hal_metal_recording_encode_flags_t flags);
+
+// Adds the commands of |recording| to |submission|: dispatches by kernel with
+// their grids, transfer and barrier counts, and the bytes bound to dispatches,
+// resolving binding-table references through |binding_table|. Kernel names
+// are borrowed from executables the recording retains.
+void iree_hal_metal_recording_summarize(
+    const iree_hal_metal_recording_t* recording,
+    iree_hal_buffer_binding_table_t binding_table,
+    iree_hal_metal_journal_submission_t* submission);
 
 #ifdef __cplusplus
 }  // extern "C"
