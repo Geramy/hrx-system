@@ -1,0 +1,122 @@
+// RUN: emit source-low output=low
+
+// Apple GPUs have no FP8 type. FP8 values are i8 payloads: loads, stores and
+// bitcasts move bytes, widening uses the shared bit recipe, and narrowing
+// rounds the binary32 bits with integer arithmetic before truncating to i8.
+metal.target<apple9> @target
+
+kernel.def target(@target) @narrow_e4m3() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %lane = kernel.workitem.id<x> : index
+  %base = index.constant 0 : offset
+  %source = buffer.view %input[%base] : buffer -> view<32xf32>
+  %target = buffer.view %output[%base] : buffer -> view<32xf8E4M3>
+  %value = view.load %source[%lane] : view<32xf32> -> f32
+  %narrow = scalar.fptrunc %value : f32 to f8E4M3
+  view.store %narrow, %target[%lane] : f8E4M3, view<32xf8E4M3>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @narrow_e4m3() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %13 = sext %lane
+  %14 = const 2 : reg<metal.value : offset>
+  %15 = shl %13, %14
+  %16 = ptr.offset.device %input, %15
+  %value = load.device %16 {alignment = 4} : reg<metal.value : f32>
+  %18 = bitcast %value : reg<metal.value : i32>
+  %19 = const -2147483648 : reg<metal.value : i32>
+  %20 = and %18, %19 : reg<metal.value : i32>
+  %21 = const 24 : reg<metal.value : i32>
+  %22 = lshr %20, %21 : reg<metal.value : i32>
+  %23 = const 2147483647 : reg<metal.value : i32>
+  %24 = and %18, %23 : reg<metal.value : i32>
+  %25 = const 8388607 : reg<metal.value : i32>
+  %26 = and %24, %25 : reg<metal.value : i32>
+  %27 = const 8388608 : reg<metal.value : i32>
+  %28 = or %26, %27 : reg<metal.value : i32>
+  %29 = const 23 : reg<metal.value : i32>
+  %30 = lshr %24, %29 : reg<metal.value : i32>
+  %31 = const 120 : reg<metal.value : i32>
+  %32 = icmp.ugt %30, %31 : reg<metal.value : i1>
+  %33 = select %32, %31, %30 : reg<metal.value : i32>
+  %34 = const 141 : reg<metal.value : i32>
+  %35 = sub %34, %33 : reg<metal.value : i32>
+  %36 = const 31 : reg<metal.value : i32>
+  %37 = icmp.ugt %35, %36 : reg<metal.value : i1>
+  %38 = select %37, %36, %35 : reg<metal.value : i32>
+  %39 = lshr %28, %38 : reg<metal.value : i32>
+  %40 = const 1 : reg<metal.value : i32>
+  %41 = sub %38, %40 : reg<metal.value : i32>
+  %42 = shl %40, %41 : reg<metal.value : i32>
+  %43 = sub %42, %40 : reg<metal.value : i32>
+  %44 = and %39, %40 : reg<metal.value : i32>
+  %45 = add %28, %43 : reg<metal.value : i32>
+  %46 = add %45, %44 : reg<metal.value : i32>
+  %47 = lshr %46, %38 : reg<metal.value : i32>
+  %48 = const 20 : reg<metal.value : i32>
+  %49 = lshr %24, %48 : reg<metal.value : i32>
+  %51 = and %49, %40 : reg<metal.value : i32>
+  %52 = const -1006108673 : reg<metal.value : i32>
+  %53 = add %24, %52 : reg<metal.value : i32>
+  %54 = add %53, %51 : reg<metal.value : i32>
+  %55 = lshr %54, %48 : reg<metal.value : i32>
+  %56 = const 1015021568 : reg<metal.value : i32>
+  %57 = icmp.ult %24, %56 : reg<metal.value : i1>
+  %58 = select %57, %47, %55 : reg<metal.value : i32>
+  %60 = const 127 : reg<metal.value : i32>
+  %61 = const 126 : reg<metal.value : i32>
+  %62 = icmp.uge %58, %60 : reg<metal.value : i1>
+  %63 = select %62, %61, %58 : reg<metal.value : i32>
+  %65 = const 2139095040 : reg<metal.value : i32>
+  %66 = icmp.ugt %24, %65 : reg<metal.value : i1>
+  %67 = select %66, %60, %63 : reg<metal.value : i32>
+  %68 = or %22, %67 : reg<metal.value : i32>
+  %narrow = trunc %68 : reg<metal.value : f8E4M3>
+  %71 = ptr.offset.device %output, %13
+  store.device %71, %narrow
+  return
+}
+
+// ====
+
+// SIMD-group functions have no FP8 overloads: FP8 lanes travel as i8.
+metal.target<apple9> @target
+
+kernel.def target(@target) @broadcast_e5m2() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %lane = kernel.workitem.id<x> : index
+  %base = index.constant 0 : offset
+  %source = buffer.view %input[%base] : buffer -> view<32xf8E5M2>
+  %target = buffer.view %output[%base] : buffer -> view<32xf8E5M2>
+  %value = view.load %source[%lane] : view<32xf8E5M2> -> f8E5M2
+  %source_lane = scalar.constant 5 : i32
+  %shared = kernel.subgroup.broadcast %value from %source_lane : f8E5M2, i32
+  view.store %shared, %target[%lane] : f8E5M2, view<32xf8E5M2>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @broadcast_e5m2() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %14 = sext %lane
+  %15 = ptr.offset.device %input, %14
+  %value = load.device %15 : reg<metal.value : f8E5M2>
+  %source_lane = const 5 : reg<metal.value : i32>
+  %shared = simd.broadcast %value, %source_lane : reg<metal.value : f8E5M2>
+  %19 = sext %lane
+  %20 = ptr.offset.device %output, %19
+  store.device %20, %shared
+  return
+}

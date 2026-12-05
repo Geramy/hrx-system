@@ -16,6 +16,7 @@ device and threadgroup pointers.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 
 from loom.dialect.buffer import ALL_BUFFER_OPS
 from loom.dialect.globals import ALL_GLOBAL_OPS
@@ -78,6 +79,14 @@ from loom.target.contracts import (
     descriptor_by_key,
     reduction_descriptor_rules,
 )
+from loom.target.emit.float_narrowing import (
+    F8E4M3_FORMAT,
+    F8E5M2_FORMAT,
+    F32_FORMAT,
+    IntegerNarrowingDescriptors,
+    NarrowFloatSubnormalRounding,
+    build_integer_bits_to_narrow_float_emits,
+)
 from loom.target.low_descriptors import Descriptor
 
 # ============================================================================
@@ -87,7 +96,12 @@ from loom.target.low_descriptors import Descriptor
 _INTEGER_ELEMENTS = ("i8", "i16", "i32", "i64")
 _LOGIC_ELEMENTS = ("i1", *_INTEGER_ELEMENTS)
 _FLOAT_ELEMENTS = ("f16", "bf16", "f32")
-_MEMORY_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
+# Apple GPUs have no FP8 arithmetic. FP8 values are byte payloads: AIR spells
+# them as i8 for memory, constants, lane movement and bit casts, and shared
+# legalization widens them through integer recipes.
+_FLOAT8_ELEMENTS = ("f8E4M3", "f8E5M2")
+_PAYLOAD_ELEMENTS = (*_LOGIC_ELEMENTS, *_FLOAT_ELEMENTS, *_FLOAT8_ELEMENTS)
+_MEMORY_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32", *_FLOAT8_ELEMENTS)
 
 # AIR is LLVM IR: the Apple backend legalizes 8- and 16-lane vectors, so the
 # metal.value register carrier (lower/registry.c) holds up to 16 lanes. This
@@ -102,6 +116,7 @@ _ADDRESS = Scalar(("index", "offset"))
 _INTEGER = Scalar(_INTEGER_ELEMENTS)
 _LOGIC = Scalar(_LOGIC_ELEMENTS)
 _FLOAT = Scalar(_FLOAT_ELEMENTS)
+_FLOAT8 = Scalar(_FLOAT8_ELEMENTS)
 
 
 def _vector(elements: Iterable[str]) -> TypePattern:
@@ -112,6 +127,7 @@ _INTEGER_VECTOR = _vector(_INTEGER_ELEMENTS)
 _LOGIC_VECTOR = _vector(_LOGIC_ELEMENTS)
 _FLOAT_VECTOR = _vector(_FLOAT_ELEMENTS)
 _I1_VECTOR = _vector(("i1",))
+_FLOAT8_VECTOR = _vector(_FLOAT8_ELEMENTS)
 
 _GLOBAL_READ_SPACES = ("unknown", "generic", "global", "descriptor", "constant")
 _GLOBAL_WRITE_SPACES = ("unknown", "generic", "global", "descriptor")
@@ -119,6 +135,8 @@ _WORKGROUP_SPACES = ("workgroup",)
 
 _BYTE_WIDTH = {
     "i8": 1,
+    "f8E4M3": 1,
+    "f8E5M2": 1,
     "i16": 2,
     "f16": 2,
     "bf16": 2,
@@ -294,7 +312,7 @@ def _splat_constant_rules() -> tuple[DescriptorRule, ...]:
         ),
         (
             vector.vector_splatf,
-            _FLOAT_ELEMENTS,
+            (*_FLOAT_ELEMENTS, *_FLOAT8_ELEMENTS),
             Guard.value_exact_float("result"),
             ValueProject.float_bits("result"),
         ),
@@ -331,6 +349,8 @@ def _constant_rules() -> tuple[DescriptorRule, ...]:
         _integer_constant_rule(index.index_constant, _ADDRESS),
         _integer_constant_rule(scalar_conversion.scalar_constant, _LOGIC_VECTOR),
         _float_constant_rule(scalar_conversion.scalar_constant, _FLOAT_VECTOR),
+        _float_constant_rule(scalar_conversion.scalar_constant, _FLOAT8),
+        _float_constant_rule(scalar_conversion.scalar_constant, _FLOAT8_VECTOR),
         *_splat_constant_rules(),
     )
 
@@ -687,7 +707,7 @@ def _compare_rules() -> tuple[DescriptorRule, ...]:
         "true_value": "true_value",
         "false_value": "false_value",
     }
-    for value_type in (_LOGIC, _FLOAT, _ADDRESS):
+    for value_type in (_LOGIC, _FLOAT, _FLOAT8, _ADDRESS):
         rules.append(
             _direct(
                 scf.scf_select,
@@ -718,8 +738,10 @@ def _compare_rules() -> tuple[DescriptorRule, ...]:
     for condition_type, value_type in (
         (_I1, _LOGIC_VECTOR),
         (_I1, _FLOAT_VECTOR),
+        (_I1, _FLOAT8_VECTOR),
         (_I1_VECTOR, _LOGIC_VECTOR),
         (_I1_VECTOR, _FLOAT_VECTOR),
+        (_I1_VECTOR, _FLOAT8_VECTOR),
     ):
         for source_op in (scf.scf_select, vector.vector_select):
             rules.append(
@@ -767,7 +789,7 @@ def _conversion_rules() -> tuple[DescriptorRule, ...]:
             rules.append(
                 _unary(vector_op, f"metal.{operation}", _vector(inputs), _vector(outputs))
             )
-    bit_elements = (*_LOGIC_ELEMENTS, *_FLOAT_ELEMENTS)
+    bit_elements = _PAYLOAD_ELEMENTS
     rules.append(
         _unary(
             scalar_conversion.scalar_bitcast,
@@ -785,6 +807,144 @@ def _conversion_rules() -> tuple[DescriptorRule, ...]:
         (Scalar(bit_elements), _vector(bit_elements)),
     ):
         rules.append(_unary(vector.vector_bitcast, "metal.bitcast", input_type, result_type))
+    rules.extend(_float8_narrowing_rules())
+    return tuple(rules)
+
+
+def _typed_i32_recipe_step(step: EmitDescriptorOp) -> EmitDescriptorOp:
+    # Metal registers carry their AIR type: comparisons are i1 and every other
+    # recipe temporary is an i32 payload. Constants keep the low 32 bits as a
+    # signed literal of the 64-bit immediate.
+    if step.result_types is None:
+        return step
+    immediates = step.immediates
+    if isinstance(immediates, Mapping):
+        immediates = {
+            name: ((value & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+            if isinstance(value, int)
+            else value
+            for name, value in immediates.items()
+        }
+    is_compare = step.descriptor.key.startswith("metal.icmp.")
+    return replace(
+        step,
+        result_types={"dst": _I1 if is_compare else _I32},
+        immediates=immediates,
+    )
+
+
+def _float8_narrowing_input_bits(
+    source: str, input_bits: ValueRef
+) -> tuple[EmitDescriptorOp, ...]:
+    # The recipe rounds binary32 bits. A bfloat16 payload is the high half of
+    # its binary32 value; f16 widens exactly through fpext.
+    if source == "bf16":
+        return (
+            _emit(
+                "metal.bitcast",
+                operands={"input": ValueRef.operand("input")},
+                results={"dst": ValueRef.temporary("bf16_bits")},
+                result_types={"dst": Scalar("i16")},
+            ),
+            _emit(
+                "metal.zext",
+                operands={"input": ValueRef.temporary("bf16_bits")},
+                results={"dst": ValueRef.temporary("bf16_word")},
+                result_types={"dst": _I32},
+            ),
+            _emit(
+                "metal.const",
+                results={"dst": ValueRef.temporary("bf16_shift")},
+                result_types={"dst": _I32},
+                immediates={"bits": 16},
+                form=DescriptorEmitForm.CONST,
+            ),
+            _emit(
+                "metal.shl",
+                operands={
+                    "lhs": ValueRef.temporary("bf16_word"),
+                    "rhs": ValueRef.temporary("bf16_shift"),
+                },
+                results={"dst": input_bits},
+                result_types={"dst": _I32},
+            ),
+        )
+    wide = ValueRef.operand("input")
+    prefix: list[EmitDescriptorOp] = []
+    if source != "f32":
+        wide = ValueRef.temporary("wide_input")
+        prefix.append(
+            _emit(
+                "metal.fpext",
+                operands={"input": ValueRef.operand("input")},
+                results={"dst": wide},
+                result_types={"dst": Scalar("f32")},
+            )
+        )
+    prefix.append(
+        _emit(
+            "metal.bitcast",
+            operands={"input": wide},
+            results={"dst": input_bits},
+            result_types={"dst": _I32},
+        )
+    )
+    return tuple(prefix)
+
+
+def _float8_narrowing_rules() -> tuple[DescriptorRule, ...]:
+    """Rounds f16, bf16 and f32 to FP8 with the shared exact i32 recipe."""
+
+    integer = IntegerNarrowingDescriptors(
+        integer_bit_width=32,
+        integer_constant=_descriptor("metal.const"),
+        integer_add=_descriptor("metal.add"),
+        integer_subtract=_descriptor("metal.sub"),
+        integer_shift_left=_descriptor("metal.shl"),
+        integer_shift_right_logical=_descriptor("metal.lshr"),
+        integer_bitwise_and=_descriptor("metal.and"),
+        integer_bitwise_or=_descriptor("metal.or"),
+        integer_less_than_nonnegative=_descriptor("metal.icmp.ult"),
+        integer_greater_than_equal_nonnegative=_descriptor("metal.icmp.uge"),
+        integer_greater_than_nonnegative=_descriptor("metal.icmp.ugt"),
+        integer_select=_descriptor("metal.select"),
+    )
+    rules: list[DescriptorRule] = []
+    for source in ("f16", "bf16", "f32"):
+        prefix = _float8_narrowing_input_bits(source, ValueRef.temporary("input_bits"))
+        for result, narrow_format in (
+            ("f8E4M3", F8E4M3_FORMAT),
+            ("f8E5M2", F8E5M2_FORMAT),
+        ):
+            recipe = build_integer_bits_to_narrow_float_emits(
+                integer,
+                F32_FORMAT,
+                narrow_format,
+                ValueRef.temporary("input_bits"),
+                ValueRef.temporary("carrier"),
+                subnormal_rounding=NarrowFloatSubnormalRounding.INTEGER,
+            )
+            typed = tuple(_typed_i32_recipe_step(step) for step in recipe)
+            rules.append(
+                DescriptorRule(
+                    source_op=scalar_conversion.scalar_fptrunc,
+                    descriptor=_descriptor("metal.trunc"),
+                    guards=(
+                        Guard.value_type("input", Scalar(source)),
+                        Guard.value_type("result", Scalar(result)),
+                    ),
+                    emit=(
+                        *prefix,
+                        *typed,
+                        _emit(
+                            "metal.trunc",
+                            operands={"input": ValueRef.temporary("carrier")},
+                            results={"dst": ValueRef.result("result")},
+                        ),
+                    ),
+                    report_key=f"exact_{source}_to_{result.lower()}",
+                )
+            )
     return tuple(rules)
 
 
@@ -794,7 +954,7 @@ def _conversion_rules() -> tuple[DescriptorRule, ...]:
 
 
 def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
-    element_types = (*_LOGIC_ELEMENTS, *_FLOAT_ELEMENTS)
+    element_types = _PAYLOAD_ELEMENTS
     rules: list[DescriptorRule] = []
     for element in element_types:
         element_type = Scalar(element)
@@ -900,7 +1060,62 @@ def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
             )
         )
         rules.extend(_from_elements_rule(element, lanes) for lanes in _VECTOR_ACCESS_LANES)
+    rules.extend(_singleton_rules())
     return tuple(rules)
+
+
+def _singleton_rules() -> tuple[ValueAliasRule, ...]:
+    # A 1-lane vector is its scalar in AIR, so singleton construction and lane
+    # access forward the value.
+    scalar = Scalar(_PAYLOAD_ELEMENTS)
+    singleton = Vector(_PAYLOAD_ELEMENTS, lanes=1)
+    static_index_guards = (
+        Guard.operand_segment_count("indices", 0),
+        Guard.i64_array_count("static_indices", 1),
+        Guard.i64_array_element_range("static_indices", element=0, minimum=0, maximum=0),
+    )
+    return (
+        ValueAliasRule(
+            source_op=vector.vector_splat,
+            source=ValueRef.operand("scalar"),
+            result=ValueRef.result("result"),
+            guards=(
+                Guard.value_type("scalar", scalar),
+                Guard.value_type("result", singleton),
+            ),
+        ),
+        ValueAliasRule(
+            source_op=vector.vector_from_elements,
+            source=ValueRef.operand("elements", element=0),
+            result=ValueRef.result("result"),
+            guards=(
+                Guard.operand_segment_count("elements", 1),
+                Guard.value_type("elements", scalar),
+                Guard.value_type("result", singleton),
+            ),
+        ),
+        ValueAliasRule(
+            source_op=vector.vector_extract,
+            source=ValueRef.operand("source"),
+            result=ValueRef.result("result"),
+            guards=(
+                Guard.value_type("source", singleton),
+                Guard.value_type("result", scalar),
+                *static_index_guards,
+            ),
+        ),
+        ValueAliasRule(
+            source_op=vector.vector_insert,
+            source=ValueRef.operand("value"),
+            result=ValueRef.result("result"),
+            guards=(
+                Guard.value_type("value", scalar),
+                Guard.value_type("dest", singleton),
+                Guard.value_type("result", singleton),
+                *static_index_guards,
+            ),
+        ),
+    )
 
 
 def _from_elements_rule(element: str, lanes: int) -> DescriptorRule:
@@ -1414,10 +1629,19 @@ def _dot4_rules() -> tuple[DescriptorRule, ...]:
 # SIMD-group collectives and barriers
 # ============================================================================
 
-# Lane exchanges move bits: the AIR writer carries i64 lanes as two i32 lanes
-# and bf16 lanes as i16, the types SIMD-group functions accept, and exchanges
-# vectors wider than four lanes in 4-lane parts.
-_COLLECTIVE_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
+# Lane exchanges move bits: the AIR writer carries i64 lanes as two i32 lanes,
+# bf16 lanes as i16 and FP8 lanes as i8, the types SIMD-group functions
+# accept, and exchanges vectors wider than four lanes in 4-lane parts.
+_COLLECTIVE_ELEMENTS = (
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "f16",
+    "bf16",
+    "f32",
+    *_FLOAT8_ELEMENTS,
+)
 _COLLECTIVE_VALUE_TYPES = (
     Scalar(_COLLECTIVE_ELEMENTS),
     _vector(_COLLECTIVE_ELEMENTS),

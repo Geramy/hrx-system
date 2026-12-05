@@ -192,6 +192,9 @@ static iree_status_t loom_metal_air_scalar_type(
       *out_type = state->i1_type;
       return iree_ok_status();
     case LOOM_SCALAR_TYPE_I8:
+    // Apple GPUs have no FP8 type: FP8 values are byte payloads.
+    case LOOM_SCALAR_TYPE_F8E4M3:
+    case LOOM_SCALAR_TYPE_F8E5M2:
       *out_type = state->i8_type;
       return iree_ok_status();
     case LOOM_SCALAR_TYPE_I16:

@@ -32,6 +32,9 @@ static bool loom_metal_scalar_type_is_value(loom_scalar_type_t scalar_type) {
     case LOOM_SCALAR_TYPE_F16:
     case LOOM_SCALAR_TYPE_BF16:
     case LOOM_SCALAR_TYPE_F32:
+    // FP8 values are byte payloads; the AIR writer spells them as i8.
+    case LOOM_SCALAR_TYPE_F8E4M3:
+    case LOOM_SCALAR_TYPE_F8E5M2:
       return true;
     default:
       return false;
@@ -52,6 +55,16 @@ bool loom_metal_source_type_is_value(loom_type_t source_type) {
     return false;
   }
   return loom_metal_scalar_type_is_value(loom_type_element_type(source_type));
+}
+
+// FP8 values reach target-low as byte payloads (see
+// loom_metal_scalar_type_is_value).
+static bool loom_metal_source_type_supported(void* user_data,
+                                             const loom_module_t* module,
+                                             loom_type_t source_type) {
+  (void)user_data;
+  (void)module;
+  return loom_metal_source_type_is_value(source_type);
 }
 
 static bool loom_metal_source_vector_carrier_supported(
@@ -96,10 +109,11 @@ static const uint16_t kMetalVectorPacketBitCounts[] = {
 static const uint16_t kMetalVectorPacketLaneCounts[] = {4u, 3u, 2u, 1u};
 static const loom_target_vector_packet_lane_limit_t
     kMetalVectorPacketStructuralLaneLimits[] = {
-        {LOOM_SCALAR_TYPE_I1, 4u},   {LOOM_SCALAR_TYPE_I8, 4u},
-        {LOOM_SCALAR_TYPE_I16, 4u},  {LOOM_SCALAR_TYPE_I32, 4u},
-        {LOOM_SCALAR_TYPE_I64, 4u},  {LOOM_SCALAR_TYPE_F16, 4u},
-        {LOOM_SCALAR_TYPE_BF16, 4u}, {LOOM_SCALAR_TYPE_F32, 4u},
+        {LOOM_SCALAR_TYPE_I1, 4u},     {LOOM_SCALAR_TYPE_I8, 4u},
+        {LOOM_SCALAR_TYPE_F8E4M3, 4u}, {LOOM_SCALAR_TYPE_F8E5M2, 4u},
+        {LOOM_SCALAR_TYPE_I16, 4u},    {LOOM_SCALAR_TYPE_I32, 4u},
+        {LOOM_SCALAR_TYPE_I64, 4u},    {LOOM_SCALAR_TYPE_F16, 4u},
+        {LOOM_SCALAR_TYPE_BF16, 4u},   {LOOM_SCALAR_TYPE_F32, 4u},
 };
 static_assert(IREE_ARRAYSIZE(kMetalVectorPacketLaneCounts) <=
                   LOOM_TARGET_VECTOR_PACKET_LANE_COUNT_LIMIT,
@@ -191,6 +205,8 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
     .error_catalog = &loom_error_catalog_core,
     .vector_packet_policy = &kMetalVectorPacketPolicy,
     .map_type = {.fn = loom_metal_map_type, .user_data = NULL},
+    .source_type_supported = {.fn = loom_metal_source_type_supported,
+                              .user_data = NULL},
     .map_value = {.fn = loom_metal_map_value, .user_data = NULL},
     .map_argument = {.fn = loom_metal_map_argument, .user_data = NULL},
     .map_abi_layout = {.fn = loom_metal_map_abi_layout, .user_data = NULL},
