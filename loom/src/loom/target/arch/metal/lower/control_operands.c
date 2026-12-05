@@ -43,6 +43,42 @@ static bool loom_metal_buffer_is_null(loom_low_lower_context_t* context,
          reference.nullability == LOOM_VALUE_FACT_REFERENCE_NULLABILITY_NULL;
 }
 
+// Returns the element of a scalar or 1-lane vector type, or false otherwise.
+static bool loom_metal_singleton_element(loom_type_t type,
+                                         loom_scalar_type_t* out_element) {
+  if (loom_type_is_scalar(type) ||
+      (loom_type_is_vector(type) && loom_type_rank(type) == 1 &&
+       loom_type_is_all_static(type) && loom_type_dim(type, 0) == 1)) {
+    *out_element = loom_type_element_type(type);
+    return true;
+  }
+  return false;
+}
+
+// A scalar and a 1-lane vector of the same element share one AIR value (the
+// AIR writer spells vector<1xT> as T), so a singleton alias that forwards a
+// scalar register as a 1-lane vector needs no conversion at a block edge.
+static bool loom_metal_value_carriers_match(loom_type_t actual_type,
+                                            loom_type_t required_type) {
+  if (!loom_low_type_is_register(actual_type) ||
+      !loom_low_type_is_register(required_type) ||
+      loom_low_register_type_class_id(actual_type) !=
+          METAL_AIR_CORE_REG_CLASS_ID_VALUE ||
+      loom_low_register_type_class_id(required_type) !=
+          METAL_AIR_CORE_REG_CLASS_ID_VALUE ||
+      !loom_type_register_has_value_type(actual_type) ||
+      !loom_type_register_has_value_type(required_type)) {
+    return false;
+  }
+  loom_scalar_type_t actual_element;
+  loom_scalar_type_t required_element;
+  return loom_metal_singleton_element(*loom_type_register_value_type(actual_type),
+                                      &actual_element) &&
+         loom_metal_singleton_element(
+             *loom_type_register_value_type(required_type), &required_element) &&
+         actual_element == required_element;
+}
+
 iree_status_t loom_metal_prepare_control_operand(
     void* user_data, loom_low_lower_context_t* context,
     const loom_op_t* source_terminator, loom_value_id_t source_value,
@@ -61,6 +97,10 @@ iree_status_t loom_metal_prepare_control_operand(
     // Null is rematerialized in the receiver's address space, not moved.
     static const uint8_t kNullBufferRecipe = 0;
     *out_plan = &kNullBufferRecipe;
+    return iree_ok_status();
+  }
+  if (loom_metal_value_carriers_match(actual_type, required_type)) {
+    // Forwarded unchanged by loom_metal_emit_control_operand (NULL plan).
     return iree_ok_status();
   }
   return loom_low_lower_emit_source_type_unsupported(

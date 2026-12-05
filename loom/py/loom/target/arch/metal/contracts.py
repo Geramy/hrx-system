@@ -377,6 +377,26 @@ def _splat_constant_rules() -> tuple[DescriptorRule, ...]:
                     ),
                 )
             )
+        # The AIR carrier of a 1-lane vector is its scalar, so a 1-lane splat
+        # is the scalar constant itself.
+        rules.append(
+            DescriptorRule(
+                source_op=source_op,
+                descriptor=_descriptor("metal.const"),
+                guards=(
+                    Guard.value_type("result", Vector(elements, lanes=1)),
+                    exact_guard,
+                ),
+                emit=(
+                    _emit(
+                        "metal.const",
+                        results={"dst": ValueRef.result("result")},
+                        immediates={"bits": projection},
+                        form=DescriptorEmitForm.CONST,
+                    ),
+                ),
+            )
+        )
     return tuple(rules)
 
 
@@ -2227,6 +2247,8 @@ _COLLECTIVE_ELEMENTS = (
 )
 _COLLECTIVE_VALUE_TYPES = (
     Scalar(_COLLECTIVE_ELEMENTS),
+    # A 1-lane vector is carried as its scalar and exchanged as one.
+    Vector(_COLLECTIVE_ELEMENTS, lanes=1),
     _vector(_COLLECTIVE_ELEMENTS),
 )
 
@@ -2327,9 +2349,10 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
             )
         )
     for kind, operation, elements in _SUBGROUP_REDUCTIONS:
+        # A 1-lane vector is carried as its scalar and reduced as one.
         for value_type in (
             Scalar(elements),
-            Vector(elements, minimum_lanes=2, maximum_lanes=4),
+            Vector(elements, minimum_lanes=1, maximum_lanes=4),
         ):
             rules.append(
                 _direct(

@@ -1,0 +1,66 @@
+// A 1-lane vector is carried as its scalar in AIR. Constant splats,
+// SIMD-group reductions and exchanges of 1-lane vectors lower to their scalar
+// forms, and a scalar forwarded as a 1-lane vector crosses a block edge
+// without conversion.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @singleton_sum() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %input, %output = buffer.assume.noalias %input_arg, %output_arg : buffer, buffer
+  %c0 = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %values = buffer.view %input[%origin] : buffer -> view<2xf32>
+  %zero = vector.splatf 0.0 : vector<1xf32>
+  %flag = view.load %values[%c0] : view<2xf32> -> f32
+  %threshold = scalar.constant 0.0 : f32
+  %positive = scalar.cmpf ogt, %flag, %threshold : f32
+  %partial = scf.if %positive -> (vector<1xf32>) {
+    %c1 = index.constant 1 : index
+    %value = view.load %values[%c1] : view<2xf32> -> f32
+    %single = vector.insert %value into %zero[%c0] : f32, vector<1xf32>
+    scf.yield %single : vector<1xf32>
+  } else {
+    scf.yield %zero : vector<1xf32>
+  }
+  %total = kernel.subgroup.reduce<addf> %partial : vector<1xf32>
+  %offset = scalar.constant 1 : i32
+  %lanes = scalar.constant 32 : i32
+  %neighbor, %valid = kernel.subgroup.shuffle<xor> %total, %offset, %lanes : vector<1xf32>, i32, i32
+  %scalar = vector.extract %neighbor[%c0] : vector<1xf32> -> f32
+  %results = buffer.view %output[%origin] : buffer -> view<1xf32>
+  view.store %scalar, %results[%c0] : f32, view<1xf32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @singleton_sum() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %zero = const 0 : reg<metal.value : vector<1xf32>>
+  %32 = const 0 : reg<metal.value : offset>
+  %33 = ptr.offset.device %input, %32
+  %flag = load.device %33 {alignment = 4} : reg<metal.value : f32>
+  %threshold = const 0 : reg<metal.value : f32>
+  %positive = fcmp.ogt %flag, %threshold : reg<metal.value : i1>
+  low.cond_br %positive, ^_bb1, ^_bb2 : reg<metal.value : i1>
+^_bb1:
+  %37 = const 4 : reg<metal.value : offset>
+  %38 = ptr.offset.device %input, %37
+  %single = load.device %38 {alignment = 4} : reg<metal.value : f32>
+  low.br ^_bb3(%single: reg<metal.value : f32>)
+^_bb2:
+  low.br ^_bb3(%zero: reg<metal.value : vector<1xf32>>)
+^_bb3(%partial: reg<metal.value : vector<1xf32>>):
+  %total = simd.sum %partial : reg<metal.value : vector<1xf32>>
+  %offset = const 1 : reg<metal.value : i32>
+  %scalar = simd.shuffle_xor %total, %offset : reg<metal.value : vector<1xf32>>
+  %43 = const 0 : reg<metal.value : offset>
+  %44 = ptr.offset.device %output, %43
+  store.device %44, %scalar {alignment = 4}
+  return
+}
