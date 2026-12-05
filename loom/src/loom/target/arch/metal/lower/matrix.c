@@ -309,7 +309,8 @@ iree_status_t loom_metal_descriptor_matrix_query(
     }
   }
   // Lowering executes a wave32 product as eight native steps
-  // (lower/matrix_fragment.c) of the target row's simdgroup_matrix.
+  // (lower/matrix_fragment.c) of the target row's simdgroup_matrix. Its tiles
+  // pair 16-bit operand elements, so only f16 and bf16 operands qualify.
   if (loom_metal_matrix_is_wave32_request(contract_request)) {
     iree_string_view_t reason = iree_string_view_empty();
     loom_contract_rejection_bits_t rejection = LOOM_CONTRACT_REJECTION_NONE;
@@ -317,6 +318,8 @@ iree_status_t loom_metal_descriptor_matrix_query(
       reason = IREE_SV("simdgroup_matrix_feature");
       rejection = LOOM_CONTRACT_REJECTION_CAPABILITY;
     } else if (contract_request->accumulator.numeric_type !=
+                   LOOM_CONTRACT_NUMERIC_F32 ||
+               contract_request->lhs.numeric_type ==
                    LOOM_CONTRACT_NUMERIC_F32 ||
                !loom_metal_simdgroup_matrix_types_are_supported(
                    contract_request->lhs.numeric_type,

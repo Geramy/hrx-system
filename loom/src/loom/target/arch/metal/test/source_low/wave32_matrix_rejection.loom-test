@@ -36,3 +36,24 @@ func.def target(@target) @mixed_operands(%lhs_data: vector<16xf16>, %rhs_data: v
   %e = vector.extract %d[3] : vector<8xf32> -> f32
   func.return %e : f32
 }
+
+// ====
+
+// RUN: emit source-low output=low
+
+// The native tiles pair 16-bit operand elements: f32 operands are rejected for
+// their numeric types although an 8x8x8 simdgroup_matrix accepts them.
+
+metal.target<apple9> @target
+
+func.def target(@target) @f32_operands(%lhs_data: vector<16xf32>, %rhs_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<16xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<16xf32>
+  %zero = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero shape [%c16, %c16] : vector<8xf32>
+  // ERROR@+1: TARGET/039 {matrix_constraint="wave32_numeric_types"}
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf32>, vector<16xf32>, vector<8xf32>
+  %e = vector.extract %d[3] : vector<8xf32> -> f32
+  func.return %e : f32
+}
