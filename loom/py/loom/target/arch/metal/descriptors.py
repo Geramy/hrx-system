@@ -313,6 +313,34 @@ _MEMORY_FLAGS_IMMEDIATE = Immediate(
 )
 
 
+# Source atomic ordering ordinal (relaxed, acquire, release, acq_rel,
+# seq_cst). AIR atomics are relaxed; the emitter brackets a stronger ordering
+# with air.atomic.fence.
+_ORDERING_IMMEDIATE = Immediate(
+    "ordering",
+    ImmediateKind.UNSIGNED,
+    bit_width=3,
+    unsigned_max=4,
+)
+
+# AIR memory scope of the ordering fences: 1 threadgroup, 2 device.
+_SCOPE_IMMEDIATE = Immediate(
+    "scope",
+    ImmediateKind.UNSIGNED,
+    bit_width=3,
+    unsigned_max=4,
+)
+
+_ATOMIC_IMMEDIATES = (_ORDERING_IMMEDIATE, _SCOPE_IMMEDIATE)
+_ATOMIC_IMMEDIATE_NAMES = ("ordering", "scope")
+# Compare-exchange also carries the ordering of a failed comparison.
+_CMPXCHG_IMMEDIATES = (
+    *_ATOMIC_IMMEDIATES,
+    Immediate("failure_ordering", ImmediateKind.UNSIGNED, bit_width=3, unsigned_max=4),
+)
+_CMPXCHG_IMMEDIATE_NAMES = (*_ATOMIC_IMMEDIATE_NAMES, "failure_ordering")
+
+
 def _memory_effect(kind: EffectKind, space: MemorySpace) -> Effect:
     return Effect(kind, memory_space=space, flags=(EffectFlag.DEPENDENCY,), width_bits=128)
 
@@ -609,7 +637,12 @@ def _memory_descriptors(
                 mnemonic=f"atomic.{operation}.{space_name}",
                 semantic_tag=f"metal.atomic.{operation}.{space_name}",
                 operands=(_result(), address, _operand("value")),
-                asm_forms=_asm(results=("dst",), operands=("address", "value")),
+                immediates=_ATOMIC_IMMEDIATES,
+                asm_forms=_asm(
+                    results=("dst",),
+                    operands=("address", "value"),
+                    immediates=_ATOMIC_IMMEDIATE_NAMES,
+                ),
                 effects=(
                     _memory_effect(EffectKind.READ, space),
                     _memory_effect(EffectKind.WRITE, space),
@@ -626,8 +659,51 @@ def _memory_descriptors(
             mnemonic=f"atomic.cmpxchg.{space_name}",
             semantic_tag=f"metal.atomic.cmpxchg.{space_name}",
             operands=(_result(), address, _operand("expected"), _operand("desired")),
+            immediates=_CMPXCHG_IMMEDIATES,
             asm_forms=_asm(
-                results=("dst",), operands=("address", "expected", "desired")
+                results=("dst",),
+                operands=("address", "expected", "desired"),
+                immediates=_CMPXCHG_IMMEDIATE_NAMES,
+            ),
+            effects=(
+                _memory_effect(EffectKind.READ, space),
+                _memory_effect(EffectKind.WRITE, space),
+            ),
+            schedule_class=_SCHEDULE_ATOMIC,
+            flags=(DescriptorFlag.SIDE_EFFECTING,),
+            instruction_classes=(InstructionClass.ATOMIC,),
+            category=CATEGORY_SYNC,
+        )
+    )
+    rows.append(
+        Descriptor(
+            key=f"metal.atomic.load.{space_name}",
+            mnemonic=f"atomic.load.{space_name}",
+            semantic_tag=f"metal.atomic.load.{space_name}",
+            operands=(_result(), address),
+            immediates=_ATOMIC_IMMEDIATES,
+            asm_forms=_asm(
+                results=("dst",),
+                operands=("address",),
+                immediates=_ATOMIC_IMMEDIATE_NAMES,
+            ),
+            effects=(_memory_effect(EffectKind.READ, space),),
+            schedule_class=_SCHEDULE_ATOMIC,
+            flags=(DescriptorFlag.SIDE_EFFECTING,),
+            instruction_classes=(InstructionClass.ATOMIC,),
+            category=CATEGORY_SYNC,
+        )
+    )
+    rows.append(
+        Descriptor(
+            key=f"metal.atomic.store.{space_name}",
+            mnemonic=f"atomic.store.{space_name}",
+            semantic_tag=f"metal.atomic.store.{space_name}",
+            operands=(address, _operand("value")),
+            immediates=_ATOMIC_IMMEDIATES,
+            asm_forms=_asm(
+                operands=("address", "value"),
+                immediates=_ATOMIC_IMMEDIATE_NAMES,
             ),
             effects=(
                 _memory_effect(EffectKind.READ, space),
@@ -727,6 +803,29 @@ def _barrier_descriptors() -> tuple[Descriptor, ...]:
             category=CATEGORY_SYNC,
         )
         for key in ("threadgroup_barrier", "simdgroup_barrier")
+    )
+
+
+def _fence_descriptors() -> tuple[Descriptor, ...]:
+    # Sequentially consistent air.atomic.fence over device and threadgroup
+    # memory at the given scope; Apple offers no weaker fence ordering.
+    return (
+        Descriptor(
+            key="metal.atomic.fence",
+            mnemonic="atomic.fence",
+            semantic_tag="metal.atomic.fence",
+            operands=(),
+            immediates=(_SCOPE_IMMEDIATE,),
+            asm_forms=_asm(immediates=("scope",)),
+            effects=(
+                _memory_effect(EffectKind.READ, MemorySpace.GENERIC),
+                _memory_effect(EffectKind.WRITE, MemorySpace.GENERIC),
+            ),
+            schedule_class=_SCHEDULE_ATOMIC,
+            flags=(DescriptorFlag.SIDE_EFFECTING,),
+            instruction_classes=(InstructionClass.ATOMIC,),
+            category=CATEGORY_SYNC,
+        ),
     )
 
 
@@ -853,6 +952,7 @@ METAL_AIR_CORE_DESCRIPTOR_SET = DescriptorSet(
         *_builtin_descriptors(),
         *_simdgroup_descriptors(),
         *_barrier_descriptors(),
+        *_fence_descriptors(),
         *_math_descriptors(),
     ),
 )

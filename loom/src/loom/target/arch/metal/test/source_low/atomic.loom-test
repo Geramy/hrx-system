@@ -1,0 +1,72 @@
+// RUN: emit source-low output=low
+
+// Every source ordering selects the relaxed AIR atomic and forwards the
+// ordering and fence scope (1 threadgroup, 2 device) for the emitter to
+// bracket with fences. Compare-exchange also forwards its failure ordering.
+// Advisory cache hints do not constrain atomics.
+metal.target<apple9> @target
+
+kernel.def target(@target) @orderings() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%storage: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %global = buffer.assume.memory_space<global> %storage : buffer
+  %aligned = buffer.assume.alignment %global {minimum_alignment = 4} : buffer
+  %words = buffer.view %aligned[%origin] : buffer -> view<8xi32>
+  %halves = buffer.view %aligned[%origin] : buffer -> view<16xf16>
+  %results = buffer.view %output[%origin] : buffer -> view<4xi32>
+  %value = scalar.constant 3 : i32
+  %expected = scalar.constant 5 : i32
+  %half = scalar.constant 1.5 : f16
+  view.atomic.store %value, %words[0] {ordering = release, scope = device} : i32, view<8xi32>
+  %loaded = view.atomic.load %words[1] {cache_scope = workgroup, cache_temporal = non_temporal, ordering = acquire, scope = workgroup} : view<8xi32> -> i32
+  %old = view.atomic.rmw<addi> %value, %words[2] {ordering = acq_rel, scope = subgroup} : i32, view<8xi32> -> i32
+  %observed = view.atomic.cmpxchg %expected, %value, %words[3] {failure_ordering = acquire, scope = system, success_ordering = seq_cst} : i32, view<8xi32> -> i32
+  %old_half = view.atomic.cmpxchg %half, %half, %halves[9] {failure_ordering = relaxed, scope = device, success_ordering = release} : f16, view<16xf16> -> f16
+  buffer.fence scope(workgroup) ordering(acq_rel)
+  view.store %loaded, %results[0] : i32, view<4xi32>
+  view.store %old, %results[1] : i32, view<4xi32>
+  view.store %observed, %results[2] : i32, view<4xi32>
+  %bits = scalar.bitcast %old_half : f16 to i16
+  %wide = scalar.extui %bits : i16 to i32
+  view.store %wide, %results[3] : i32, view<4xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(64, 1, 1) workgroup_count(1, 1, 1) @orderings() asm {
+  %aligned = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %value = const 3 : reg<metal.value : i32>
+  %expected = const 5 : reg<metal.value : i32>
+  %half = const 15872 : reg<metal.value : f16>
+  %24 = const 0 : reg<metal.value : offset>
+  %25 = ptr.offset.device %aligned, %24
+  atomic.store.device %25, %value, 2, 2
+  %26 = const 4 : reg<metal.value : offset>
+  %27 = ptr.offset.device %aligned, %26
+  %loaded = atomic.load.device %27, 1, 1 : reg<metal.value : i32>
+  %29 = const 8 : reg<metal.value : offset>
+  %30 = ptr.offset.device %aligned, %29
+  %old = atomic.add.device %30, %value, 3, 1 : reg<metal.value : i32>
+  %32 = const 12 : reg<metal.value : offset>
+  %33 = ptr.offset.device %aligned, %32
+  %observed = atomic.cmpxchg.device %33, %expected, %value, 4, 2, 1 : reg<metal.value : i32>
+  %35 = const 18 : reg<metal.value : offset>
+  %36 = ptr.offset.device %aligned, %35
+  %old_half = atomic.cmpxchg.device %36, %half, %half, 2, 2, 0 : reg<metal.value : f16>
+  atomic.fence 1
+  %39 = ptr.offset.device %output, %24
+  store.device %39, %loaded {alignment = 4}
+  %41 = ptr.offset.device %output, %26
+  store.device %41, %old {alignment = 4}
+  %43 = ptr.offset.device %output, %29
+  store.device %43, %observed {alignment = 4}
+  %bits = bitcast %old_half : reg<metal.value : i16>
+  %wide = zext %bits : reg<metal.value : i32>
+  %47 = ptr.offset.device %output, %32
+  store.device %47, %wide {alignment = 4}
+  return
+}

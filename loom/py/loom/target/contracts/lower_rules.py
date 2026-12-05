@@ -842,7 +842,7 @@ class _LowerRuleSetCompiler:
             )
             return
         if guard.kind == GuardKind.ENUM_ATTR_IN:
-            attr = source_op.attrs[attr_index]
+            attr = source_op.attr(guard.field)
             assert attr.attr_type == ATTR_TYPE_ENUM
             assert attr.enum_def is not None
             enum_cases = {
@@ -2681,7 +2681,7 @@ class _LowerRuleSetCompiler:
                 source_attr_index=source_attr_index,
             )
         if project.kind == AttrProjectKind.ENUM_REMAP:
-            source_attr = source_op.attrs[source_attr_index]
+            source_attr = source_op.attr(project.source_attr)
             assert source_attr.enum_def is not None
             immediate = _require_immediate(
                 descriptor,

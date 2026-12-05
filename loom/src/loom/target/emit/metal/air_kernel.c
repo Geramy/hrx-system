@@ -167,6 +167,9 @@ typedef struct loom_metal_air_kernel_state_t {
   // Most recent typed view of each byte pointer, by AIR value handle.
   loom_metal_air_typed_pointer_entry_t* typed_pointers;
   uint32_t typed_pointer_capacity;
+  // Private i32 slot passing the expected word to AIR compare-exchange,
+  // allocated in the entry block on first use; NONE until then.
+  loom_metal_air_value_t cmpxchg_expected_slot;
 
   loom_metal_air_attribute_list_t attrs[LOOM_METAL_AIR_ATTRS_COUNT_];
 } loom_metal_air_kernel_state_t;
@@ -459,11 +462,14 @@ static iree_status_t loom_metal_air_attrs(
 }
 
 // Calls intrinsic |name| returning |result_type| (NONE for void) with |args|.
-static iree_status_t loom_metal_air_call(
+// A `tail` call promises the callee reads no caller allocas, so a call passing
+// a private slot must not be one.
+static iree_status_t loom_metal_air_call_with_tail(
     loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
     const char* name, loom_metal_air_type_t result_type,
     const loom_metal_air_value_t* args, iree_host_size_t arg_count,
-    loom_metal_air_attrs_t attrs_kind, loom_metal_air_value_t* out_value) {
+    loom_metal_air_attrs_t attrs_kind, bool tail,
+    loom_metal_air_value_t* out_value) {
   loom_metal_air_type_t param_types[8];
   IREE_ASSERT(arg_count <= IREE_ARRAYSIZE(param_types));
   for (iree_host_size_t i = 0; i < arg_count; ++i) {
@@ -484,10 +490,20 @@ static iree_status_t loom_metal_air_call(
   const loom_metal_air_call_options_t options = {
       .attributes = LOOM_METAL_AIR_NONE,
       .fast_math_flags = 0,
-      .tail = true,
+      .tail = tail,
   };
   return loom_metal_air_build_call(state->air, block, callee, args, arg_count,
                                    &options, out_value);
+}
+
+static iree_status_t loom_metal_air_call(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const char* name, loom_metal_air_type_t result_type,
+    const loom_metal_air_value_t* args, iree_host_size_t arg_count,
+    loom_metal_air_attrs_t attrs_kind, loom_metal_air_value_t* out_value) {
+  return loom_metal_air_call_with_tail(state, block, name, result_type, args,
+                                       arg_count, attrs_kind, /*tail=*/true,
+                                       out_value);
 }
 
 // Calls `<prefix>.<suffix(type of args[0])>` returning the type of args[0].
@@ -1789,52 +1805,592 @@ static iree_status_t loom_metal_air_emit_ptr_offset(
   return loom_metal_air_finish(state, packet, value);
 }
 
+//===----------------------------------------------------------------------===//
+// Atomics
+//===----------------------------------------------------------------------===//
+
+// Source atomic orderings, as the contract forwards them in the ordering
+// immediate.
+enum loom_metal_air_atomic_ordering_e {
+  LOOM_METAL_AIR_ATOMIC_RELAXED = 0,
+  LOOM_METAL_AIR_ATOMIC_ACQUIRE = 1,
+  LOOM_METAL_AIR_ATOMIC_RELEASE = 2,
+  LOOM_METAL_AIR_ATOMIC_ACQ_REL = 3,
+  LOOM_METAL_AIR_ATOMIC_SEQ_CST = 4,
+};
+
+// Ordering of one atomic packet. AIR atomics are relaxed; a release half is a
+// sequentially consistent fence before the access and an acquire half one
+// after it. The fences order device and threadgroup memory both, since a flag
+// in one space commonly publishes payloads in the other.
+typedef struct loom_metal_air_atomic_order_t {
+  uint32_t ordering;
+  // AIR fence scope: 1 threadgroup, 2 device.
+  uint32_t fence_scope;
+  // AIR memory scope of the access itself: 1 threadgroup, 2 device.
+  uint32_t access_scope;
+  // True when the access addresses threadgroup memory (air.atomic.local.*).
+  bool is_threadgroup;
+} loom_metal_air_atomic_order_t;
+
+// |ordering| and |scope| are the packet's ordering and scope immediates; the
+// dictionary position of each depends on the descriptor's other immediates.
+static loom_metal_air_atomic_order_t loom_metal_air_atomic_order(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_value_t address,
+    loom_attribute_t ordering, loom_attribute_t scope) {
+  // Workgroup storage backed by the device memory pool is addressed through
+  // device pointers, so the address space selects the intrinsic family.
+  const bool is_threadgroup =
+      loom_metal_air_type_count(
+          state->air, loom_metal_air_value_type(state->air, address)) ==
+      LOOM_METAL_AIR_ADDRESS_SPACE_THREADGROUP;
+  return (loom_metal_air_atomic_order_t){
+      .ordering = (uint32_t)ordering.i64,
+      .fence_scope = (uint32_t)scope.i64,
+      .access_scope = is_threadgroup ? 1u : 2u,
+      .is_threadgroup = is_threadgroup,
+  };
+}
+
+static iree_status_t loom_metal_air_atomic_fence(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    uint32_t scope) {
+  loom_metal_air_value_t args[3];
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 3, &args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 5, &args[1]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, scope, &args[2]));
+  return loom_metal_air_call(state, block, "air.atomic.fence",
+                             LOOM_METAL_AIR_NONE, args, 3,
+                             LOOM_METAL_AIR_ATTRS_ATOMIC, NULL);
+}
+
+static iree_status_t loom_metal_air_atomic_fence_before(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order) {
+  if (order->ordering < LOOM_METAL_AIR_ATOMIC_RELEASE) {
+    return iree_ok_status();
+  }
+  return loom_metal_air_atomic_fence(state, block, order->fence_scope);
+}
+
+static iree_status_t loom_metal_air_atomic_fence_after(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order) {
+  if (order->ordering == LOOM_METAL_AIR_ATOMIC_RELAXED ||
+      order->ordering == LOOM_METAL_AIR_ATOMIC_RELEASE) {
+    return iree_ok_status();
+  }
+  return loom_metal_air_atomic_fence(state, block, order->fence_scope);
+}
+
+// Calls air.atomic.<local|global>.<operation>.<suffix of |type|> with |args|
+// followed by the relaxed ordering, the access scope and the volatile flag.
+static iree_status_t loom_metal_air_atomic_call(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order, const char* operation,
+    loom_metal_air_type_t type, loom_metal_air_type_t result_type,
+    const loom_metal_air_value_t* args, iree_host_size_t arg_count,
+    loom_metal_air_value_t* out_value) {
+  loom_metal_air_value_t call_args[8];
+  IREE_ASSERT(arg_count + 3 <= IREE_ARRAYSIZE(call_args));
+  memcpy(call_args, args, arg_count * sizeof(*args));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_i32(state, 0, &call_args[arg_count]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, order->access_scope,
+                                                &call_args[arg_count + 1]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(state->air, state->i1_type, 1,
+                                                &call_args[arg_count + 2]));
+  char name[96];
+  snprintf(name, sizeof(name), "air.atomic.%s.%s.",
+           order->is_threadgroup ? "local" : "global", operation);
+  loom_metal_air_append_type_suffix(state, type, name, sizeof(name));
+  return loom_metal_air_call(state, block, name, result_type, call_args,
+                             arg_count + 3, LOOM_METAL_AIR_ATTRS_ATOMIC,
+                             out_value);
+}
+
+static iree_status_t loom_metal_air_word_load(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order,
+    loom_metal_air_value_t word_pointer, loom_metal_air_value_t* out_word) {
+  return loom_metal_air_atomic_call(state, block, order, "load",
+                                    state->i32_type, state->i32_type,
+                                    &word_pointer, 1, out_word);
+}
+
+static iree_status_t loom_metal_air_word_store(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order,
+    loom_metal_air_value_t word_pointer, loom_metal_air_value_t word) {
+  const loom_metal_air_value_t args[2] = {word_pointer, word};
+  return loom_metal_air_atomic_call(state, block, order, "store",
+                                    state->i32_type, LOOM_METAL_AIR_NONE, args,
+                                    2, NULL);
+}
+
+// One compare-exchange of the i32 at |word_pointer|, returning the observed
+// word. AIR passes the expected word through a private slot. Apple reports
+// success exactly when the observed word equals the expected one, so a single
+// attempt has strong semantics.
+static iree_status_t loom_metal_air_word_cmpxchg(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order,
+    loom_metal_air_value_t word_pointer, loom_metal_air_value_t expected,
+    loom_metal_air_value_t desired, loom_metal_air_value_t* out_observed) {
+  if (state->cmpxchg_expected_slot == LOOM_METAL_AIR_NONE) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_alloca(
+        state->air, state->blocks[0], state->i32_type, 4,
+        &state->cmpxchg_expected_slot));
+  }
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_store(
+      state->air, block, expected, state->cmpxchg_expected_slot, 4));
+  // (pointer, expected slot, desired, success ordering, failure ordering,
+  // scope, volatile), both orderings relaxed.
+  loom_metal_air_value_t call_args[7] = {word_pointer,
+                                         state->cmpxchg_expected_slot, desired};
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0, &call_args[3]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0, &call_args[4]));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_i32(state, order->access_scope, &call_args[5]));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i1_type, 1, &call_args[6]));
+  return loom_metal_air_call_with_tail(
+      state, block,
+      order->is_threadgroup ? "air.atomic.local.cmpxchg.weak.i32"
+                            : "air.atomic.global.cmpxchg.weak.i32",
+      state->i32_type, call_args, 7, LOOM_METAL_AIR_ATTRS_ATOMIC,
+      /*tail=*/false, out_observed);
+}
+
+// Bitcasts |value| to or from its same-width integer when the types differ.
+static iree_status_t loom_metal_air_bits_as(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t value, loom_metal_air_type_t type,
+    loom_metal_air_value_t* out_value) {
+  if (loom_metal_air_value_type(state->air, value) == type) {
+    *out_value = value;
+    return iree_ok_status();
+  }
+  return loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, value, type, out_value);
+}
+
+// The i32 word containing a byte or halfword at the byte pointer |address|:
+// its typed pointer, the payload's bit offset within it, the shifted payload
+// mask and its complement.
+typedef struct loom_metal_air_subword_t {
+  loom_metal_air_value_t word_pointer;
+  loom_metal_air_value_t shift;
+  loom_metal_air_value_t mask;
+  loom_metal_air_value_t inverse_mask;
+  loom_metal_air_type_t bits_type;
+} loom_metal_air_subword_t;
+
+static iree_status_t loom_metal_air_subword_locate(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t address, uint32_t bit_width,
+    loom_metal_air_subword_t* out_subword) {
+  loom_metal_air_value_t integer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_PTRTOINT,
+                                address, state->i64_type, &integer));
+  loom_metal_air_value_t three = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, 3, &three));
+  loom_metal_air_value_t byte = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_AND, 0, integer, three, &byte));
+  loom_metal_air_value_t zero = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, 0, &zero));
+  loom_metal_air_value_t back = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_SUB, 0, zero, byte, &back));
+  loom_metal_air_value_t word_bytes = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_gep(state->air, block,
+                                                /*inbounds=*/false, address,
+                                                &back, 1, &word_bytes));
+  loom_metal_air_type_t word_pointer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      state->air, state->i32_type,
+      (uint32_t)loom_metal_air_type_count(
+          state->air, loom_metal_air_value_type(state->air, address)),
+      &word_pointer_type));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, word_bytes,
+      word_pointer_type, &out_subword->word_pointer));
+  loom_metal_air_value_t byte32 = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_TRUNC,
+                                byte, state->i32_type, &byte32));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 3, &three));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_binop(state->air, block, LOOM_METAL_AIR_BINOP_SHL, 0,
+                                 byte32, three, &out_subword->shift));
+  loom_metal_air_value_t payload_mask = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(
+      state, bit_width == 8 ? 0xFFu : 0xFFFFu, &payload_mask));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_SHL, 0, payload_mask,
+      out_subword->shift, &out_subword->mask));
+  loom_metal_air_value_t ones = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0xFFFFFFFFu, &ones));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_XOR, 0, out_subword->mask, ones,
+      &out_subword->inverse_mask));
+  return loom_metal_air_type_integer(state->air, bit_width,
+                                     &out_subword->bits_type);
+}
+
+// Places the |bits| payload (an iN value) at the subword's position.
+static iree_status_t loom_metal_air_subword_place(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_subword_t* subword, loom_metal_air_value_t bits,
+    loom_metal_air_value_t* out_word) {
+  loom_metal_air_value_t word = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, block,
+                                                 LOOM_METAL_AIR_CAST_ZEXT, bits,
+                                                 state->i32_type, &word));
+  return loom_metal_air_build_binop(state->air, block, LOOM_METAL_AIR_BINOP_SHL,
+                                    0, word, subword->shift, out_word);
+}
+
+// Extracts the subword's iN payload from |word|.
+static iree_status_t loom_metal_air_subword_extract(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_subword_t* subword, loom_metal_air_value_t word,
+    loom_metal_air_value_t* out_bits) {
+  loom_metal_air_value_t shifted = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_binop(state->air, block, LOOM_METAL_AIR_BINOP_LSHR,
+                                 0, word, subword->shift, &shifted));
+  return loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_TRUNC,
+                                   shifted, subword->bits_type, out_bits);
+}
+
+// Replaces the subword payload of |word| with the placed payload |placed|.
+static iree_status_t loom_metal_air_subword_merge(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_subword_t* subword, loom_metal_air_value_t word,
+    loom_metal_air_value_t placed, loom_metal_air_value_t* out_word) {
+  loom_metal_air_value_t kept = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_binop(state->air, block, LOOM_METAL_AIR_BINOP_AND, 0,
+                                 word, subword->inverse_mask, &kept));
+  return loom_metal_air_build_binop(state->air, block, LOOM_METAL_AIR_BINOP_OR,
+                                    0, kept, placed, out_word);
+}
+
+// A compare-exchange retry loop on one i32 word. |loop| holds the current
+// word as a phi seeded by a relaxed atomic load; |done| follows a successful
+// exchange (or any other exit the caller branches to).
+typedef struct loom_metal_air_word_loop_t {
+  loom_metal_air_block_t loop;
+  loom_metal_air_block_t done;
+  loom_metal_air_value_t current;
+} loom_metal_air_word_loop_t;
+
+static iree_status_t loom_metal_air_word_loop_begin(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order,
+    loom_metal_air_value_t word_pointer, loom_metal_air_word_loop_t* out_loop) {
+  loom_metal_air_value_t initial = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_word_load(state, block, order, word_pointer, &initial));
+  IREE_RETURN_IF_ERROR(loom_metal_air_function_append_block(
+      state->air, state->function, &out_loop->loop));
+  IREE_RETURN_IF_ERROR(loom_metal_air_function_append_block(
+      state->air, state->function, &out_loop->done));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_br(state->air, block, out_loop->loop));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_phi(
+      state->air, out_loop->loop, state->i32_type, &out_loop->current));
+  return loom_metal_air_phi_add_incoming(state->air, out_loop->current, initial,
+                                         block);
+}
+
+// Attempts to replace the loop's current word with |desired| from |block|,
+// exiting on success and retrying with the observed word otherwise.
+static iree_status_t loom_metal_air_word_loop_attempt(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    const loom_metal_air_atomic_order_t* order,
+    loom_metal_air_value_t word_pointer, const loom_metal_air_word_loop_t* loop,
+    loom_metal_air_value_t desired) {
+  loom_metal_air_value_t observed = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_word_cmpxchg(
+      state, block, order, word_pointer, loop->current, desired, &observed));
+  IREE_RETURN_IF_ERROR(loom_metal_air_phi_add_incoming(
+      state->air, loop->current, observed, block));
+  loom_metal_air_value_t succeeded = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cmp(state->air, block, LOOM_METAL_AIR_ICMP_EQ, 0,
+                               observed, loop->current, &succeeded));
+  return loom_metal_air_build_cond_br(state->air, block, succeeded, loop->done,
+                                      loop->loop);
+}
+
+// Read-modify-write of a threadgroup f32 through its integer carrier, since
+// Metal provides no threadgroup floating atomics. Returns the old value.
+static iree_status_t loom_metal_air_emit_float_carrier_rmw(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_packet_t* packet,
+    const loom_metal_air_atomic_order_t* order, bool is_exchange,
+    loom_metal_air_value_t* out_old) {
+  const loom_metal_air_value_t value = packet->operands[1];
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, value);
+  loom_metal_air_value_t word_pointer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+      state, packet->operands[0], state->i32_type, &word_pointer));
+  loom_metal_air_value_t old_word = LOOM_METAL_AIR_NONE;
+  if (is_exchange) {
+    loom_metal_air_value_t bits = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(state, packet->block, value,
+                                                state->i32_type, &bits));
+    const loom_metal_air_value_t args[2] = {word_pointer, bits};
+    IREE_RETURN_IF_ERROR(loom_metal_air_atomic_call(
+        state, packet->block, order, "xchg", state->i32_type, state->i32_type,
+        args, 2, &old_word));
+  } else {
+    loom_metal_air_word_loop_t loop;
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_begin(
+        state, packet->block, order, word_pointer, &loop));
+    loom_metal_air_value_t current = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_bits_as(state, loop.loop, loop.current, type, &current));
+    loom_metal_air_value_t sum = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(state->air, loop.loop,
+                                                    LOOM_METAL_AIR_BINOP_FADD,
+                                                    0, current, value, &sum));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_bits_as(state, loop.loop, sum, state->i32_type, &sum));
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_attempt(
+        state, loop.loop, order, word_pointer, &loop, sum));
+    packet->block = loop.done;
+    old_word = loop.current;
+  }
+  return loom_metal_air_bits_as(state, packet->block, old_word, type, out_old);
+}
+
 static iree_status_t loom_metal_air_emit_atomic(
-    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
-    const char* operation, bool is_signed, bool is_threadgroup) {
+    loom_metal_air_kernel_state_t* state, loom_metal_air_packet_t* packet,
+    const char* operation, bool is_signed) {
   const loom_metal_air_value_t value = packet->operands[1];
   const loom_metal_air_type_t type =
       loom_metal_air_value_type(state->air, value);
   const bool is_float = loom_metal_air_type_is_floating(state, type);
-  if (state->workgroup_storage_bytes != 0) {
-    is_threadgroup = false;
-  }
-  if (is_float && is_threadgroup) {
-    return loom_metal_air_reject(state, packet->op,
-                                 "integer threadgroup atomics");
-  }
-  loom_metal_air_value_t args[5];
-  IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
-      state, packet->operands[0], type, &args[0]));
-  args[1] = value;
+  const loom_metal_air_atomic_order_t order = loom_metal_air_atomic_order(
+      state, packet->operands[0],
+      loom_metal_air_core_atomic_add_device_ordering(packet->attrs),
+      loom_metal_air_core_atomic_add_device_scope(packet->attrs));
   IREE_RETURN_IF_ERROR(
-      loom_metal_air_const_i32(state, 0, &args[2]));  // relaxed
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(
-      state, is_threadgroup ? 1u : 2u, &args[3]));  // threadgroup / device
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_const_int(state->air, state->i1_type, 1, &args[4]));
-  char name[96];
-  const bool is_xchg = strcmp(operation, "xchg") == 0;
-  if (is_float || is_xchg) {
-    snprintf(name, sizeof(name), "air.atomic.%s.%s.",
-             is_threadgroup ? "local" : "global", operation);
-  } else {
-    snprintf(name, sizeof(name), "air.atomic.%s.%s.%s.",
-             is_threadgroup ? "local" : "global", operation,
-             is_signed ? "s" : "u");
-  }
-  loom_metal_air_append_type_suffix(state, type, name, sizeof(name));
-  // air.atomic.global.{min,max}.u.i64, the only 64-bit AIR atomics, return
-  // void; the contract admits them only as reductions with no old value.
-  const bool returns_void = type == state->i64_type;
+      loom_metal_air_atomic_fence_before(state, packet->block, &order));
   loom_metal_air_value_t result = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_call(
-      state, packet->block, name, returns_void ? LOOM_METAL_AIR_NONE : type,
-      args, 5, LOOM_METAL_AIR_ATTRS_ATOMIC, &result));
-  if (returns_void) {
-    return iree_ok_status();
+  if (is_float && order.is_threadgroup) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_emit_float_carrier_rmw(
+        state, packet, &order, strcmp(operation, "xchg") == 0, &result));
+  } else {
+    loom_metal_air_value_t args[2] = {LOOM_METAL_AIR_NONE, value};
+    IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+        state, packet->operands[0], type, &args[0]));
+    char name[32];
+    if (is_float || strcmp(operation, "xchg") == 0) {
+      snprintf(name, sizeof(name), "%s", operation);
+    } else {
+      snprintf(name, sizeof(name), "%s.%s", operation, is_signed ? "s" : "u");
+    }
+    // air.atomic.global.{min,max}.u.i64, the only 64-bit AIR atomics, return
+    // void; the contract admits them only as reductions with no old value.
+    const bool returns_old = type != state->i64_type;
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_atomic_call(state, packet->block, &order, name, type,
+                                   returns_old ? type : LOOM_METAL_AIR_NONE,
+                                   args, 2, returns_old ? &result : NULL));
   }
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_atomic_fence_after(state, packet->block, &order));
   return loom_metal_air_finish(state, packet, result);
+}
+
+static iree_status_t loom_metal_air_emit_atomic_cmpxchg(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_packet_t* packet) {
+  const loom_metal_air_value_t expected = packet->operands[1];
+  const loom_metal_air_value_t desired = packet->operands[2];
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, expected);
+  const uint32_t bit_width = loom_metal_air_scalar_bit_width(state, type);
+  if (bit_width > 32) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "compare-exchange of at most 32 bits");
+  }
+  loom_metal_air_atomic_order_t order = loom_metal_air_atomic_order(
+      state, packet->operands[0],
+      loom_metal_air_core_atomic_cmpxchg_device_ordering(packet->attrs),
+      loom_metal_air_core_atomic_cmpxchg_device_scope(packet->attrs));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_atomic_fence_before(state, packet->block, &order));
+  // A failed comparison may acquire even when the exchange only releases.
+  const uint32_t failure_ordering =
+      (uint32_t)loom_metal_air_core_atomic_cmpxchg_device_failure_ordering(
+          packet->attrs)
+          .i64;
+  if (failure_ordering != LOOM_METAL_AIR_ATOMIC_RELAXED) {
+    if (order.ordering == LOOM_METAL_AIR_ATOMIC_RELAXED) {
+      order.ordering = LOOM_METAL_AIR_ATOMIC_ACQUIRE;
+    } else if (order.ordering == LOOM_METAL_AIR_ATOMIC_RELEASE) {
+      order.ordering = LOOM_METAL_AIR_ATOMIC_ACQ_REL;
+    }
+  }
+  loom_metal_air_value_t old = LOOM_METAL_AIR_NONE;
+  if (bit_width == 32) {
+    loom_metal_air_value_t word_pointer = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+        state, packet->operands[0], state->i32_type, &word_pointer));
+    loom_metal_air_value_t expected_word = LOOM_METAL_AIR_NONE;
+    loom_metal_air_value_t desired_word = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(
+        state, packet->block, expected, state->i32_type, &expected_word));
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(
+        state, packet->block, desired, state->i32_type, &desired_word));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_word_cmpxchg(state, packet->block, &order, word_pointer,
+                                    expected_word, desired_word, &old));
+  } else {
+    // The containing word is replaced only while its payload equals the
+    // expected bits; neighboring bytes may change between attempts.
+    loom_metal_air_subword_t subword;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_locate(
+        state, packet->block, packet->operands[0], bit_width, &subword));
+    loom_metal_air_value_t expected_bits = LOOM_METAL_AIR_NONE;
+    loom_metal_air_value_t desired_bits = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(
+        state, packet->block, expected, subword.bits_type, &expected_bits));
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(
+        state, packet->block, desired, subword.bits_type, &desired_bits));
+    loom_metal_air_value_t expected_placed = LOOM_METAL_AIR_NONE;
+    loom_metal_air_value_t desired_placed = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_place(
+        state, packet->block, &subword, expected_bits, &expected_placed));
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_place(
+        state, packet->block, &subword, desired_bits, &desired_placed));
+    loom_metal_air_word_loop_t loop;
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_begin(
+        state, packet->block, &order, subword.word_pointer, &loop));
+    loom_metal_air_value_t current_payload = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+        state->air, loop.loop, LOOM_METAL_AIR_BINOP_AND, 0, loop.current,
+        subword.mask, &current_payload));
+    loom_metal_air_value_t matches = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+        state->air, loop.loop, LOOM_METAL_AIR_ICMP_EQ, 0, current_payload,
+        expected_placed, &matches));
+    loom_metal_air_block_t attempt = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_function_append_block(
+        state->air, state->function, &attempt));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cond_br(
+        state->air, loop.loop, matches, attempt, loop.done));
+    loom_metal_air_value_t replacement = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_merge(
+        state, attempt, &subword, loop.current, desired_placed, &replacement));
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_attempt(
+        state, attempt, &order, subword.word_pointer, &loop, replacement));
+    packet->block = loop.done;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_extract(
+        state, packet->block, &subword, loop.current, &old));
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_bits_as(state, packet->block, old, type, &old));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_atomic_fence_after(state, packet->block, &order));
+  return loom_metal_air_finish(state, packet, old);
+}
+
+static iree_status_t loom_metal_air_emit_atomic_load(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_packet_t* packet) {
+  const loom_metal_air_type_t type = packet->result_type;
+  const uint32_t bit_width = type == LOOM_METAL_AIR_NONE
+                                 ? 0
+                                 : loom_metal_air_scalar_bit_width(state, type);
+  if (bit_width == 0 || bit_width > 32) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "typed atomic loads of at most 32 bits");
+  }
+  const loom_metal_air_atomic_order_t order = loom_metal_air_atomic_order(
+      state, packet->operands[0],
+      loom_metal_air_core_atomic_load_device_ordering(packet->attrs),
+      loom_metal_air_core_atomic_load_device_scope(packet->attrs));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_atomic_fence_before(state, packet->block, &order));
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  if (bit_width == 32) {
+    loom_metal_air_value_t word_pointer = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+        state, packet->operands[0], state->i32_type, &word_pointer));
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_load(state, packet->block, &order,
+                                                  word_pointer, &value));
+  } else {
+    loom_metal_air_subword_t subword;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_locate(
+        state, packet->block, packet->operands[0], bit_width, &subword));
+    loom_metal_air_value_t word = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_load(state, packet->block, &order,
+                                                  subword.word_pointer, &word));
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_extract(
+        state, packet->block, &subword, word, &value));
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_bits_as(state, packet->block, value, type, &value));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_atomic_fence_after(state, packet->block, &order));
+  return loom_metal_air_finish(state, packet, value);
+}
+
+static iree_status_t loom_metal_air_emit_atomic_store(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_packet_t* packet) {
+  const loom_metal_air_value_t value = packet->operands[1];
+  const uint32_t bit_width = loom_metal_air_scalar_bit_width(
+      state, loom_metal_air_value_type(state->air, value));
+  if (bit_width == 0 || bit_width > 32) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "atomic stores of at most 32 bits");
+  }
+  const loom_metal_air_atomic_order_t order = loom_metal_air_atomic_order(
+      state, packet->operands[0],
+      loom_metal_air_core_atomic_store_device_ordering(packet->attrs),
+      loom_metal_air_core_atomic_store_device_scope(packet->attrs));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_atomic_fence_before(state, packet->block, &order));
+  if (bit_width == 32) {
+    loom_metal_air_value_t word_pointer = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
+        state, packet->operands[0], state->i32_type, &word_pointer));
+    loom_metal_air_value_t word = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(state, packet->block, value,
+                                                state->i32_type, &word));
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_store(state, packet->block, &order,
+                                                   word_pointer, word));
+  } else {
+    // Neighboring bytes stay intact: the payload replaces its bits in the
+    // containing word through a compare-exchange loop.
+    loom_metal_air_subword_t subword;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_locate(
+        state, packet->block, packet->operands[0], bit_width, &subword));
+    loom_metal_air_value_t bits = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(state, packet->block, value,
+                                                subword.bits_type, &bits));
+    loom_metal_air_value_t placed = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_place(state, packet->block,
+                                                      &subword, bits, &placed));
+    loom_metal_air_word_loop_t loop;
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_begin(
+        state, packet->block, &order, subword.word_pointer, &loop));
+    loom_metal_air_value_t replacement = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_subword_merge(
+        state, loop.loop, &subword, loop.current, placed, &replacement));
+    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_attempt(
+        state, loop.loop, &order, subword.word_pointer, &loop, replacement));
+    packet->block = loop.done;
+  }
+  return loom_metal_air_atomic_fence_after(state, packet->block, &order);
 }
 
 // SIMD-group reduction or scan: air.simd_<op>[.s|.u].<T>.
@@ -2804,39 +3360,39 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_GLOBAL_ADDRESS:
       return loom_metal_air_emit_global_address(state, packet);
 
-#define LOOM_METAL_AIR_ATOMIC_CASES(SPACE, IS_THREADGROUP)          \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_ADD_##SPACE:            \
-    return loom_metal_air_emit_atomic(state, packet, "add", false,  \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_SUB_##SPACE:            \
-    return loom_metal_air_emit_atomic(state, packet, "sub", false,  \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_MIN_##SPACE:            \
-    return loom_metal_air_emit_atomic(state, packet, "min", true,   \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_MAX_##SPACE:            \
-    return loom_metal_air_emit_atomic(state, packet, "max", true,   \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_UMIN_##SPACE:           \
-    return loom_metal_air_emit_atomic(state, packet, "min", false,  \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_UMAX_##SPACE:           \
-    return loom_metal_air_emit_atomic(state, packet, "max", false,  \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_AND_##SPACE:            \
-    return loom_metal_air_emit_atomic(state, packet, "and", false,  \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_OR_##SPACE:             \
-    return loom_metal_air_emit_atomic(state, packet, "or", false,   \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_XOR_##SPACE:            \
-    return loom_metal_air_emit_atomic(state, packet, "xor", false,  \
-                                      IS_THREADGROUP);              \
-  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_XCHG_##SPACE:           \
-    return loom_metal_air_emit_atomic(state, packet, "xchg", false, \
-                                      IS_THREADGROUP);
-      LOOM_METAL_AIR_ATOMIC_CASES(DEVICE, false)
-      LOOM_METAL_AIR_ATOMIC_CASES(THREADGROUP, true)
+#define LOOM_METAL_AIR_ATOMIC_CASES(SPACE)                           \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_ADD_##SPACE:             \
+    return loom_metal_air_emit_atomic(state, packet, "add", false);  \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_SUB_##SPACE:             \
+    return loom_metal_air_emit_atomic(state, packet, "sub", false);  \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_MIN_##SPACE:             \
+    return loom_metal_air_emit_atomic(state, packet, "min", true);   \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_MAX_##SPACE:             \
+    return loom_metal_air_emit_atomic(state, packet, "max", true);   \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_UMIN_##SPACE:            \
+    return loom_metal_air_emit_atomic(state, packet, "min", false);  \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_UMAX_##SPACE:            \
+    return loom_metal_air_emit_atomic(state, packet, "max", false);  \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_AND_##SPACE:             \
+    return loom_metal_air_emit_atomic(state, packet, "and", false);  \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_OR_##SPACE:              \
+    return loom_metal_air_emit_atomic(state, packet, "or", false);   \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_XOR_##SPACE:             \
+    return loom_metal_air_emit_atomic(state, packet, "xor", false);  \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_XCHG_##SPACE:            \
+    return loom_metal_air_emit_atomic(state, packet, "xchg", false); \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_CMPXCHG_##SPACE:         \
+    return loom_metal_air_emit_atomic_cmpxchg(state, packet);        \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_LOAD_##SPACE:            \
+    return loom_metal_air_emit_atomic_load(state, packet);           \
+  case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_STORE_##SPACE:           \
+    return loom_metal_air_emit_atomic_store(state, packet);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ATOMIC_FENCE:
+      return loom_metal_air_atomic_fence(
+          state, packet->block,
+          (uint32_t)loom_metal_air_core_atomic_fence_scope(packet->attrs).i64);
+      LOOM_METAL_AIR_ATOMIC_CASES(DEVICE)
+      LOOM_METAL_AIR_ATOMIC_CASES(THREADGROUP)
 #undef LOOM_METAL_AIR_ATOMIC_CASES
 
     // Thread-position builtins.
@@ -3230,9 +3786,12 @@ static iree_status_t loom_metal_air_widen_bfloat_operands(
   return iree_ok_status();
 }
 
+// Emits |op| at the end of |*inout_block|. A packet expanding into control
+// flow leaves the block it continues in |*inout_block|.
 static iree_status_t loom_metal_air_emit_op(
     loom_metal_air_kernel_state_t* state, const loom_op_t* op,
-    loom_metal_air_block_t block) {
+    loom_metal_air_block_t* inout_block) {
+  loom_metal_air_block_t block = *inout_block;
   if (loom_traits_are_compile_time_only(op->traits)) {
     return iree_ok_status();
   }
@@ -3337,7 +3896,9 @@ static iree_status_t loom_metal_air_emit_op(
         state, loom_op_const_results(op)[0], &packet.result_type));
   }
   IREE_RETURN_IF_ERROR(loom_metal_air_widen_bfloat_operands(state, &packet));
-  return loom_metal_air_emit_packet(state, &packet);
+  IREE_RETURN_IF_ERROR(loom_metal_air_emit_packet(state, &packet));
+  *inout_block = packet.block;
+  return iree_ok_status();
 }
 
 //===----------------------------------------------------------------------===//
@@ -3476,7 +4037,7 @@ static iree_status_t loom_metal_air_emit_body(
       loom_metal_air_emit_prologue(state, state->blocks[0], metadata));
   for (uint16_t i = 0; i < block_count && state->accepted; ++i) {
     const loom_block_t* block = loom_region_const_block(state->body, i);
-    const loom_metal_air_block_t air_block =
+    loom_metal_air_block_t air_block =
         i == 0 ? state->body_entry : state->blocks[i];
     if (i != 0) {
       // Typed block arguments get their phi before the body uses them;
@@ -3521,7 +4082,7 @@ static iree_status_t loom_metal_air_emit_body(
     }
     for (const loom_op_t* op = block->first_op; op && state->accepted;
          op = op->next_op) {
-      IREE_RETURN_IF_ERROR(loom_metal_air_emit_op(state, op, air_block));
+      IREE_RETURN_IF_ERROR(loom_metal_air_emit_op(state, op, &air_block));
     }
   }
   return iree_ok_status();

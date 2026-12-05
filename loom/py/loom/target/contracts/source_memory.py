@@ -33,6 +33,8 @@ class SourceMemoryOperation(Enum):
     ATOMIC_REDUCE = "atomic_reduce"
     ATOMIC_RMW = "atomic_rmw"
     ATOMIC_CMPXCHG = "atomic_cmpxchg"
+    ATOMIC_LOAD = "atomic_load"
+    ATOMIC_STORE = "atomic_store"
     VIEW_CARRIER = "view_carrier"
 
 

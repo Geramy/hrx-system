@@ -233,12 +233,40 @@ def test_subgroup_shuffles_require_full_width_and_lower_used_validity():
             assert emitted == [emitted[0], f"{emitted[0]}_valid"]
 
 
-def test_atomics_admit_only_relaxed_ordering():
-    for source_op in (view.view_atomic_rmw, view.view_atomic_reduce):
+def test_atomics_forward_every_ordering_to_the_emitter():
+    for source_op, ordering, immediates in (
+        (view.view_atomic_rmw, "ordering", {"ordering", "scope"}),
+        (view.view_atomic_reduce, "ordering", {"ordering", "scope"}),
+        (view.view_atomic_load, "ordering", {"ordering", "scope"}),
+        (view.view_atomic_store, "ordering", {"ordering", "scope"}),
+        (
+            view.view_atomic_cmpxchg,
+            "success_ordering",
+            {"ordering", "scope", "failure_ordering"},
+        ),
+    ):
         rules = _rules(source_op)
         assert rules
         for rule in rules:
-            assert _enum_guard(rule, "ordering") == "relaxed"
+            assert _enum_guard(rule, ordering) is None
+            assert _enum_guard(rule, "failure_ordering") is None
+            (emit,) = rule.emit
+            assert set(emit.immediates) == immediates
+            assert emit.source_memory.cache_policy_build_flags is None
+
+
+def test_atomic_loads_stores_and_compare_exchanges_have_no_64_bit_rows():
+    for source_op in (
+        view.view_atomic_load,
+        view.view_atomic_store,
+        view.view_atomic_cmpxchg,
+    ):
+        rules = _rules(source_op)
+        assert rules
+        for rule in rules:
+            for guard in rule.guards:
+                if guard.kind is GuardKind.VALUE_TYPE and guard.field == "view":
+                    assert "i64" not in repr(guard.type_pattern)
 
 
 def test_vector_construction_inserts_each_lane_after_the_first():

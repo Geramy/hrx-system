@@ -22,6 +22,8 @@ from loom.dialect.scalar import comparison as scalar_comparison
 from loom.dialect.scalar import conversion as scalar_conversion
 from loom.dialect.vector import ALL_VECTOR_OPS
 from loom.dialect.vector import defs as vector
+from loom.dialect.view import ALL_VIEW_OPS
+from loom.dialect.view import defs as view
 from loom.dsl import ANY, PURE, EncodingOperandSummaryDef, Op, Operand
 from loom.scalar_type import ScalarTypeKind
 from loom.target.contracts import (
@@ -128,6 +130,27 @@ def test_memory_flags_do_not_shift_cache_policy_guard_indices() -> None:
     )
     compiled = compile_lower_rule_set(table, dialect_ops={"vector": ALL_VECTOR_OPS})
     assert [guard.attr_index for guard in compiled.guards] == [0, 1, 0]
+
+
+def test_memory_flags_do_not_shift_enum_set_guard_attributes() -> None:
+    # view.atomic.load stores memory_flags in instance flags ahead of ordering.
+    table = ContractFragment(
+        name="test.atomic-ordering-set",
+        descriptor_set=TEST_LOW_CORE_DESCRIPTOR_SET,
+        cases=[
+            RecipeRule(
+                source_op=view.view_atomic_load,
+                guards=(Guard.enum_attr_in("ordering", ("acquire", "seq_cst")),),
+            )
+        ],
+    )
+    compiled = compile_lower_rule_set(table, dialect_ops={"view": ALL_VIEW_OPS})
+    cases = {
+        case.keyword: case.value
+        for case in view.view_atomic_load.attr("ordering").enum_def.cases
+    }
+    assert [guard.attr_index for guard in compiled.guards] == [0]
+    assert compiled.guards[0].u64 == (1 << cases["acquire"]) | (1 << cases["seq_cst"])
 
 
 def test_compile_lower_rule_set_compiles_enum_set_guard() -> None:

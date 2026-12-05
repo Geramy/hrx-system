@@ -1436,6 +1436,8 @@ def _source_memory(
     element_byte_count: int,
     lane_count: int,
     alignment: int | None = None,
+    *,
+    cache_policy_build_flags: int | None = 0,
 ) -> SourceMemoryConstraint:
     spaces = _space_memory_spaces(
         space,
@@ -1459,6 +1461,7 @@ def _source_memory(
         else (element_byte_count if alignment is None else alignment),
         dynamic_term_count=None,
         dynamic_index_source=SourceMemoryDynamicIndexSource.NONE,
+        cache_policy_build_flags=cache_policy_build_flags,
     )
 
 
@@ -2357,7 +2360,11 @@ def _barrier_rules() -> tuple[DescriptorRule, ...]:
 # Atomics
 # ============================================================================
 
-# AIR atomics are relaxed; ordered forms need fences and stay unsupported.
+# AIR atomics are relaxed. Every source ordering forwards to the relaxed
+# descriptor with its ordering and scope; the emitter brackets acquire,
+# release and sequentially consistent forms with air.atomic.fence.
+# Threadgroup floating updates and every compare-exchange use an integer
+# carrier word, and 8- and 16-bit forms update their containing word.
 _ATOMIC_KINDS = (
     ("addi", "add", ("i32",)),
     ("addf", "add", ("f32",)),
@@ -2382,6 +2389,40 @@ _ATOMIC_I64_REDUCE_KINDS = (
     ("maxui", "umax"),
 )
 
+# Compare-exchange, load and store payloads; none is 64-bit (see above).
+_ATOMIC_ACCESS_ELEMENTS = ("i8", *_FLOAT8_ELEMENTS, "i16", "f16", "bf16", "i32", "f32")
+
+# Fence scope in the AIR encoding (1 threadgroup, 2 device). Subgroup and
+# thread scopes order through the threadgroup scope.
+_ATOMIC_FENCE_SCOPES = {
+    "thread": 1,
+    "subgroup": 1,
+    "workgroup": 1,
+    "device": 2,
+    "system": 2,
+}
+
+
+# Source ordering ordinals, which the emitter reads back.
+_ATOMIC_ORDERINGS = {
+    "relaxed": 0,
+    "acquire": 1,
+    "release": 2,
+    "acq_rel": 3,
+    "seq_cst": 4,
+}
+
+
+def _atomic_immediates(source_op: Op, ordering_attr: str) -> dict[str, object]:
+    (attr,) = (attr for attr in source_op.attrs if attr.name == ordering_attr)
+    orderings = {
+        case.keyword: _ATOMIC_ORDERINGS[case.keyword] for case in attr.enum_def.cases
+    }
+    return {
+        "ordering": AttrProject.enum_remap(ordering_attr, orderings),
+        "scope": AttrProject.enum_remap("scope", _ATOMIC_FENCE_SCOPES),
+    }
+
 
 def _atomic_rmw_rule(
     source_op: Op,
@@ -2396,7 +2437,6 @@ def _atomic_rmw_rule(
     returns = source_op is view.view_atomic_rmw
     guards = [
         Guard.enum_attr_equals("kind", kind),
-        Guard.enum_attr_equals("ordering", "relaxed"),
         Guard.value_type("view", View(element)),
         Guard.value_type("value", Scalar(element)),
         Guard.value_memory_space("view", spaces),
@@ -2418,7 +2458,95 @@ def _atomic_rmw_rule(
                     "dst": ValueRef.result("result") if returns else ValueRef.temporary("old")
                 },
                 result_types=None if returns else {"dst": Scalar(element)},
-                source_memory=_source_memory(operation_kind, space, _BYTE_WIDTH[element], 1),
+                immediates=_atomic_immediates(source_op, "ordering"),
+                source_memory=_atomic_source_memory(operation_kind, space, element),
+                source_memory_address_materializer=_address_materializer(space),
+            ),
+        ),
+    )
+
+
+def _atomic_source_memory(
+    operation: SourceMemoryOperation, space: str, element: str
+) -> SourceMemoryConstraint:
+    # AIR atomics have no cache controls and are coherent at their scope, so
+    # advisory cache hints are dropped rather than rejected.
+    return _source_memory(
+        operation, space, _BYTE_WIDTH[element], 1, cache_policy_build_flags=None
+    )
+
+
+def _atomic_cmpxchg_rule(
+    space: str, spaces: tuple[str, ...], element: str
+) -> DescriptorRule:
+    key = f"metal.atomic.cmpxchg.{space}"
+    return DescriptorRule(
+        source_op=view.view_atomic_cmpxchg,
+        descriptor=_descriptor(key),
+        guards=(
+            Guard.value_type("view", View(element)),
+            Guard.value_type("expected", Scalar(element)),
+            Guard.value_type("replacement", Scalar(element)),
+            Guard.value_type("old", Scalar(element)),
+            Guard.value_memory_space("view", spaces),
+        ),
+        emit=(
+            _emit(
+                key,
+                operands={
+                    "address": ValueRef.source_memory_address(),
+                    "expected": ValueRef.operand("expected"),
+                    "desired": ValueRef.operand("replacement"),
+                },
+                results={"dst": ValueRef.result("old")},
+                immediates={
+                    **_atomic_immediates(view.view_atomic_cmpxchg, "success_ordering"),
+                    "failure_ordering": _atomic_immediates(
+                        view.view_atomic_cmpxchg, "failure_ordering"
+                    )["ordering"],
+                },
+                source_memory=_atomic_source_memory(
+                    SourceMemoryOperation.ATOMIC_CMPXCHG,
+                    space,
+                    element,
+                ),
+                source_memory_address_materializer=_address_materializer(space),
+            ),
+        ),
+    )
+
+
+def _atomic_access_rule(
+    source_op: Op, space: str, spaces: tuple[str, ...], element: str
+) -> DescriptorRule:
+    is_load = source_op is view.view_atomic_load
+    key = f"metal.atomic.{'load' if is_load else 'store'}.{space}"
+    return DescriptorRule(
+        source_op=source_op,
+        descriptor=_descriptor(key),
+        guards=(
+            Guard.value_type("view", View(element)),
+            Guard.value_type("result" if is_load else "value", Scalar(element)),
+            Guard.value_memory_space("view", spaces),
+        ),
+        emit=(
+            _emit(
+                key,
+                operands={"address": ValueRef.source_memory_address()}
+                if is_load
+                else {
+                    "address": ValueRef.source_memory_address(),
+                    "value": ValueRef.operand("value"),
+                },
+                results={"dst": ValueRef.result("result")} if is_load else {},
+                immediates=_atomic_immediates(source_op, "ordering"),
+                source_memory=_atomic_source_memory(
+                    SourceMemoryOperation.ATOMIC_LOAD
+                    if is_load
+                    else SourceMemoryOperation.ATOMIC_STORE,
+                    space,
+                    element,
+                ),
                 source_memory_address_materializer=_address_materializer(space),
             ),
         ),
@@ -2455,41 +2583,24 @@ def _atomic_rules() -> tuple[DescriptorRule, ...]:
                         "i64",
                     )
                 )
-        for element in ("i32",):
-            key = f"metal.atomic.cmpxchg.{space}"
-            rules.append(
-                DescriptorRule(
-                    source_op=view.view_atomic_cmpxchg,
-                    descriptor=_descriptor(key),
-                    guards=(
-                        Guard.enum_attr_equals("success_ordering", "relaxed"),
-                        Guard.enum_attr_equals("failure_ordering", "relaxed"),
-                        Guard.value_type("view", View(element)),
-                        Guard.value_type("expected", Scalar(element)),
-                        Guard.value_type("replacement", Scalar(element)),
-                        Guard.value_type("old", Scalar(element)),
-                        Guard.value_memory_space("view", spaces),
-                    ),
-                    emit=(
-                        _emit(
-                            key,
-                            operands={
-                                "address": ValueRef.source_memory_address(),
-                                "expected": ValueRef.operand("expected"),
-                                "desired": ValueRef.operand("replacement"),
-                            },
-                            results={"dst": ValueRef.result("old")},
-                            source_memory=_source_memory(
-                                SourceMemoryOperation.ATOMIC_CMPXCHG,
-                                space,
-                                _BYTE_WIDTH[element],
-                                1,
-                            ),
-                            source_memory_address_materializer=_address_materializer(space),
-                        ),
-                    ),
-                )
-            )
+        for element in _ATOMIC_ACCESS_ELEMENTS:
+            rules.append(_atomic_cmpxchg_rule(space, spaces, element))
+            for source_op in (view.view_atomic_load, view.view_atomic_store):
+                rules.append(_atomic_access_rule(source_op, space, spaces, element))
+    rules.append(
+        DescriptorRule(
+            source_op=buffer.buffer_fence,
+            descriptor=_descriptor("metal.atomic.fence"),
+            emit=(
+                _emit(
+                    "metal.atomic.fence",
+                    immediates={
+                        "scope": AttrProject.enum_remap("scope", _ATOMIC_FENCE_SCOPES)
+                    },
+                ),
+            ),
+        )
+    )
     return tuple(rules)
 
 

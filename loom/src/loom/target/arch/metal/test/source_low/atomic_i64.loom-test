@@ -19,7 +19,7 @@ low.func.def target<metal.air.core>(@target) abi(hal_kernel) @device_umax_i64(%v
   %aligned = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
   %8 = const 0 : reg<metal.value : offset>
   %9 = ptr.offset.device %aligned, %8
-  %10 = atomic.umax.device %9, %value : reg<metal.value : i64>
+  %10 = atomic.umax.device %9, %value, 0, 2 : reg<metal.value : i64>
   return
 }
 
