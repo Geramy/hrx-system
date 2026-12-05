@@ -1,0 +1,133 @@
+// RUN: with-checks emit source-low output=low
+
+// The HAL dispatches at most 65535 threadgroups along y and z. That bound
+// keeps a row tile derived from the y threadgroup position non-negative, so a
+// row clamped by an unsigned compare against the token count proves its own
+// lower bound when a strip remap of the grid feeds the same row through a
+// branch merge.
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @strip_rows(%count: index, %width: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %padding = index.constant 127 : index
+  %tile = index.constant 128 : index
+  %padded_width = index.add %width, %padding : index
+  %padded_count = index.add %count, %padding : index
+  %columns = index.div %padded_width, %tile : index
+  %batches = index.div %padded_count, %tile : index
+  kernel.launch.config workgroups(%columns, %batches, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%width_arg: index, %count_arg: index, %input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 128 : index
+  %tokens = index.constant 4096 : index
+  %width = index.assume %width_arg [range(%width_arg, 128, 8192)] : index
+  %count = index.assume %count_arg [range(%count_arg, 0, %tokens)] : index
+  %wg_x = kernel.workgroup.id<x> : index
+  %wg_y = kernel.workgroup.id<y> : index
+  %use_strips = index.cmp uge, %width, %tokens : index
+  %group, %batch = scf.if %use_strips -> (index, index) {
+    %wg_nx = kernel.workgroup.count<x> : index
+    %wg_ny = kernel.workgroup.count<y> : index
+    %flat = index.madd %wg_y, %wg_nx, %wg_x : index
+    %strip_n = index.min %c4, %wg_nx : index
+    %strip_wgs = index.mul %strip_n, %wg_ny : index
+    %strip_id = index.div %flat, %strip_wgs : index
+    %in_strip = index.rem %flat, %strip_wgs : index
+    %column = index.rem %in_strip, %strip_n : index
+    %strip_batch = index.div %in_strip, %strip_n : index
+    %strip_group = index.madd %strip_id, %strip_n, %column : index
+    scf.yield %strip_group, %strip_batch : index, index
+  } else {
+    scf.yield %wg_x, %wg_y : index, index
+  }
+  %first = index.mul %batch, %tile : index
+  %active = index.cmp ult, %first, %count : index
+  scf.if %active {
+    %workitem = kernel.workitem.id<x> : index
+    %local_row = index.div %workitem, %c8 : index
+    %token = index.add %first, %local_row : index
+    %live = index.cmp ult, %token, %count : index
+    %safe = scf.select %live, %token, %c0 : index
+    %rows = buffer.view %input[%origin] : buffer -> view<4096x64xbf16>
+    %loaded = vector.load %rows[%safe, %c0] : view<4096x64xbf16> -> vector<8xbf16>
+    %results = buffer.view %output[%origin] : buffer -> view<4096x64xbf16>
+    vector.store %loaded, %results[%safe, %c0] : vector<8xbf16>, view<4096x64xbf16>
+  }
+  kernel.return
+}
+
+// ----
+CHECK: %wg_y = threadgroup_position_in_grid.y : reg<metal.value : index>
+CHECK: ^_bb3(%batch: reg<metal.value : index>):
+CHECK: %safe = select %live, %token, %c0 : reg<metal.value : index>
+CHECK: %loaded = load.device * {alignment = 2} : reg<metal.value : vector<8xbf16>>
+CHECK: store.device *, %loaded {alignment = 2}
+
+// ====
+// RUN: with-checks pass combine
+
+// The same bound is what lets combine materialize the guard's relation inside
+// the branch, as AMDGPU does from its own y threadgroup limit.
+metal.target<apple9> @target
+
+kernel.def target(@target) @strip_rows(%count: index, %width: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %padding = index.constant 127 : index
+  %tile = index.constant 128 : index
+  %padded_width = index.add %width, %padding : index
+  %padded_count = index.add %count, %padding : index
+  %columns = index.div %padded_width, %tile : index
+  %batches = index.div %padded_count, %tile : index
+  kernel.launch.config workgroups(%columns, %batches, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%width_arg: index, %count_arg: index, %input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 128 : index
+  %tokens = index.constant 4096 : index
+  %width = index.assume %width_arg [range(%width_arg, 128, 8192)] : index
+  %count = index.assume %count_arg [range(%count_arg, 0, %tokens)] : index
+  %wg_x = kernel.workgroup.id<x> : index
+  %wg_y = kernel.workgroup.id<y> : index
+  %use_strips = index.cmp uge, %width, %tokens : index
+  %group, %batch = scf.if %use_strips -> (index, index) {
+    %wg_nx = kernel.workgroup.count<x> : index
+    %wg_ny = kernel.workgroup.count<y> : index
+    %flat = index.madd %wg_y, %wg_nx, %wg_x : index
+    %strip_n = index.min %c4, %wg_nx : index
+    %strip_wgs = index.mul %strip_n, %wg_ny : index
+    %strip_id = index.div %flat, %strip_wgs : index
+    %in_strip = index.rem %flat, %strip_wgs : index
+    %column = index.rem %in_strip, %strip_n : index
+    %strip_batch = index.div %in_strip, %strip_n : index
+    %strip_group = index.madd %strip_id, %strip_n, %column : index
+    scf.yield %strip_group, %strip_batch : index, index
+  } else {
+    scf.yield %wg_x, %wg_y : index, index
+  }
+  %first = index.mul %batch, %tile : index
+  %active = index.cmp ult, %first, %count : index
+  scf.if %active {
+    %workitem = kernel.workitem.id<x> : index
+    %local_row = index.div %workitem, %c8 : index
+    %token = index.add %first, %local_row : index
+    %live = index.cmp ult, %token, %count : index
+    %safe = scf.select %live, %token, %c0 : index
+    %rows = buffer.view %input[%origin] : buffer -> view<4096x64xbf16>
+    %loaded = vector.load %rows[%safe, %c0] : view<4096x64xbf16> -> vector<8xbf16>
+    %results = buffer.view %output[%origin] : buffer -> view<4096x64xbf16>
+    vector.store %loaded, %results[%safe, %c0] : vector<8xbf16>, view<4096x64xbf16>
+  }
+  kernel.return
+}
+
+// ----
+CHECK: scf.if %active {
+CHECK: %* = index.assume %first [lt(%first, %count)] : index
