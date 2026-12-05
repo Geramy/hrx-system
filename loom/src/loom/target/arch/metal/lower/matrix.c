@@ -84,6 +84,16 @@ static bool loom_metal_tensor_ops_payloads_match(
          request->result.payload_element_count == accumulator_elements;
 }
 
+// Returns whether the target row has simdgroup_matrix on the shader cores. A
+// query without target facts keeps the baseline of every Metal family.
+static bool loom_metal_simdgroup_matrix_is_available(
+    const loom_target_contract_query_environment_t* environment) {
+  return environment->target_facts == NULL ||
+         iree_all_bits_set(loom_metal_target_matrix_features(
+                               environment->target_facts->selector),
+                           LOOM_METAL_MATRIX_FEATURE_SIMDGROUP_MATRIX);
+}
+
 static bool loom_metal_tensor_ops_matmul_is_legal(
     const loom_target_contract_query_environment_t* environment,
     const loom_contract_request_t* request) {
@@ -294,24 +304,37 @@ iree_status_t loom_metal_descriptor_matrix_query(
     }
   }
   // Lowering executes a wave32 product as eight native steps
-  // (lower/matrix_fragment.c).
-  const bool is_wave32 = loom_metal_matrix_is_wave32_request(contract_request);
-  if (is_wave32 &&
-      contract_request->lhs.numeric_type == LOOM_CONTRACT_NUMERIC_F16 &&
-      contract_request->accumulator.numeric_type == LOOM_CONTRACT_NUMERIC_F32 &&
-      loom_metal_matrix_is_wave32_mma(environment->module,
-                                      environment->fact_table, source_op)) {
-    out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_LEGAL;
-    out_result->selected_descriptor = loom_low_descriptor_set_descriptor_at(
-        environment->descriptor_set,
-        METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA);
-    out_result->selected_matrix_fragment_layout = &kLoomMetalWave32Layout;
-    return iree_ok_status();
-  }
-  if (is_wave32) {
-    IREE_RETURN_IF_ERROR(loom_low_lower_descriptor_matrix_reject(
-        environment, rule, source_op, IREE_SV("simdgroup_matrix_8x8x8_shape"),
-        LOOM_CONTRACT_REJECTION_SHAPE, 0, 0, out_result));
+  // (lower/matrix_fragment.c) of the target row's simdgroup_matrix.
+  if (loom_metal_matrix_is_wave32_request(contract_request)) {
+    iree_string_view_t reason = iree_string_view_empty();
+    loom_contract_rejection_bits_t rejection = LOOM_CONTRACT_REJECTION_NONE;
+    if (!loom_metal_simdgroup_matrix_is_available(environment)) {
+      reason = IREE_SV("simdgroup_matrix_feature");
+      rejection = LOOM_CONTRACT_REJECTION_CAPABILITY;
+    } else if (contract_request->accumulator.numeric_type !=
+                   LOOM_CONTRACT_NUMERIC_F32 ||
+               !loom_metal_simdgroup_matrix_types_are_supported(
+                   contract_request->lhs.numeric_type,
+                   contract_request->rhs.numeric_type,
+                   contract_request->accumulator.numeric_type,
+                   contract_request->result.numeric_type)) {
+      reason = IREE_SV("wave32_numeric_types");
+      rejection = LOOM_CONTRACT_REJECTION_NUMERIC;
+    } else if (!loom_metal_matrix_is_wave32_mma(environment->module,
+                                                environment->fact_table,
+                                                source_op)) {
+      reason = IREE_SV("wave32_fragments");
+      rejection = LOOM_CONTRACT_REJECTION_FRAGMENT;
+    }
+    if (rejection == LOOM_CONTRACT_REJECTION_NONE) {
+      out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_LEGAL;
+      out_result->selected_descriptor = loom_low_descriptor_set_descriptor_at(
+          environment->descriptor_set,
+          METAL_AIR_CORE_DESCRIPTOR_REF_SIMDGROUP_MATRIX_MMA);
+    } else {
+      IREE_RETURN_IF_ERROR(loom_low_lower_descriptor_matrix_reject(
+          environment, rule, source_op, reason, rejection, 0, 0, out_result));
+    }
     out_result->selected_matrix_fragment_layout = &kLoomMetalWave32Layout;
     return iree_ok_status();
   }
