@@ -24,6 +24,14 @@ typedef struct loom_cmd_program_hal_entry_t {
   iree_hal_executable_function_t function;
 } loom_cmd_program_hal_entry_t;
 
+// Roots of one recorded program repetition.
+typedef struct loom_cmd_program_hal_repetition_t {
+  // Fixed roots in the program's dense requirement order.
+  const iree_hal_buffer_binding_t* fixed_bindings;
+  // Binding-table slot added to every rebindable root index.
+  uint32_t binding_table_base;
+} loom_cmd_program_hal_repetition_t;
+
 // Materializes a parsed portable program into a reusable HAL command buffer.
 // This cold path combines logical command arguments with executable reflection;
 // it does not inspect source IR or assign meanings to the program's buffer
@@ -55,6 +63,24 @@ iree_status_t loom_cmd_program_hal_command_buffer_create(
     iree_host_size_t fixed_buffer_count,
     const iree_hal_buffer_binding_t* fixed_bindings,
     iree_host_size_t entry_count, const loom_cmd_program_hal_entry_t* entries,
+    iree_allocator_t scratch_allocator,
+    iree_hal_command_buffer_t** out_command_buffer);
+
+// Records the complete program |repetition_count| times into one reusable HAL
+// command buffer, as one queue submission executes them. Each repetition binds
+// its own fixed roots and reads its rebindable roots from binding-table slots
+// starting at its |binding_table_base|; |binding_capacity| covers every slot.
+// Repetitions are ordered like successive barrier waves: each observes the
+// previous repetition's writes. One external acquire precedes the first and
+// one release follows the last, so the per-submission cost is paid once.
+// Other contracts match loom_cmd_program_hal_command_buffer_create.
+iree_status_t loom_cmd_program_hal_command_buffer_create_repeated(
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, const loom_cmd_program_t* program,
+    iree_host_size_t binding_capacity, iree_host_size_t repetition_count,
+    const loom_cmd_program_hal_repetition_t* repetitions,
+    iree_host_size_t fixed_buffer_count, iree_host_size_t entry_count,
+    const loom_cmd_program_hal_entry_t* entries,
     iree_allocator_t scratch_allocator,
     iree_hal_command_buffer_t** out_command_buffer);
 

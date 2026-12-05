@@ -63,7 +63,7 @@
         "args": ["{srcdir}/../../../tooling/execution/hal/testdata/command_scenario_dependent_stages.loom", "--device=task", "--task_topology_max_group_count=2", "--benchmark=@dependent_stage_values_throughput", "--sample=5", "--scenario-correctness=true", "--iterations=1", "--warmup-iterations=0", "--batch-size=4", "--input-ring-count=2", "--min-time-ms=0", "--max-batches=1", "--profile-final-batch=true", "--profile-data=dispatch-events"]
       },
       "stdout": {
-        "contains": {"unordered": ["\"sample_count\":1,\"failed_sample_count\":0,\"state\":\"passed\"", "\"configuration_ordinal\":2,\"trial_index\":0,\"trial_ordinal\":1", "\"logical_operations_per_batch\":4", "\"physical_dispatches_per_batch\":20", "\"command_buffer_ring_count\":2", "\"operation_timing_ns\""]}
+        "contains": {"unordered": ["\"sample_count\":1,\"failed_sample_count\":0,\"state\":\"passed\"", "\"configuration_ordinal\":2,\"trial_index\":0,\"trial_ordinal\":1", "\"logical_operations_per_batch\":4", "\"physical_dispatches_per_batch\":20", "\"command_buffer_ring_count\":1", "\"operation_timing_ns\""]}
       }
     },
     {

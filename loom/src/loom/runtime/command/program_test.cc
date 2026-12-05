@@ -476,6 +476,62 @@ TEST(CmdProgramTest, CommandBufferRejectsMisalignedParameterRoot) {
   EXPECT_EQ(command_buffer, nullptr);
 }
 
+// Repeated recording validates every repetition before recording: a binding
+// slot range outside the table, an empty repetition list and a misaligned
+// parameter root in any repetition are rejected without a command buffer.
+TEST(CmdProgramTest, RepeatedCommandBufferValidatesEveryRepetition) {
+  const std::vector<uint8_t> data = BuildValidProgram();
+  loom_cmd_program_t program = {};
+  IREE_ASSERT_OK(loom_cmd_program_parse(AsByteSpan(data), &program));
+  ASSERT_EQ(program.requirements.fixed_buffer_count, 1u);
+  const iree_hal_buffer_binding_t aligned[1] = {
+      {/*buffer=*/nullptr, /*offset=*/0, /*length=*/512},
+  };
+  const iree_hal_buffer_binding_t misaligned[1] = {
+      {/*buffer=*/nullptr, /*offset=*/64, /*length=*/512},
+  };
+  const uint32_t rebindable = program.requirements.rebindable_binding_count;
+  iree_hal_command_buffer_t* command_buffer = nullptr;
+
+  const loom_cmd_program_hal_repetition_t past_table[2] = {
+      {aligned, 0},
+      {aligned, rebindable + 1},
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_OUT_OF_RANGE,
+      loom_cmd_program_hal_command_buffer_create_repeated(
+          /*queue_family=*/nullptr, IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT,
+          &program, /*binding_capacity=*/2 * rebindable, 2, past_table,
+          program.requirements.fixed_buffer_count,
+          program.requirements.entry_count, /*entries=*/nullptr,
+          iree_allocator_system(), &command_buffer));
+  EXPECT_EQ(command_buffer, nullptr);
+
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_cmd_program_hal_command_buffer_create_repeated(
+          /*queue_family=*/nullptr, IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT,
+          &program, rebindable, /*repetition_count=*/0, past_table,
+          program.requirements.fixed_buffer_count,
+          program.requirements.entry_count, /*entries=*/nullptr,
+          iree_allocator_system(), &command_buffer));
+  EXPECT_EQ(command_buffer, nullptr);
+
+  const loom_cmd_program_hal_repetition_t second_misaligned[2] = {
+      {aligned, 0},
+      {misaligned, rebindable},
+  };
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_cmd_program_hal_command_buffer_create_repeated(
+          /*queue_family=*/nullptr, IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT,
+          &program, /*binding_capacity=*/2 * rebindable, 2, second_misaligned,
+          program.requirements.fixed_buffer_count,
+          program.requirements.entry_count, /*entries=*/nullptr,
+          iree_allocator_system(), &command_buffer));
+  EXPECT_EQ(command_buffer, nullptr);
+}
+
 TEST(CmdProgramTest, IteratesCanonicalBarrierWavesOnce) {
   std::vector<uint8_t> data = BuildValidProgram();
   const uint32_t command_table_offset = iree_unaligned_load_le_u32(

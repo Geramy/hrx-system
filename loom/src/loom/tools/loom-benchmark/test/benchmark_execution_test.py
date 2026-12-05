@@ -406,7 +406,7 @@ class BenchmarkExecutionTest(unittest.TestCase):
         cache = benchmark_result["data_cache"]
         self.assertEqual(cache["binding_count"], 3)
         self.assertEqual(cache["binding_ring_count"], 2)
-        self.assertEqual(cache["command_buffer_ring_count"], 2)
+        self.assertEqual(cache["command_buffer_ring_count"], 1)
         self.assertEqual(cache["binding_set_bytes"], 384)
         self.assertEqual(cache["binding_ring_bytes"], 768)
         self.assertEqual(cache["materialized_storage_count"], 3)

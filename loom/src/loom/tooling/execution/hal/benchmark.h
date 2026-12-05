@@ -238,6 +238,24 @@ typedef struct loom_run_hal_command_buffer_ring_t {
   iree_hal_queue_execute_flags_t execute_flags;
 } loom_run_hal_command_buffer_ring_t;
 
+typedef struct loom_run_hal_command_buffer_batches_t {
+  // Borrowed reusable command buffers, each recording one complete logical
+  // batch of |options->timing.batch_size| operations.
+  iree_hal_command_buffer_t* const* command_buffers;
+  // Optional metadata-retaining equivalents of |command_buffers|.
+  iree_hal_command_buffer_t* const* profile_command_buffers;
+  // Number of entries in |command_buffers|, rotated across timed batches.
+  iree_host_size_t command_buffer_count;
+  // Flattened deferred bindings shared by every command buffer.
+  const iree_hal_buffer_binding_t* binding_table;
+  // Number of entries in |binding_table|.
+  iree_host_size_t binding_count;
+  // Number of physical binding slots the batches rotate through.
+  iree_host_size_t binding_ring_count;
+  // Queue execution policy used by timed submissions.
+  iree_hal_queue_execute_flags_t execute_flags;
+} loom_run_hal_command_buffer_batches_t;
+
 // Initializes HAL benchmark options for rigorous batched dispatch timing.
 void loom_run_hal_benchmark_options_initialize(
     loom_run_hal_benchmark_options_t* out_options);
@@ -292,6 +310,18 @@ iree_status_t loom_run_hal_benchmark_dispatch_binding_table_ring(
 iree_status_t loom_run_hal_benchmark_command_buffer_ring(
     const loom_run_hal_runtime_t* runtime,
     const loom_run_hal_command_buffer_ring_t* ring,
+    const loom_run_hal_benchmark_options_t* options, iree_allocator_t allocator,
+    loom_run_hal_benchmark_result_t* out_result);
+
+// Times command buffers that each record one whole logical batch.
+//
+// Every timed batch is one queue submission of the next command buffer
+// followed by a host wait, matching the single-submission dispatch batches, so
+// per-submission cost is amortized over the batch instead of paid per
+// operation. Optional final profiling replays the metadata-retaining buffers.
+iree_status_t loom_run_hal_benchmark_command_buffer_batches(
+    const loom_run_hal_runtime_t* runtime,
+    const loom_run_hal_command_buffer_batches_t* batches,
     const loom_run_hal_benchmark_options_t* options, iree_allocator_t allocator,
     loom_run_hal_benchmark_result_t* out_result);
 

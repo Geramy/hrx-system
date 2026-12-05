@@ -1349,6 +1349,133 @@ iree_status_t loom_run_hal_benchmark_command_buffer_ring(
   return status;
 }
 
+typedef struct loom_run_hal_command_buffer_batches_context_t {
+  // HAL runtime owning the queue and completion timeline.
+  const loom_run_hal_runtime_t* runtime;
+  // Borrowed batch command buffers and shared binding table.
+  const loom_run_hal_command_buffer_batches_t* batches;
+  // Command-buffer family used by the active timing or profile phase.
+  iree_hal_command_buffer_t* const* command_buffers;
+  // Queue execution policy used by the active phase.
+  iree_hal_queue_execute_flags_t execute_flags;
+  // Completion timeline signaled by every submission.
+  iree_hal_semaphore_t* semaphore;
+  // Payload signaled by the next submission.
+  uint64_t next_signal_value;
+  // Command buffer submitted by the next timed batch.
+  iree_host_size_t next_command_buffer_index;
+} loom_run_hal_command_buffer_batches_context_t;
+
+static iree_status_t loom_run_hal_benchmark_execute_command_buffer_batch(
+    void* user_data) {
+  loom_run_hal_command_buffer_batches_context_t* context =
+      (loom_run_hal_command_buffer_batches_context_t*)user_data;
+  const loom_run_hal_command_buffer_batches_t* batches = context->batches;
+  const iree_host_size_t index = context->next_command_buffer_index;
+  context->next_command_buffer_index =
+      (index + 1) % batches->command_buffer_count;
+  uint64_t signal_value = context->next_signal_value;
+  const iree_hal_semaphore_list_t signal_semaphores = {
+      .count = 1,
+      .semaphores = &context->semaphore,
+      .payload_values = &signal_value,
+  };
+  const iree_hal_buffer_binding_table_t binding_table = {
+      .count = batches->binding_count,
+      .bindings = batches->binding_table,
+  };
+  iree_status_t status = iree_hal_queue_execute(
+      context->runtime->dispatch_queue, iree_hal_semaphore_list_empty(),
+      signal_semaphores, context->command_buffers[index], binding_table,
+      context->execute_flags);
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_semaphore_wait(context->semaphore, signal_value,
+                                         iree_infinite_timeout(),
+                                         IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  if (iree_status_is_ok(status)) {
+    ++context->next_signal_value;
+  }
+  return status;
+}
+
+iree_status_t loom_run_hal_benchmark_command_buffer_batches(
+    const loom_run_hal_runtime_t* runtime,
+    const loom_run_hal_command_buffer_batches_t* batches,
+    const loom_run_hal_benchmark_options_t* options, iree_allocator_t allocator,
+    loom_run_hal_benchmark_result_t* out_result) {
+  loom_run_hal_benchmark_result_initialize(out_result);
+  IREE_RETURN_IF_ERROR(loom_run_hal_benchmark_options_validate(options));
+  if (batches == NULL || batches->command_buffer_count == 0 ||
+      batches->command_buffers == NULL) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "HAL benchmark batches require recorded command buffers");
+  }
+  if (batches->binding_count != 0 && batches->binding_table == NULL) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "HAL benchmark batches require their deferred bindings");
+  }
+  const bool profile = iree_all_bits_set(
+      options->flags, LOOM_RUN_HAL_BENCHMARK_FLAG_PROFILE_FINAL_BATCH);
+  for (iree_host_size_t i = 0; i < batches->command_buffer_count; ++i) {
+    if (batches->command_buffers[i] == NULL ||
+        (profile && (batches->profile_command_buffers == NULL ||
+                     batches->profile_command_buffers[i] == NULL))) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "HAL benchmark batch %" PRIhsz " has no recorded commands", i);
+    }
+  }
+  if (runtime == NULL || runtime->device == NULL ||
+      runtime->dispatch_queue == NULL) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "HAL runtime is not initialized");
+  }
+
+  loom_run_hal_command_buffer_batches_context_t context = {
+      .runtime = runtime,
+      .batches = batches,
+      .command_buffers = batches->command_buffers,
+      .execute_flags = batches->execute_flags,
+      .next_signal_value = 1,
+  };
+  iree_status_t status = iree_hal_semaphore_create(
+      runtime->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &context.semaphore);
+  if (iree_status_is_ok(status)) {
+    status = loom_run_benchmark_run_batches(
+        (loom_run_benchmark_batch_callback_t){
+            .fn = loom_run_hal_benchmark_execute_command_buffer_batch,
+            .user_data = &context,
+        },
+        &options->timing, allocator, &out_result->timing);
+  }
+  if (iree_status_is_ok(status) && profile) {
+    context.command_buffers = batches->profile_command_buffers;
+    context.execute_flags &=
+        ~IREE_HAL_QUEUE_EXECUTE_FLAG_BORROW_BINDING_TABLE_LIFETIME;
+    context.next_command_buffer_index = 0;
+    status = loom_run_hal_benchmark_run_profiled_batch(
+        runtime,
+        (loom_run_benchmark_batch_callback_t){
+            .fn = loom_run_hal_benchmark_execute_command_buffer_batch,
+            .user_data = &context,
+        },
+        options, allocator, &out_result->profile_replay);
+  }
+  if (iree_status_is_ok(status)) {
+    out_result->binding_ring_count = batches->binding_ring_count;
+    out_result->command_buffer_ring_count = batches->command_buffer_count;
+  }
+  iree_hal_semaphore_release(context.semaphore);
+  if (!iree_status_is_ok(status)) {
+    loom_run_hal_benchmark_result_initialize(out_result);
+  }
+  return status;
+}
+
 iree_status_t loom_run_hal_benchmark_dispatch_sequence_plan_ring(
     const loom_run_hal_runtime_t* runtime, iree_host_size_t sequence_count,
     const loom_run_hal_prepared_candidate_t* const* candidates,

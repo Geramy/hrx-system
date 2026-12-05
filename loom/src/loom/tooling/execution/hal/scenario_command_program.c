@@ -1036,6 +1036,122 @@ static iree_status_t loom_run_hal_command_scenario_product_execute(
   return status;
 }
 
+// Command buffers that each record one complete logical benchmark batch.
+typedef struct loom_run_hal_command_scenario_batches_t {
+  // Host allocator owning every array.
+  iree_allocator_t host_allocator;
+  // Timed batch command buffers.
+  iree_hal_command_buffer_t** command_buffers;
+  // Metadata-retaining equivalents, or NULL when not profiling.
+  iree_hal_command_buffer_t** profile_command_buffers;
+  // Number of entries in each command-buffer array.
+  iree_host_size_t command_buffer_count;
+} loom_run_hal_command_scenario_batches_t;
+
+static void loom_run_hal_command_scenario_batches_deinitialize(
+    loom_run_hal_command_scenario_batches_t* batches) {
+  for (iree_host_size_t i = 0; i < batches->command_buffer_count; ++i) {
+    if (batches->command_buffers) {
+      iree_hal_command_buffer_release(batches->command_buffers[i]);
+    }
+    if (batches->profile_command_buffers) {
+      iree_hal_command_buffer_release(batches->profile_command_buffers[i]);
+    }
+  }
+  iree_allocator_free(batches->host_allocator, batches->command_buffers);
+  iree_allocator_free(batches->host_allocator,
+                      batches->profile_command_buffers);
+  *batches = (loom_run_hal_command_scenario_batches_t){0};
+}
+
+// Records every logical batch as one command buffer of |batch_size| program
+// repetitions, rotating physical call slots exactly as one-call submissions
+// did. A timed batch is then one queue submission, like the single-dispatch
+// batches, instead of one submission per operation.
+static iree_status_t loom_run_hal_command_scenario_batches_initialize(
+    loom_run_hal_command_scenario_product_t* product,
+    const loom_run_hal_command_scenario_calls_t* calls,
+    const loom_run_hal_benchmark_options_t* options,
+    iree_allocator_t host_allocator,
+    loom_run_hal_command_scenario_batches_t* out_batches) {
+  *out_batches = (loom_run_hal_command_scenario_batches_t){
+      .host_allocator = host_allocator,
+  };
+  const loom_cmd_program_requirements_t* requirements =
+      &product->program.requirements;
+  const iree_host_size_t batch_size = options->timing.batch_size;
+  const iree_host_size_t call_count = calls->call_count;
+  const iree_host_size_t command_buffer_count =
+      iree_host_size_ceil_div(call_count, batch_size);
+  const bool profile = iree_all_bits_set(
+      options->flags, LOOM_RUN_HAL_BENCHMARK_FLAG_PROFILE_FINAL_BATCH);
+  iree_host_size_t binding_capacity = 0;
+  if (!iree_host_size_checked_mul(call_count,
+                                  requirements->rebindable_binding_count,
+                                  &binding_capacity) ||
+      binding_capacity > UINT32_MAX) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "command scenario binding table overflowed");
+  }
+  loom_cmd_program_hal_repetition_t* repetitions = NULL;
+  iree_status_t status = iree_allocator_malloc_array(
+      host_allocator, batch_size, sizeof(*repetitions), (void**)&repetitions);
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_command_scenario_allocate_array(
+        host_allocator, command_buffer_count,
+        sizeof(*out_batches->command_buffers),
+        (void**)&out_batches->command_buffers);
+  }
+  if (iree_status_is_ok(status) && profile) {
+    status = loom_run_hal_command_scenario_allocate_array(
+        host_allocator, command_buffer_count,
+        sizeof(*out_batches->profile_command_buffers),
+        (void**)&out_batches->profile_command_buffers);
+  }
+  if (iree_status_is_ok(status)) {
+    out_batches->command_buffer_count = command_buffer_count;
+  }
+  loom_run_hal_testbench_context_t* context =
+      product->profile->provider_options.context;
+  const iree_hal_queue_family_t* queue_family =
+      iree_hal_queue_family(context->runtime.dispatch_queue);
+  for (iree_host_size_t i = 0;
+       iree_status_is_ok(status) && i < command_buffer_count; ++i) {
+    for (iree_host_size_t j = 0; j < batch_size; ++j) {
+      const iree_host_size_t slot = (i * batch_size + j) % call_count;
+      repetitions[j] = (loom_cmd_program_hal_repetition_t){
+          .fixed_bindings = requirements->fixed_buffer_count == 0
+                                ? NULL
+                                : calls->fixed_bindings +
+                                      slot * requirements->fixed_buffer_count,
+          .binding_table_base =
+              (uint32_t)(slot * requirements->rebindable_binding_count),
+      };
+    }
+    status = loom_cmd_program_hal_command_buffer_create_repeated(
+        queue_family, options->dispatch_batch.command_buffer_mode,
+        &product->program, binding_capacity, batch_size, repetitions,
+        requirements->fixed_buffer_count, product->entry_count,
+        product->entries, product->host_allocator,
+        &out_batches->command_buffers[i]);
+    if (iree_status_is_ok(status) && profile) {
+      status = loom_cmd_program_hal_command_buffer_create_repeated(
+          queue_family,
+          loom_run_hal_profile_command_buffer_mode(
+              options->dispatch_batch.command_buffer_mode),
+          &product->program, binding_capacity, batch_size, repetitions,
+          requirements->fixed_buffer_count, product->entry_count,
+          product->entries, product->host_allocator,
+          &out_batches->profile_command_buffers[i]);
+    }
+  }
+  iree_allocator_free(host_allocator, repetitions);
+  if (!iree_status_is_ok(status)) {
+    loom_run_hal_command_scenario_batches_deinitialize(out_batches);
+  }
+  return status;
+}
+
 static iree_status_t loom_run_hal_command_scenario_benchmark_calls(
     loom_run_hal_command_scenario_product_t* product,
     iree_host_size_t call_count, loom_testbench_product_call_t* calls,
@@ -1049,30 +1165,32 @@ static iree_status_t loom_run_hal_command_scenario_benchmark_calls(
         "HAL command scenario benchmark requires a physical call ring");
   }
 
-  loom_run_hal_command_scenario_call_flags_t call_flags =
-      LOOM_RUN_HAL_COMMAND_SCENARIO_CALL_FLAG_UNIFORM_FOOTPRINT;
-  if (iree_all_bits_set(options->flags,
-                        LOOM_RUN_HAL_BENCHMARK_FLAG_PROFILE_FINAL_BATCH)) {
-    call_flags |=
-        LOOM_RUN_HAL_COMMAND_SCENARIO_CALL_FLAG_PROFILE_COMMAND_BUFFERS;
-  }
   loom_run_hal_command_scenario_calls_t prepared_calls = {0};
   iree_status_t status = loom_run_hal_command_scenario_calls_initialize(
       product, call_count, calls, options->dispatch_batch.command_buffer_mode,
-      call_flags, &prepared_calls);
+      LOOM_RUN_HAL_COMMAND_SCENARIO_CALL_FLAG_UNIFORM_FOOTPRINT,
+      &prepared_calls);
+  loom_run_hal_command_scenario_batches_t batches = {0};
   if (iree_status_is_ok(status)) {
-    const loom_run_hal_command_buffer_ring_t ring = {
-        .command_buffers = prepared_calls.command_buffers,
-        .profile_command_buffers = prepared_calls.profile_command_buffers,
+    status = loom_run_hal_command_scenario_batches_initialize(
+        product, &prepared_calls, options, host_allocator, &batches);
+  }
+  if (iree_status_is_ok(status)) {
+    const loom_run_hal_command_buffer_batches_t timed_batches = {
+        .command_buffers = batches.command_buffers,
+        .profile_command_buffers = batches.profile_command_buffers,
+        .command_buffer_count = batches.command_buffer_count,
         .binding_table = prepared_calls.rebindable_bindings,
-        .ring_count = call_count,
-        .binding_count = product->program.requirements.rebindable_binding_count,
+        .binding_count =
+            call_count * product->program.requirements.rebindable_binding_count,
+        .binding_ring_count = call_count,
         .execute_flags = options->dispatch_batch.execute_flags,
     };
-    status = loom_run_hal_benchmark_command_buffer_ring(
-        &product->profile->provider_options.context->runtime, &ring, options,
-        host_allocator, &out_result->benchmark);
+    status = loom_run_hal_benchmark_command_buffer_batches(
+        &product->profile->provider_options.context->runtime, &timed_batches,
+        options, host_allocator, &out_result->benchmark);
   }
+  loom_run_hal_command_scenario_batches_deinitialize(&batches);
   if (iree_status_is_ok(status)) {
     out_result->dispatch_count_per_call = product->dispatch_count;
     out_result->binding_count_per_call = prepared_calls.binding_count_per_call;
