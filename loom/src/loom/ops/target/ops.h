@@ -18,7 +18,8 @@
 
 enum {
   LOOM_PARAMETERIZED_ATTR_TARGET_SUBGROUP_SIZE = LOOM_PARAMETERIZED_ATTR_KIND(LOOM_DIALECT_TARGET, 0),
-  LOOM_PARAMETERIZED_ATTR_TARGET_COUNT_ = 1,
+  LOOM_PARAMETERIZED_ATTR_TARGET_MATRIX_MMA = LOOM_PARAMETERIZED_ATTR_KIND(LOOM_DIALECT_TARGET, 1),
+  LOOM_PARAMETERIZED_ATTR_TARGET_COUNT_ = 2,
 };
 
 #ifdef __cplusplus
@@ -27,6 +28,7 @@ extern "C" {
 
 extern const loom_target_fact_type_t loom_target_generic_fact_type;
 
+extern const loom_target_condition_descriptor_t loom_target_matrix_mma_condition;
 extern const loom_target_condition_descriptor_t loom_target_subgroup_size_condition;
 
 // Requires the active function-version facts to establish this subgroup size.
@@ -40,6 +42,44 @@ static inline int64_t loom_target_subgroup_size_attr_size(loom_attribute_t attr)
 iree_status_t loom_target_subgroup_size_attr_make(
     loom_module_t* module,
     int64_t size,
+    loom_attribute_t* out_attr);
+
+// Requires the active function-version target to execute one native matrix multiply-accumulate of this M x N x K tile, with these operand element types, in the registers of one subgroup.
+static inline bool loom_target_matrix_mma_attr_isa(loom_attribute_t attr) {
+  return attr.kind == LOOM_ATTR_PARAMETERIZED && loom_attr_as_parameterized_kind(attr) == LOOM_PARAMETERIZED_ATTR_TARGET_MATRIX_MMA;
+}
+enum { LOOM_TARGET_MATRIX_MMA_ATTR_M_PARAMETER_INDEX = 0 };
+static inline int64_t loom_target_matrix_mma_attr_m(loom_attribute_t attr) {
+  return loom_attr_as_i64(loom_attr_as_parameterized_slots(attr)[LOOM_TARGET_MATRIX_MMA_ATTR_M_PARAMETER_INDEX]);
+}
+enum { LOOM_TARGET_MATRIX_MMA_ATTR_N_PARAMETER_INDEX = 1 };
+static inline int64_t loom_target_matrix_mma_attr_n(loom_attribute_t attr) {
+  return loom_attr_as_i64(loom_attr_as_parameterized_slots(attr)[LOOM_TARGET_MATRIX_MMA_ATTR_N_PARAMETER_INDEX]);
+}
+enum { LOOM_TARGET_MATRIX_MMA_ATTR_K_PARAMETER_INDEX = 2 };
+static inline int64_t loom_target_matrix_mma_attr_k(loom_attribute_t attr) {
+  return loom_attr_as_i64(loom_attr_as_parameterized_slots(attr)[LOOM_TARGET_MATRIX_MMA_ATTR_K_PARAMETER_INDEX]);
+}
+enum { LOOM_TARGET_MATRIX_MMA_ATTR_LHS_PARAMETER_INDEX = 3 };
+static inline loom_target_matrix_element_type_t loom_target_matrix_mma_attr_lhs(loom_attribute_t attr) {
+  return (loom_target_matrix_element_type_t)loom_attr_as_enum(loom_attr_as_parameterized_slots(attr)[LOOM_TARGET_MATRIX_MMA_ATTR_LHS_PARAMETER_INDEX]);
+}
+enum { LOOM_TARGET_MATRIX_MMA_ATTR_RHS_PARAMETER_INDEX = 4 };
+static inline loom_target_matrix_element_type_t loom_target_matrix_mma_attr_rhs(loom_attribute_t attr) {
+  return (loom_target_matrix_element_type_t)loom_attr_as_enum(loom_attr_as_parameterized_slots(attr)[LOOM_TARGET_MATRIX_MMA_ATTR_RHS_PARAMETER_INDEX]);
+}
+enum { LOOM_TARGET_MATRIX_MMA_ATTR_ACCUMULATOR_PARAMETER_INDEX = 5 };
+static inline loom_target_matrix_element_type_t loom_target_matrix_mma_attr_accumulator(loom_attribute_t attr) {
+  return (loom_target_matrix_element_type_t)loom_attr_as_enum(loom_attr_as_parameterized_slots(attr)[LOOM_TARGET_MATRIX_MMA_ATTR_ACCUMULATOR_PARAMETER_INDEX]);
+}
+iree_status_t loom_target_matrix_mma_attr_make(
+    loom_module_t* module,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    loom_target_matrix_element_type_t lhs,
+    loom_target_matrix_element_type_t rhs,
+    loom_target_matrix_element_type_t accumulator,
     loom_attribute_t* out_attr);
 
 enum {

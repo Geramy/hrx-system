@@ -97,3 +97,59 @@ const loom_target_condition_descriptor_t loom_target_subgroup_size_condition = {
     .project_query_predicate =
         loom_target_subgroup_size_condition_project_query_predicate,
 };
+
+static bool loom_target_matrix_mma_extent_is_valid(int64_t extent) {
+  return extent > 0 && extent <= UINT32_MAX;
+}
+
+static bool loom_target_matrix_mma_element_type_is_valid(
+    loom_target_matrix_element_type_t element_type) {
+  return element_type > LOOM_TARGET_MATRIX_ELEMENT_TYPE_UNKNOWN &&
+         element_type < LOOM_TARGET_MATRIX_ELEMENT_TYPE_COUNT_;
+}
+
+static iree_string_view_t loom_target_matrix_mma_condition_validate(
+    loom_attribute_t condition) {
+  if (!loom_target_matrix_mma_extent_is_valid(
+          loom_target_matrix_mma_attr_m(condition)) ||
+      !loom_target_matrix_mma_extent_is_valid(
+          loom_target_matrix_mma_attr_n(condition)) ||
+      !loom_target_matrix_mma_extent_is_valid(
+          loom_target_matrix_mma_attr_k(condition))) {
+    return IREE_SV(
+        "target.matrix.mma requires nonzero unsigned 32-bit m, n and k");
+  }
+  if (!loom_target_matrix_mma_element_type_is_valid(
+          loom_target_matrix_mma_attr_lhs(condition)) ||
+      !loom_target_matrix_mma_element_type_is_valid(
+          loom_target_matrix_mma_attr_rhs(condition)) ||
+      !loom_target_matrix_mma_element_type_is_valid(
+          loom_target_matrix_mma_attr_accumulator(condition))) {
+    return IREE_SV("target.matrix.mma requires known element types");
+  }
+  return iree_string_view_empty();
+}
+
+static loom_target_condition_outcome_t
+loom_target_matrix_mma_condition_evaluate(const loom_target_facts_t* facts,
+                                          loom_attribute_t condition) {
+  const loom_target_fact_evaluate_matrix_mma_fn_t evaluate_matrix_mma =
+      facts->fact_type->evaluate_matrix_mma;
+  if (evaluate_matrix_mma == NULL) {
+    return LOOM_TARGET_CONDITION_REJECT;
+  }
+  const loom_target_matrix_mma_query_t query = {
+      .m = (uint32_t)loom_target_matrix_mma_attr_m(condition),
+      .n = (uint32_t)loom_target_matrix_mma_attr_n(condition),
+      .k = (uint32_t)loom_target_matrix_mma_attr_k(condition),
+      .lhs = loom_target_matrix_mma_attr_lhs(condition),
+      .rhs = loom_target_matrix_mma_attr_rhs(condition),
+      .accumulator = loom_target_matrix_mma_attr_accumulator(condition),
+  };
+  return evaluate_matrix_mma(facts, &query);
+}
+
+const loom_target_condition_descriptor_t loom_target_matrix_mma_condition = {
+    .validate = loom_target_matrix_mma_condition_validate,
+    .evaluate = loom_target_matrix_mma_condition_evaluate,
+};

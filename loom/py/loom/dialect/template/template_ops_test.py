@@ -107,6 +107,25 @@ template.def<@demo.tile> requires [#target.subgroup.size<64>] @wave64(%size: ind
     assert len(predicates) == 1
 
 
+def test_matrix_capability_requirement_roundtrips() -> None:
+    source = """\
+template.decl @demo.tile_mma(%value: i32) -> (i32)
+
+template.def<@demo.tile_mma> requires [#target.subgroup.size<32>, #target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = bf16, accumulator = f32>] priority(20) @wmma(%value: i32) -> (i32) {
+  template.return %value : i32
+}
+"""
+
+    assert _roundtrip(source) == source
+    loaded = read_module(write_module(_parse(source)))
+    assert _print(loaded) == source
+    provider = loaded.symbols[1].op
+    assert provider is not None
+    requirements = provider.attributes.get("requires")
+    assert isinstance(requirements, ParameterizedAttrArray)
+    assert requirements.values[1].family_name == "target.matrix.mma"
+
+
 def test_provider_rejects_requirements_after_priority() -> None:
     source = """\
 template.decl @demo.scale(%value: i32) -> (i32)

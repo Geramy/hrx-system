@@ -179,6 +179,33 @@ template.def<@qwen.q4.matmul> public device pure hot requires [#target.subgroup.
       64);
 }
 
+TEST_F(FuncSymbolFactsTest, TemplateFactsCarryMatrixCapabilityConditions) {
+  ModulePtr module = ParseModule(R"(
+template.decl @demo.tile_mma(%m: index) -> (index)
+
+template.def<@demo.tile_mma> requires [#target.subgroup.size<32>, #target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(20) @wmma(%m: index) -> (index) {
+  template.return %m : index
+}
+)");
+
+  const loom_func_symbol_facts_t* facts =
+      LookupFunc(module.get(), IREE_SV("wmma"));
+  ASSERT_EQ(facts->target_condition_count, 2);
+  ASSERT_NE(facts->target_conditions, nullptr);
+  EXPECT_EQ(facts->target_conditions[0].descriptor,
+            &loom_target_subgroup_size_condition);
+  EXPECT_EQ(facts->target_conditions[1].descriptor,
+            &loom_target_matrix_mma_condition);
+  const loom_attribute_t matrix = facts->target_conditions[1].value;
+  EXPECT_EQ(loom_target_matrix_mma_attr_m(matrix), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_n(matrix), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_k(matrix), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_lhs(matrix),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_accumulator(matrix),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32);
+}
+
 TEST_F(FuncSymbolFactsTest, DeclarationFactsCarryImportContract) {
   ModulePtr module = ParseModule(R"(
 func.decl import("env", "do.work") @do_work(%arg0: i32) -> (i32)

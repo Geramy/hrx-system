@@ -6,8 +6,11 @@
 
 #include "loom/target/arch/amdgpu/facts.h"
 
+#include "loom/analysis/contract.h"
 #include "loom/codegen/low/read_retention.h"
 #include "loom/codegen/low/target_binding.h"
+#include "loom/target/arch/amdgpu/matrix/contract.h"
+#include "loom/target/arch/amdgpu/matrix/projection.h"
 #include "loom/target/arch/amdgpu/target_info.h"
 #include "loom/target/facts_builder.h"
 
@@ -229,6 +232,131 @@ static iree_string_view_t loom_amdgpu_target_facts_identity_name(
                                         : iree_string_view_empty();
 }
 
+static bool loom_amdgpu_matrix_mma_operand_from_query(
+    loom_contract_operand_role_t role,
+    loom_target_matrix_element_type_t element_type,
+    loom_contract_operand_t* out_operand) {
+  *out_operand = (loom_contract_operand_t){.role = role};
+  out_operand->encoded.available_capability_flags =
+      loom_contract_plain_fragment_available_capability_flags(role);
+  return loom_contract_numeric_type_from_target_matrix_element_type(
+      element_type, &out_operand->numeric_type);
+}
+
+// Builds the request that loom_contract_request_from_vector_mma_op produces
+// for a plain dense vector.mma under the configuration of
+// loom_amdgpu_matrix_target_configuration_initialize.
+static bool loom_amdgpu_matrix_mma_request_from_query(
+    const loom_target_matrix_mma_query_t* query, uint32_t wave_size,
+    loom_contract_request_t* out_request) {
+  loom_contract_request_initialize(out_request);
+  out_request->kind = LOOM_CONTRACT_KIND_MATRIX_MULTIPLY;
+  out_request->arithmetic = LOOM_CONTRACT_ARITHMETIC_MIXED_DOT;
+  out_request->shape = (loom_contract_shape_t){
+      .m = query->m,
+      .n = query->n,
+      .k = query->k,
+      .block_count = 1,
+  };
+  out_request->k_group_size = 1;
+  if (!loom_amdgpu_matrix_mma_operand_from_query(
+          LOOM_CONTRACT_OPERAND_ROLE_LHS, query->lhs, &out_request->lhs) ||
+      !loom_amdgpu_matrix_mma_operand_from_query(
+          LOOM_CONTRACT_OPERAND_ROLE_RHS, query->rhs, &out_request->rhs) ||
+      !loom_amdgpu_matrix_mma_operand_from_query(
+          LOOM_CONTRACT_OPERAND_ROLE_ACCUMULATOR, query->accumulator,
+          &out_request->accumulator) ||
+      !loom_amdgpu_matrix_mma_operand_from_query(
+          LOOM_CONTRACT_OPERAND_ROLE_RESULT, query->accumulator,
+          &out_request->result)) {
+    return false;
+  }
+  out_request->result.encoded.available_capability_flags |=
+      LOOM_CONTRACT_CAPABILITY_CLAMP;
+  out_request->fragment = (loom_contract_fragment_t){
+      .atom_bits = LOOM_CONTRACT_FRAGMENT_SUBGROUP_LANE,
+      .subgroup_size = (uint16_t)wave_size,
+  };
+  out_request->capability_class = LOOM_CONTRACT_CAPABILITY_CLASS_MATRIX;
+  out_request->policy = LOOM_LOWERING_POLICY_TARGET_PRIMITIVE_REQUIRED;
+  return true;
+}
+
+// Mirrors the descriptor selection and post-selection descriptor checks of
+// loom_amdgpu_descriptor_matrix_query.
+static bool loom_amdgpu_matrix_mma_is_native(
+    const loom_target_matrix_mma_query_t* query,
+    loom_amdgpu_matrix_feature_bits_t feature_bits, uint32_t wave_size) {
+  loom_contract_request_t contract_request;
+  if (!loom_amdgpu_matrix_mma_request_from_query(query, wave_size,
+                                                 &contract_request)) {
+    return false;
+  }
+  loom_amdgpu_matrix_contract_match_request_t match_request = {0};
+  if (!loom_amdgpu_matrix_contract_match_request_from_contract(
+          &contract_request, feature_bits, wave_size, &match_request,
+          /*out_diagnostic=*/NULL)) {
+    return false;
+  }
+  const loom_amdgpu_matrix_contract_descriptor_t* descriptor =
+      loom_amdgpu_matrix_contract_select(&match_request,
+                                         /*out_descriptor_ordinal=*/NULL,
+                                         /*out_diagnostic=*/NULL);
+  if (descriptor == NULL ||
+      descriptor->low_descriptor_ref ==
+          LOOM_AMDGPU_MATRIX_LOW_DESCRIPTOR_REF_NONE) {
+    return false;
+  }
+  return !iree_any_bit_set(
+             descriptor->source_requirement_flags,
+             LOOM_AMDGPU_MATRIX_CONTRACT_SOURCE_REQUIREMENT_FRAGMENT_LAYOUT) ||
+         loom_amdgpu_matrix_contract_descriptor_fragment_layout(descriptor) !=
+             NULL;
+}
+
+static loom_target_condition_outcome_t
+loom_amdgpu_target_facts_evaluate_matrix_mma(
+    const loom_target_facts_t* base_facts,
+    const loom_target_matrix_mma_query_t* query) {
+  const loom_amdgpu_target_facts_t* facts =
+      (const loom_amdgpu_target_facts_t*)base_facts;
+  const loom_amdgpu_processor_properties_t* processor =
+      facts->properties.processor;
+  loom_amdgpu_matrix_feature_bits_t feature_bits = 0;
+  (void)loom_amdgpu_matrix_feature_bits_from_profile(processor->features.matrix,
+                                                     &feature_bits);
+
+  // An unselected subgroup size leaves every supported wavefront size open.
+  const uint32_t subgroup_size = base_facts->storage.snapshot.subgroup_size;
+  const uint32_t candidate_sizes[] = {32, 64};
+  bool any_native = false;
+  bool any_emulated = false;
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(candidate_sizes); ++i) {
+    const uint32_t wave_size = candidate_sizes[i];
+    if (subgroup_size != 0 ? wave_size != subgroup_size
+                           : !iree_any_bit_set(
+                                 processor->wavefront.supported_sizes,
+                                 loom_amdgpu_wavefront_size_flag(wave_size))) {
+      continue;
+    }
+    if (loom_amdgpu_matrix_mma_is_native(query, feature_bits, wave_size)) {
+      any_native = true;
+    } else {
+      any_emulated = true;
+    }
+  }
+  if (any_native && any_emulated) {
+    return LOOM_TARGET_CONDITION_UNKNOWN;
+  }
+  if (any_native) {
+    return LOOM_TARGET_CONDITION_MATCH;
+  }
+  // A generic code object proves only the features common to its members.
+  return loom_amdgpu_target_info_is_generic(facts->properties.target)
+             ? LOOM_TARGET_CONDITION_UNKNOWN
+             : LOOM_TARGET_CONDITION_REJECT;
+}
+
 const loom_target_fact_type_t loom_amdgpu_target_fact_type = {
     .name = IREE_SVL("amdgpu"),
     .storage_size = sizeof(loom_amdgpu_target_facts_t),
@@ -239,4 +367,5 @@ const loom_target_fact_type_t loom_amdgpu_target_fact_type = {
     .rebind = loom_amdgpu_target_facts_rebind,
     .identity_name = loom_amdgpu_target_facts_identity_name,
     .select_execution = loom_amdgpu_target_facts_select_execution,
+    .evaluate_matrix_mma = loom_amdgpu_target_facts_evaluate_matrix_mma,
 };

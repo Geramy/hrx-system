@@ -213,10 +213,13 @@ loom_cc_library(
         ":target_identity",
         ":target_info",
         ":target_info_defs",
+        "//loom/src/loom/analysis:contract",
         "//loom/src/loom/codegen/low:read_retention",
         "//loom/src/loom/codegen/low:target_binding",
         "//loom/src/loom/target:facts",
         "//loom/src/loom/target:facts_builder",
+        "//loom/src/loom/target/arch/amdgpu/matrix:contract",
+        "//loom/src/loom/target/arch/amdgpu/matrix:projection",
         "//runtime/src/iree/base",
     ],
 )

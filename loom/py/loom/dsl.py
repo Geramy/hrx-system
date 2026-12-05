@@ -6045,6 +6045,11 @@ class TargetLikeInterface(NamedTuple):
     # Specialization relation used by a generated common fact type.
     # Family-owned fact types carry their relation in the named descriptor.
     fact_specialization: TargetFactSpecialization = TargetFactSpecialization.EXACT
+    # Optional C function answering native matrix multiply-accumulate
+    # capability (loom_target_fact_evaluate_matrix_mma_fn_t) for a generated
+    # common fact type. Family-owned fact types carry it in the named
+    # descriptor.
+    matrix_mma_evaluator: str | None = None
 
 
 class LoopLikeInterface(NamedTuple):

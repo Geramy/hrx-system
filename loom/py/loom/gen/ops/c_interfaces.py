@@ -651,6 +651,8 @@ def emit_target_like_descriptor(op: Op, iface: TargetLikeInterface, lines: list[
         raise ValueError(f"TargetLikeInterface on {op.name!r}: an external fact type owns its specialization relation")
     if iface.fact_projector is not None and iface.fact_type is None:
         raise ValueError(f"TargetLikeInterface on {op.name!r}: a family fact projector requires an external fact type")
+    if iface.matrix_mma_evaluator is not None and iface.fact_type is not None:
+        raise ValueError(f"TargetLikeInterface on {op.name!r}: an external fact type owns its matrix capability")
     descriptor = c_symbols.normalize_c_symbol_reference(iface.descriptor or f"{c_prefix(op)}_target_like_descriptor")
     bundle_table = c_symbols.normalize_c_symbol_reference(iface.bundle_table)
     prefix = c_prefix(op)
@@ -662,6 +664,9 @@ def emit_target_like_descriptor(op: Op, iface: TargetLikeInterface, lines: list[
         lines.append("    .satisfies_identity_requirement = loom_target_facts_selector_satisfies_identity_requirement,")
         if iface.fact_specialization == TargetFactSpecialization.STRUCTURAL:
             lines.append("    .satisfies_specialization_requirement = loom_target_facts_structural_satisfy_specialization_requirement,")
+        if iface.matrix_mma_evaluator is not None:
+            evaluator = c_symbols.normalize_c_symbol_reference(iface.matrix_mma_evaluator)
+            lines.append(f"    .evaluate_matrix_mma = {evaluator},")
         lines.append("};")
     else:
         fact_type = c_symbols.normalize_c_symbol_reference(iface.fact_type)
@@ -872,6 +877,16 @@ def target_like_generated_fact_type_symbols(ops: Sequence[Op]) -> list[str]:
         if iface is None or iface.bundle_table is None or iface.fact_type is not None:
             continue
         symbols.add(f"{c_prefix(op)}_fact_type")
+    return sorted(symbols)
+
+
+def target_like_matrix_mma_evaluator_symbols(ops: Sequence[Op]) -> list[str]:
+    symbols: set[str] = set()
+    for op in ops:
+        iface = c_queries.find_interface(op, TargetLikeInterface)
+        if iface is None or iface.matrix_mma_evaluator is None:
+            continue
+        symbols.add(c_symbols.normalize_c_symbol_reference(iface.matrix_mma_evaluator))
     return sorted(symbols)
 
 

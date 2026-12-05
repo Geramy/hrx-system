@@ -429,6 +429,23 @@ loom_cc_test(
 )
 
 loom_cc_test(
+    name = "matrix_capability_test",
+    srcs = ["matrix_capability_test.cc"],
+    deps = [
+        ":component_api",
+        ":lower",
+        "//loom/src/loom/analysis:contract",
+        "//loom/src/loom/target:facts",
+        "//loom/src/loom/target/arch/amdgpu:facts",
+        "//loom/src/loom/target/arch/amdgpu:target_info",
+        "//loom/src/loom/target/arch/amdgpu:target_info_defs",
+        "//loom/src/loom/target/arch/amdgpu/matrix:contract",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_test(
     name = "atomic_ordering_test",
     srcs = ["atomic_ordering_test.cc"],
     deps = [

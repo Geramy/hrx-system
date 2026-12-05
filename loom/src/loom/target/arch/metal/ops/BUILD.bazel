@@ -71,6 +71,7 @@ loom_generated_cc_library(
         "//loom/src/loom/ops:op_defs",
         "//loom/src/loom/ops/target",
         "//loom/src/loom/target:types",
+        "//loom/src/loom/target/arch/metal/records:matrix",
         "//loom/src/loom/target/arch/metal/records:target_records",
         "//runtime/src/iree/base",
     ],

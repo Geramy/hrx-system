@@ -907,6 +907,13 @@ def generate_tables_c(
     if target_like_fact_projector_symbols:
         lines.extend(f"extern const loom_target_fact_projector_t {symbol};" for symbol in target_like_fact_projector_symbols)
         lines.append("")
+    target_like_matrix_mma_evaluator_symbols = c_interfaces.target_like_matrix_mma_evaluator_symbols(ops)
+    if target_like_matrix_mma_evaluator_symbols:
+        lines.extend(
+            f"loom_target_condition_outcome_t {symbol}(const loom_target_facts_t* facts, const loom_target_matrix_mma_query_t* query);"
+            for symbol in target_like_matrix_mma_evaluator_symbols
+        )
+        lines.append("")
 
     emitted_enum_case_name_arrays: dict[str, tuple[tuple[int, str], ...]] = {}
     instance_flags_descriptors: dict[int, tuple[str, int]] = {}

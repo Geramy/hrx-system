@@ -66,6 +66,20 @@ typedef enum loom_target_linkage_e {
   LOOM_TARGET_LINKAGE_DSO_LOCAL = 1,
 } loom_target_linkage_e;
 
+// Element type of one operand of a native matrix multiply-accumulate named by
+// a target-neutral matrix capability requirement.
+typedef uint8_t loom_target_matrix_element_type_t;
+typedef enum loom_target_matrix_element_type_e {
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_UNKNOWN = 0,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16 = 1,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16 = 2,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32 = 3,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_F64 = 4,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_I8 = 5,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_I32 = 6,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_COUNT_ = 7,
+} loom_target_matrix_element_type_e;
+
 // Returns the assembly spelling for |format| used in diagnostics.
 static inline iree_string_view_t loom_target_codegen_format_name(
     loom_target_codegen_format_t format) {

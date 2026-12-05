@@ -19,19 +19,6 @@ extern "C" {
 
 typedef struct loom_context_t loom_context_t;
 
-typedef uint8_t loom_target_condition_outcome_t;
-
-enum loom_target_condition_outcome_e {
-  // No target facts are bound at this application site.
-  LOOM_TARGET_CONDITION_UNBOUND = 0,
-  // The right fact family is bound but does not establish the queried value.
-  LOOM_TARGET_CONDITION_UNKNOWN = 1,
-  // Bound facts disprove the condition or have an incompatible family.
-  LOOM_TARGET_CONDITION_REJECT = 2,
-  // Bound facts prove the condition.
-  LOOM_TARGET_CONDITION_MATCH = 3,
-};
-
 // Validates family-specific value constraints at the authored IR boundary.
 // Generic structural verification has already established the family schema.
 // Returns an empty view when valid or a borrowed process-lifetime description

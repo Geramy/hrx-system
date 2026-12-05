@@ -384,6 +384,38 @@ template.def<@guide.elementwise_transform> requires [#target.subgroup.size<32>] 
 teach the caller that subgroup size is 32. It filters this provider against the
 facts of the function version containing the `template.apply`.
 
+A provider that needs a native matrix unit states the tile it needs, not a
+proxy such as the subgroup size:
+
+```loom
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(30) @neural_accelerator_tile_mma() -> (i32) {
+  %provider = scalar.constant 30 : i32
+  template.return %provider : i32
+}
+```
+
+`#target.matrix.mma` holds when the target executes one native
+multiply-accumulate of the M x N x K tile, with these `lhs` (M x K), `rhs`
+(K x N), and `accumulator` (M x N, also the result) element types, in the
+registers of one subgroup. Element types are `f16`, `bf16`, `f32`, `f64`, `i8`
+and `i32`. Each target family answers from the legality data its own lowering
+uses, so the requirement holds exactly when a plain `vector.mma` of that tile
+lowers to a native primitive:
+
+- AMDGPU projects the tile through the same matrix contract selection as
+  lowering, for the processor's matrix features and subgroup size. A generic
+  processor proves only the rows common to its members; the rest are unknown.
+- Metal answers from its tensor-operation and `simdgroup_matrix` tables.
+  Apple GPU family 10 runs 16x32x16, 32x16x16 and 16x16x32 tiles on its neural
+  accelerators; every family runs 8x8x8 `simdgroup_matrix` tiles.
+- Families without a matrix capability answer false.
+
+The requirement does not imply a subgroup size. CDNA3 runs a 16x16x16 f16 tile
+on wave64 MFMA, so a provider whose body depends on the wave32 WMMA fragment
+layout states both `#target.subgroup.size<32>` and the tile. Conversely,
+`#target.subgroup.size<32>` alone also holds on Metal, which runs 16x16x16
+tiles only through a distributed reference.
+
 Use an exact `target(@symbol)` provider only when target identity itself is an
 applicability requirement. Most reusable providers stay targetless and name the
 narrow normalized capability they need. The same requirement can then match

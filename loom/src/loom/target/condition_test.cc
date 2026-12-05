@@ -217,5 +217,168 @@ TEST_F(TargetConditionTest, RejectsIncompatibleStaticFactFamily) {
       LOOM_TARGET_CONDITION_REJECT);
 }
 
+loom_attribute_t MakeMatrixMmaClause(int64_t m, int64_t n, int64_t k,
+                                     loom_target_matrix_element_type_t lhs,
+                                     loom_target_matrix_element_type_t rhs,
+                                     loom_target_matrix_element_type_t acc,
+                                     loom_attribute_t (&out_slots)[6]) {
+  out_slots[LOOM_TARGET_MATRIX_MMA_ATTR_M_PARAMETER_INDEX] = loom_attr_i64(m);
+  out_slots[LOOM_TARGET_MATRIX_MMA_ATTR_N_PARAMETER_INDEX] = loom_attr_i64(n);
+  out_slots[LOOM_TARGET_MATRIX_MMA_ATTR_K_PARAMETER_INDEX] = loom_attr_i64(k);
+  out_slots[LOOM_TARGET_MATRIX_MMA_ATTR_LHS_PARAMETER_INDEX] =
+      loom_attr_enum(lhs);
+  out_slots[LOOM_TARGET_MATRIX_MMA_ATTR_RHS_PARAMETER_INDEX] =
+      loom_attr_enum(rhs);
+  out_slots[LOOM_TARGET_MATRIX_MMA_ATTR_ACCUMULATOR_PARAMETER_INDEX] =
+      loom_attr_enum(acc);
+  return loom_make_parameterized_attr(LOOM_PARAMETERIZED_ATTR_TARGET_MATRIX_MMA,
+                                      out_slots, 6);
+}
+
+TEST_F(TargetConditionTest, MatrixMmaUsesNamedPublicSpelling) {
+  static constexpr const char* kSource =
+      "test.func @conditions() {\n"
+      "  test.parameterized_attr_array [#target.matrix.mma<m = 16, n = 32, "
+      "k = 16, lhs = f16, rhs = bf16, accumulator = f32>]\n"
+      "  test.yield\n"
+      "}\n";
+  loom_text_parse_options_t options = {};
+  loom_module_t* module = nullptr;
+  IREE_ASSERT_OK(loom_text_parse(iree_make_cstring_view(kSource),
+                                 IREE_SV("target_condition_test.loom"),
+                                 &context_, &block_pool_, &options, &module));
+  ASSERT_NE(module, nullptr);
+
+  loom_op_t* function = loom_block_op(loom_module_block(module), 0);
+  loom_op_t* op =
+      loom_block_op(loom_region_entry_block(loom_test_func_body(function)), 0);
+  const loom_parameterized_attr_array_t conditions =
+      loom_test_parameterized_attr_array_values(op);
+  ASSERT_EQ(conditions.count, 1u);
+  const loom_attribute_t condition = conditions.values[0];
+  ASSERT_TRUE(loom_target_matrix_mma_attr_isa(condition));
+  EXPECT_EQ(loom_target_matrix_mma_attr_m(condition), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_n(condition), 32);
+  EXPECT_EQ(loom_target_matrix_mma_attr_k(condition), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_lhs(condition),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_rhs(condition),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_accumulator(condition),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32);
+  EXPECT_EQ(loom_target_condition_resolve(&context_, condition),
+            &loom_target_matrix_mma_condition);
+
+  iree_string_builder_t builder;
+  iree_string_builder_initialize(iree_allocator_system(), &builder);
+  IREE_ASSERT_OK(loom_text_print_module_to_builder(module, &builder,
+                                                   LOOM_TEXT_PRINT_DEFAULT));
+  const std::string text(iree_string_builder_buffer(&builder),
+                         iree_string_builder_size(&builder));
+  EXPECT_NE(text.find("#target.matrix.mma<m = 16, n = 32, k = 16, lhs = f16, "
+                      "rhs = bf16, accumulator = f32>"),
+            std::string::npos)
+      << text;
+  iree_string_builder_deinitialize(&builder);
+  loom_module_free(module);
+}
+
+TEST_F(TargetConditionTest, ValidatesMatrixMmaDomain) {
+  const loom_target_condition_descriptor_t* descriptor =
+      &loom_target_matrix_mma_condition;
+  loom_attribute_t slots[6] = {};
+  EXPECT_TRUE(iree_string_view_is_empty(loom_target_condition_validate(
+      descriptor, MakeMatrixMmaClause(16, 16, 16,
+                                      LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16,
+                                      LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16,
+                                      LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32,
+                                      slots))));
+  for (int64_t invalid_extent :
+       {INT64_C(0), INT64_C(-16), static_cast<int64_t>(UINT32_MAX) + 1}) {
+    EXPECT_TRUE(iree_string_view_equal(
+        loom_target_condition_validate(
+            descriptor,
+            MakeMatrixMmaClause(16, invalid_extent, 16,
+                                LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16,
+                                LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16,
+                                LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32, slots)),
+        IREE_SV("target.matrix.mma requires nonzero unsigned 32-bit m, n and "
+                "k")));
+  }
+  EXPECT_TRUE(iree_string_view_equal(
+      loom_target_condition_validate(
+          descriptor,
+          MakeMatrixMmaClause(16, 16, 16, LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16,
+                              LOOM_TARGET_MATRIX_ELEMENT_TYPE_UNKNOWN,
+                              LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32, slots)),
+      IREE_SV("target.matrix.mma requires known element types")));
+}
+
+loom_target_matrix_mma_query_t g_last_matrix_mma_query = {};
+loom_target_condition_outcome_t g_matrix_mma_answer =
+    LOOM_TARGET_CONDITION_UNKNOWN;
+
+loom_target_condition_outcome_t RecordMatrixMmaQuery(
+    const loom_target_facts_t* facts,
+    const loom_target_matrix_mma_query_t* query) {
+  (void)facts;
+  g_last_matrix_mma_query = *query;
+  return g_matrix_mma_answer;
+}
+
+TEST_F(TargetConditionTest, MatrixMmaAsksTheFactFamily) {
+  static const loom_target_fact_type_t kCapableFactType = {
+      .name = IREE_SVL("matrix-test"),
+      .storage_size = sizeof(loom_target_facts_t),
+      .evaluate_matrix_mma = RecordMatrixMmaQuery,
+  };
+  loom_attribute_t slots[6] = {};
+  const loom_attribute_t condition = MakeMatrixMmaClause(
+      16, 32, 8, LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16,
+      LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16, LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32,
+      slots);
+  const loom_target_condition_descriptor_t* descriptor =
+      loom_target_condition_resolve(&context_, condition);
+  ASSERT_EQ(descriptor, &loom_target_matrix_mma_condition);
+
+  EXPECT_EQ(loom_target_condition_evaluate(descriptor, condition, nullptr),
+            LOOM_TARGET_CONDITION_UNBOUND);
+
+  loom_target_facts_t facts = {};
+  InitializeFacts(&kCapableFactType, 32, &facts);
+  for (loom_target_condition_outcome_t answer :
+       {LOOM_TARGET_CONDITION_MATCH, LOOM_TARGET_CONDITION_REJECT,
+        LOOM_TARGET_CONDITION_UNKNOWN}) {
+    g_matrix_mma_answer = answer;
+    g_last_matrix_mma_query = {};
+    EXPECT_EQ(loom_target_condition_evaluate(descriptor, condition, &facts),
+              answer);
+    EXPECT_EQ(g_last_matrix_mma_query.m, 16u);
+    EXPECT_EQ(g_last_matrix_mma_query.n, 32u);
+    EXPECT_EQ(g_last_matrix_mma_query.k, 8u);
+    EXPECT_EQ(g_last_matrix_mma_query.lhs, LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16);
+    EXPECT_EQ(g_last_matrix_mma_query.rhs, LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16);
+    EXPECT_EQ(g_last_matrix_mma_query.accumulator,
+              LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32);
+  }
+}
+
+TEST_F(TargetConditionTest, MatrixMmaRejectsFamilyWithoutMatrixCapability) {
+  static const loom_target_fact_type_t kScalarFactType = {
+      .name = IREE_SVL("scalar-test"),
+      .storage_size = sizeof(loom_target_facts_t),
+  };
+  loom_attribute_t slots[6] = {};
+  const loom_attribute_t condition = MakeMatrixMmaClause(
+      16, 16, 16, LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16,
+      LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16, LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32,
+      slots);
+  loom_target_facts_t facts = {};
+  InitializeFacts(&kScalarFactType, 32, &facts);
+  EXPECT_EQ(loom_target_condition_evaluate(&loom_target_matrix_mma_condition,
+                                           condition, &facts),
+            LOOM_TARGET_CONDITION_REJECT);
+}
+
 }  // namespace
 }  // namespace loom

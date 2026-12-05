@@ -53,6 +53,7 @@ loom_cc_library(
         "//loom/src/loom/target:types",
         "//loom/src/loom/target/arch/metal/contracts",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
+        "//loom/src/loom/target/arch/metal/records:matrix",
         "//loom/src/loom/target/arch/metal/records:target_records",
         "//loom/src/loom/util:fact_table",
         "//runtime/src/iree/base",

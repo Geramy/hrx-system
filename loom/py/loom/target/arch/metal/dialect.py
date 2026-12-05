@@ -67,6 +67,7 @@ metal_target = Op(
             selector="kind",
             bundle_table="loom_metal_target_bundles",
             fact_specialization=TargetFactSpecialization.STRUCTURAL,
+            matrix_mma_evaluator="loom_metal_target_facts_evaluate_matrix_mma",
         )
     ],
     symbol_def=SymbolDefinition(

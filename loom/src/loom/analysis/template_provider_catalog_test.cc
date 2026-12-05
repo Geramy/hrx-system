@@ -448,5 +448,47 @@ template.decl @target.family(%n: index, %arg: tensor<[%n]xf32>) -> (tensor<[%n]x
       32);
 }
 
+TEST_F(TemplateProviderCatalogTest,
+       BindsMatrixCapabilityConditionIntoAnotherModule) {
+  ModulePtr source = ParseModule(R"(
+template.decl @source.tile_mma(%arg0: i32) -> (i32)
+
+template.def<@source.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(30) @source.neural_accelerator(%arg0: i32) -> (i32) {
+  template.return %arg0 : i32
+}
+)");
+  ModulePtr target = ParseModule(R"(
+template.decl @target.tile_mma(%arg0: i32) -> (i32)
+)");
+
+  loom_template_provider_slice_t source_providers =
+      RebuildAndLookup(source.get(), IREE_SV("source.tile_mma"));
+  ASSERT_EQ(source_providers.count, 1u);
+  const loom_symbol_ref_t target_family = {
+      .module_id = 0,
+      .symbol_id = FindSymbol(target.get(), IREE_SV("target.tile_mma")),
+  };
+  loom_template_provider_summary_t bound = {};
+  loom_template_provider_summary_bind_family(
+      &source_providers.providers[0], target.get(), target_family,
+      loom_symbol_ref_null(), /*origin_ordinal=*/0, &bound);
+
+  // Element types are enum values, so the condition reads the same from the
+  // target module as from its source module.
+  ASSERT_EQ(bound.target_condition_count, 1u);
+  EXPECT_EQ(bound.target_conditions[0].descriptor,
+            &loom_target_matrix_mma_condition);
+  const loom_attribute_t condition = bound.target_conditions[0].value;
+  EXPECT_EQ(loom_target_matrix_mma_attr_m(condition), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_n(condition), 32);
+  EXPECT_EQ(loom_target_matrix_mma_attr_k(condition), 16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_lhs(condition),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_rhs(condition),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16);
+  EXPECT_EQ(loom_target_matrix_mma_attr_accumulator(condition),
+            LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32);
+}
+
 }  // namespace
 }  // namespace loom

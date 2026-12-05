@@ -1,0 +1,103 @@
+// RUN: emit source-low output=low
+
+// Providers select on matrix capability. RDNA3.5 runs a 16x16x16 f16 WMMA tile
+// natively but has no 16x32x16 primitive.
+amdgpu.target<gfx1151> @target {subgroup_size = 32}
+
+template.decl @guide.tile_mma() -> (i32)
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(30) @neural_accelerator_tile_mma() -> (i32) {
+  %provider = scalar.constant 30 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(20) @wave32_wmma_tile_mma() -> (i32) {
+  %provider = scalar.constant 20 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> priority(1) @portable_tile_mma() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @selected_provider() -> (i32) {
+  %provider = template.apply<@guide.tile_mma>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<amdgpu.rdna3_5.core>(@target) abi(hal_kernel) @selected_provider() -> (reg<amdgpu.sgpr>) asm {
+  %provider = s_mov_b32 20
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=low
+
+// RDNA4 answers from its own WMMA rows.
+amdgpu.target<gfx1201> @target {subgroup_size = 32}
+
+template.decl @guide.tile_mma() -> (i32)
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(30) @neural_accelerator_tile_mma() -> (i32) {
+  %provider = scalar.constant 30 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(20) @wave32_wmma_tile_mma() -> (i32) {
+  %provider = scalar.constant 20 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> priority(1) @portable_tile_mma() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @selected_provider() -> (i32) {
+  %provider = template.apply<@guide.tile_mma>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<amdgpu.rdna4.core>(@target) abi(hal_kernel) @selected_provider() -> (reg<amdgpu.sgpr>) asm {
+  %provider = s_mov_b32 20
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=low
+
+// The capability is about the tile, not the subgroup: CDNA3 runs 16x16x16 f16
+// natively on wave64 MFMA. A provider whose body depends on the wave32 WMMA
+// fragment layout states both requirements and falls back here.
+amdgpu.target<gfx942> @target
+
+template.decl @guide.tile_mma() -> (i32)
+
+template.def<@guide.tile_mma> requires [#target.subgroup.size<32>, #target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(20) @wave32_wmma_tile_mma() -> (i32) {
+  %provider = scalar.constant 20 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 16, k = 16, lhs = f16, rhs = f16, accumulator = f32>] priority(10) @any_16x16x16_tile_mma() -> (i32) {
+  %provider = scalar.constant 10 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> priority(1) @portable_tile_mma() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @selected_provider() -> (i32) {
+  %provider = template.apply<@guide.tile_mma>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<amdgpu.cdna3.core>(@target) abi(hal_kernel) @selected_provider() -> (reg<amdgpu.sgpr>) asm {
+  %provider = s_mov_b32 10
+  return %provider
+}

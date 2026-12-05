@@ -123,6 +123,51 @@ typedef iree_status_t (*loom_target_fact_project_worker_fn_t)(
     const loom_target_facts_t* facts, iree_arena_allocator_t* arena,
     const loom_target_facts_t** out_facts);
 
+// Three-valued answer of a static target-applicability condition
+// (loom/target/condition.h) or of a family capability query over facts.
+typedef uint8_t loom_target_condition_outcome_t;
+
+enum loom_target_condition_outcome_e {
+  // No target facts are bound at this application site.
+  LOOM_TARGET_CONDITION_UNBOUND = 0,
+  // The right fact family is bound but does not establish the queried value.
+  LOOM_TARGET_CONDITION_UNKNOWN = 1,
+  // Bound facts disprove the condition or have an incompatible family.
+  LOOM_TARGET_CONDITION_REJECT = 2,
+  // Bound facts prove the condition.
+  LOOM_TARGET_CONDITION_MATCH = 3,
+};
+
+// One native matrix multiply-accumulate: an M x N x K tile whose lhs is M x K,
+// rhs is K x N, and accumulator and result are M x N with the same element
+// type. All operands live in the registers of one subgroup.
+typedef struct loom_target_matrix_mma_query_t {
+  // Result rows.
+  uint32_t m;
+  // Result columns.
+  uint32_t n;
+  // Reduction extent.
+  uint32_t k;
+  // Element type of the M x K operand.
+  loom_target_matrix_element_type_t lhs;
+  // Element type of the K x N operand.
+  loom_target_matrix_element_type_t rhs;
+  // Element type of the accumulator and of the result.
+  loom_target_matrix_element_type_t accumulator;
+} loom_target_matrix_mma_query_t;
+
+// Answers whether the target described by |facts| executes the multiply-
+// accumulate in |query| as one native instruction that its source lowering
+// accepts for a plain register-resident vector.mma. The answer comes from the
+// family's own legality data: MATCH exactly when lowering selects a native
+// primitive, REJECT when it does not, and UNKNOWN when |facts| leave a choice
+// lowering depends on open (for example a generic processor or an unselected
+// subgroup size). Cannot fail.
+typedef loom_target_condition_outcome_t (
+    *loom_target_fact_evaluate_matrix_mma_fn_t)(
+    const loom_target_facts_t* facts,
+    const loom_target_matrix_mma_query_t* query);
+
 // Returns a concise identity name derived from structured target facts.
 //
 // This is presentation-only. Target compatibility, specialization, and
@@ -167,6 +212,10 @@ struct loom_target_fact_type_t {
   // Optional device-to-worker projection. Families whose device and worker
   // environments coincide leave this NULL.
   loom_target_fact_project_worker_fn_t project_worker;
+
+  // Optional native matrix multiply-accumulate capability. Families that
+  // leave this NULL expose no native matrix primitive to requirements.
+  loom_target_fact_evaluate_matrix_mma_fn_t evaluate_matrix_mma;
 };
 
 // Typed target-neutral facts projected from available target information.

@@ -327,6 +327,37 @@ bool loom_contract_numeric_type_from_scalar(
   }
 }
 
+bool loom_contract_numeric_type_from_target_matrix_element_type(
+    loom_target_matrix_element_type_t element_type,
+    loom_contract_numeric_type_t* out_numeric_type) {
+  *out_numeric_type = LOOM_CONTRACT_NUMERIC_UNKNOWN;
+  loom_scalar_type_t scalar_type = LOOM_SCALAR_TYPE_NONE;
+  switch (element_type) {
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_F16:
+      scalar_type = LOOM_SCALAR_TYPE_F16;
+      break;
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16:
+      scalar_type = LOOM_SCALAR_TYPE_BF16;
+      break;
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32:
+      scalar_type = LOOM_SCALAR_TYPE_F32;
+      break;
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_F64:
+      scalar_type = LOOM_SCALAR_TYPE_F64;
+      break;
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_I8:
+      scalar_type = LOOM_SCALAR_TYPE_I8;
+      break;
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_I32:
+      scalar_type = LOOM_SCALAR_TYPE_I32;
+      break;
+    default:
+      return false;
+  }
+  return loom_contract_numeric_type_from_scalar(
+      scalar_type, /*unsigned_integer=*/false, out_numeric_type);
+}
+
 iree_string_view_t loom_contract_numeric_type_name(
     loom_contract_numeric_type_t numeric_type) {
   switch (numeric_type) {

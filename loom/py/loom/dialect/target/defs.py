@@ -61,6 +61,56 @@ target_subgroup_size_attr = ParameterizedAttrDef(
     doc="Requires the active function-version facts to establish this subgroup size.",
 )
 
+MatrixElementType = EnumDef(
+    "MatrixElementType",
+    [
+        EnumCase("f16", 1, doc="IEEE binary16 elements."),
+        EnumCase("bf16", 2, doc="Bfloat16 elements."),
+        EnumCase("f32", 3, doc="IEEE binary32 elements."),
+        EnumCase("f64", 4, doc="IEEE binary64 elements."),
+        EnumCase("i8", 5, doc="Signed 8-bit integer elements."),
+        EnumCase("i32", 6, doc="Signed 32-bit integer elements."),
+    ],
+    doc="Element type of one native matrix multiply-accumulate operand.",
+    c_type="loom_target_matrix_element_type_t",
+    c_const_prefix="LOOM_TARGET_MATRIX_ELEMENT_TYPE",
+    c_include="loom/target/types.h",
+)
+
+target_matrix_mma_attr = ParameterizedAttrDef(
+    "target.matrix.mma",
+    group=target_ops,
+    parameters=[
+        AttrDef("m", ATTR_TYPE_I64, doc="Result rows of one native tile."),
+        AttrDef("n", ATTR_TYPE_I64, doc="Result columns of one native tile."),
+        AttrDef("k", ATTR_TYPE_I64, doc="Reduction extent of one native tile."),
+        AttrDef(
+            "lhs",
+            ATTR_TYPE_ENUM,
+            enum_def=MatrixElementType,
+            doc="Element type of the M x K operand.",
+        ),
+        AttrDef(
+            "rhs",
+            ATTR_TYPE_ENUM,
+            enum_def=MatrixElementType,
+            doc="Element type of the K x N operand.",
+        ),
+        AttrDef(
+            "accumulator",
+            ATTR_TYPE_ENUM,
+            enum_def=MatrixElementType,
+            doc="Element type of the M x N accumulator and result.",
+        ),
+    ],
+    target_condition="loom_target_matrix_mma_condition",
+    doc=(
+        "Requires the active function-version target to execute one native "
+        "matrix multiply-accumulate of this M x N x K tile, with these operand "
+        "element types, in the registers of one subgroup."
+    ),
+)
+
 # ============================================================================
 # Shared enums
 # ============================================================================
@@ -328,4 +378,7 @@ ALL_TARGET_OPS: tuple[Op, ...] = (
     target_execution_unit_count,
 )
 
-ALL_TARGET_PARAMETERIZED_ATTRS = (target_subgroup_size_attr,)
+ALL_TARGET_PARAMETERIZED_ATTRS = (
+    target_subgroup_size_attr,
+    target_matrix_mma_attr,
+)

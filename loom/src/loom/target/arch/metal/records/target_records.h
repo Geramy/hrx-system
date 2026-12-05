@@ -25,6 +25,11 @@ extern "C" {
 // beyond this is backed by a per-workgroup slice of dispatch device memory.
 #define LOOM_METAL_THREADGROUP_MEMORY_BYTE_LIMIT 32768u
 
+// Widest vector a metal.value register carries; source legality rejects wider
+// vectors before lowering. MSL spells at most four lanes, but the Apple backend
+// legalizes wider LLVM vectors. Matches _MAXIMUM_VECTOR_LANES in contracts.py.
+#define LOOM_METAL_VALUE_MAX_LANES 16
+
 enum {
   LOOM_METAL_ADDRESS_SPACE_THREAD = 0,
   LOOM_METAL_ADDRESS_SPACE_DEVICE = 1,

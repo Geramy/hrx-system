@@ -18,10 +18,6 @@
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/util/fact_extensions.h"
 
-// AIR vectors up to 16 lanes: MSL spells at most four, but the Apple backend
-// legalizes wider LLVM vectors. Matches _MAXIMUM_VECTOR_LANES in contracts.py.
-#define LOOM_METAL_MAX_VECTOR_LANES 16
-
 static bool loom_metal_scalar_type_is_value(loom_scalar_type_t scalar_type) {
   switch (scalar_type) {
     case LOOM_SCALAR_TYPE_I1:
@@ -53,7 +49,7 @@ bool loom_metal_source_type_is_value(loom_type_t source_type) {
   }
   uint64_t lane_count = 0;
   if (!loom_type_static_element_count(source_type, &lane_count) ||
-      lane_count == 0 || lane_count > LOOM_METAL_MAX_VECTOR_LANES) {
+      lane_count == 0 || lane_count > LOOM_METAL_VALUE_MAX_LANES) {
     return false;
   }
   return loom_metal_scalar_type_is_value(loom_type_element_type(source_type));

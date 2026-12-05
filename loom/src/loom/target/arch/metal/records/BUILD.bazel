@@ -7,6 +7,7 @@
 load(
     "//loom/build_tools/bazel:build_defs.bzl",
     "loom_cc_library",
+    "loom_cc_test",
 )
 
 package(
@@ -31,5 +32,30 @@ loom_cc_library(
     deps = [
         "//loom/src/loom/target:types",
         "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_library(
+    name = "matrix",
+    srcs = ["matrix.c"],
+    hdrs = ["matrix.h"],
+    visibility = _METAL_TARGET_RECORDS_VISIBILITY,
+    deps = [
+        ":target_records",
+        "//loom/src/loom/analysis:contract",
+        "//loom/src/loom/target:facts",
+        "//loom/src/loom/target:types",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_test(
+    name = "matrix_test",
+    srcs = ["matrix_test.cc"],
+    deps = [
+        ":matrix",
+        ":target_records",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
     ],
 )

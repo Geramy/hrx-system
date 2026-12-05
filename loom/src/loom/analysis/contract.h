@@ -18,6 +18,7 @@
 #include "loom/analysis/contract_roles.h"
 #include "loom/analysis/policy.h"
 #include "loom/ir/types.h"
+#include "loom/target/types.h"
 #include "loom/util/fact_table.h"
 
 #ifdef __cplusplus
@@ -486,6 +487,12 @@ loom_contract_request_required_capability_flags(
 // Maps a Loom scalar type to a generic contract numeric type.
 bool loom_contract_numeric_type_from_scalar(
     loom_scalar_type_t scalar_type, bool unsigned_integer,
+    loom_contract_numeric_type_t* out_numeric_type);
+
+// Maps an element type named by a target matrix capability requirement to the
+// numeric interpretation vector.mma presents for a vector of that scalar type.
+bool loom_contract_numeric_type_from_target_matrix_element_type(
+    loom_target_matrix_element_type_t element_type,
     loom_contract_numeric_type_t* out_numeric_type);
 
 // Returns the stable diagnostic spelling for a generic numeric type.

@@ -206,6 +206,7 @@ def _target_projection_test_op(
     fact_type: str | None = None,
     fact_projector: str | None = None,
     fact_specialization: TargetFactSpecialization = TargetFactSpecialization.EXACT,
+    matrix_mma_evaluator: str | None = None,
 ) -> Op:
     kind = EnumDef("TargetKind", [EnumCase("generic", 0)])
     return Op(
@@ -223,9 +224,34 @@ def _target_projection_test_op(
                 fact_type=fact_type,
                 fact_projector=fact_projector,
                 fact_specialization=fact_specialization,
+                matrix_mma_evaluator=matrix_mma_evaluator,
             )
         ],
     )
+
+
+def test_generate_target_projection_binds_matrix_capability() -> None:
+    source = generate_tables_c(
+        "test",
+        0,
+        [_target_projection_test_op(matrix_mma_evaluator="loom_test_evaluate_matrix_mma")],
+    )
+    assert "loom_target_condition_outcome_t loom_test_evaluate_matrix_mma(const loom_target_facts_t* facts, const loom_target_matrix_mma_query_t* query);" in source
+    assert "    .evaluate_matrix_mma = loom_test_evaluate_matrix_mma," in source
+
+
+def test_generate_target_projection_rejects_split_matrix_capability() -> None:
+    with pytest.raises(ValueError, match=r"external fact type owns its matrix capability"):
+        generate_tables_c(
+            "test",
+            0,
+            [
+                _target_projection_test_op(
+                    fact_type="loom_test_custom_fact_type",
+                    matrix_mma_evaluator="loom_test_evaluate_matrix_mma",
+                )
+            ],
+        )
 
 
 def test_generate_target_projection_rejects_projector_without_family_facts() -> None:
