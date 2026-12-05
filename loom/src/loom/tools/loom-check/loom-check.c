@@ -44,6 +44,9 @@
 #ifndef LOOM_CHECK_HAVE_ARTIFACT_AMDGPU_ELF
 #define LOOM_CHECK_HAVE_ARTIFACT_AMDGPU_ELF 0
 #endif  // LOOM_CHECK_HAVE_ARTIFACT_AMDGPU_ELF
+#ifndef LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB
+#define LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB 0
+#endif  // LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB
 #ifndef LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY
 #define LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY 0
 #endif  // LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY
@@ -87,6 +90,9 @@
 #if LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY
 #include "loom/tooling/target/spirv/loom_check_provider.h"
 #endif  // LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY
+#if LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB
+#include "loom/tooling/target/metal/loom_check_provider.h"
+#endif  // LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB
 #if LOOM_CHECK_HAVE_ARTIFACT_VM_BINARY
 #include "loom/tooling/target/vm/check/provider.h"
 #if LOOM_CHECK_HAVE_TEST_PROVIDER
@@ -134,6 +140,9 @@ static const loom_check_provider_t* const kLoomCheckProviders[] = {
     &loom_amdgpu_native_check_test_provider,
 #endif  // LOOM_CHECK_HAVE_TEST_PROVIDER
 #endif  // LOOM_CHECK_HAVE_ARTIFACT_AMDGPU_ELF
+#if LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB
+    &loom_metal_emit_check_provider,
+#endif  // LOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB
 #if LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY
     &loom_spirv_emit_check_provider,
 #endif  // LOOM_CHECK_HAVE_ARTIFACT_SPIRV_BINARY

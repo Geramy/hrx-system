@@ -1,0 +1,68 @@
+// RUN: emit metallib
+
+// Each export's dispatch contract is recorded beside the metallib: the
+// workgroup size, the root push block holding binding addresses, the launch
+// constants that follow it, and the order of buffer and direct parameters.
+metal.target<apple9> @target
+
+kernel.def target(@target) export("copy_i32") @copy_i32() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<64xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<64xi32>
+  %value = view.load %in[%lane] : view<64xi32> -> i32
+  view.store %value, %out[%lane] : i32, view<64xi32>
+  kernel.return
+}
+
+// ----
+loom.metal.v1 language=4.0 math=safe
+iree.metal.bda.v1[copy_i32].workgroup_size=64,1,1
+iree.metal.bda.v1[copy_i32].root=0,32
+iree.metal.bda.v1[copy_i32].constant_offset=32
+iree.metal.bda.v1[copy_i32].constant_length=0
+iree.metal.bda.v1[copy_i32].bindings=2
+iree.metal.bda.parameters.v1[copy_i32]=b0;b1
+
+// ====
+
+// A direct scalar launch operand is a launch constant after the root block,
+// and workgroup storage beyond threadgroup memory records the pool descriptor
+// the runtime provides in the push block.
+metal.target<apple9> @target
+
+kernel.def target(@target) export("scaled_scratch") @scaled_scratch(%groups: index) {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%group_count: index, %scale: i32, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 36864 : offset
+  %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<9216xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<64xi32>
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  view.store %scale, %cells[%lane] : i32, view<9216xi32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c63 = index.constant 63 : index
+  %mirror = index.sub %c63, %lane : index
+  %value = view.load %cells[%mirror] : view<9216xi32> -> i32
+  view.store %value, %out[%lane] : i32, view<64xi32>
+  kernel.return
+}
+
+// ----
+loom.metal.v1 language=4.0 math=safe
+iree.metal.bda.v1[scaled_scratch].workgroup_size=64,1,1
+iree.metal.bda.v1[scaled_scratch].root=0,32
+iree.metal.bda.v1[scaled_scratch].constant_offset=32
+iree.metal.bda.v1[scaled_scratch].constant_length=8
+iree.metal.bda.v1[scaled_scratch].bindings=1
+iree.metal.bda.v1[scaled_scratch].workgroup_storage_pool=40,36864
+iree.metal.bda.parameters.v1[scaled_scratch]=c0,4;c4,4;b0

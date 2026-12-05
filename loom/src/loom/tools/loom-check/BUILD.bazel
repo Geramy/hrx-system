@@ -135,6 +135,20 @@ _ARTIFACT_VM_BINARY_CHECK_TEST_DEPS = iree_select({
     "//conditions:default": [],
 })
 
+_ARTIFACT_METAL_METALLIB_CHECK_COPTS = iree_select({
+    "//loom/config/emit:metal_metallib": [
+        "-DLOOM_CHECK_HAVE_ARTIFACT_METAL_METALLIB=1",
+    ],
+    "//conditions:default": [],
+})
+
+_ARTIFACT_METAL_METALLIB_CHECK_DEPS = iree_select({
+    "//loom/config/emit:metal_metallib": [
+        "//loom/src/loom/tooling/target/metal:check_provider",
+    ],
+    "//conditions:default": [],
+})
+
 _ARTIFACT_WASM_BINARY_CHECK_COPTS = iree_select({
     "//loom/config/emit:wasm_binary": [
         "-DLOOM_CHECK_HAVE_ARTIFACT_WASM_BINARY=1",
@@ -168,6 +182,7 @@ _LOOM_CHECK_PROVIDER_COPTS = (
     _ARCH_SPIRV_CHECK_COPTS +
     _ARTIFACT_AIE2P_ELF_CHECK_COPTS +
     _ARTIFACT_AMDGPU_ELF_CHECK_COPTS +
+    _ARTIFACT_METAL_METALLIB_CHECK_COPTS +
     _ARTIFACT_SPIRV_BINARY_CHECK_COPTS +
     _ARTIFACT_VM_BINARY_CHECK_COPTS +
     _ARTIFACT_WASM_BINARY_CHECK_COPTS
@@ -178,6 +193,7 @@ _LOOM_CHECK_PROVIDER_DEPS = (
     _ARCH_SPIRV_CHECK_DEPS +
     _ARTIFACT_AIE2P_ELF_CHECK_DEPS +
     _ARTIFACT_AMDGPU_ELF_CHECK_DEPS +
+    _ARTIFACT_METAL_METALLIB_CHECK_DEPS +
     _ARTIFACT_SPIRV_BINARY_CHECK_DEPS +
     _ARTIFACT_VM_BINARY_CHECK_DEPS +
     _ARTIFACT_WASM_BINARY_CHECK_DEPS

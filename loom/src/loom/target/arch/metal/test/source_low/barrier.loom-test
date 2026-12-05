@@ -1,0 +1,24 @@
+// RUN: emit source-low output=low
+
+// Barrier scope selects threadgroup_barrier or simdgroup_barrier; the memory
+// space selects the AIR mem_flags operand (1 device, 2 threadgroup).
+metal.target<apple9> @target
+
+kernel.def target(@target) @barriers() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer) -> ()}) workgroup_size(64, 1, 1) workgroup_count(1, 1, 1) @barriers() asm {
+  threadgroup_barrier 2
+  simdgroup_barrier 2
+  threadgroup_barrier 1
+  return
+}
