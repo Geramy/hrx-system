@@ -99,6 +99,7 @@ loom_cc_library(
         "//loom/src/loom/ops/scf",
         "//loom/src/loom/ops/vector",
         "//loom/src/loom/ops/view",
+        "//loom/src/loom/pass:builder",
         "//loom/src/loom/target:legalization",
         "//loom/src/loom/target:provider",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",

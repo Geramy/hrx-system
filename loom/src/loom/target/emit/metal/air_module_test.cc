@@ -361,6 +361,106 @@ static std::vector<uint8_t> SerializeLoop(bool phis_last) {
   return bytes;
 }
 
+// Builds a loop that reads through typed views of a parameter, an instruction
+// in the entry block, and a header phi. With |late_casts| the entry block is
+// finished first and every view is placed afterwards by
+// build_cast_after_definition; otherwise each view is built in program order.
+static void BuildTypedViews(loom_metal_air_module_t* module, bool late_casts) {
+  loom_metal_air_type_t i8 = 0, i32 = 0, i1 = 0, void_type = 0, fn_type = 0;
+  IREE_CHECK_OK(loom_metal_air_type_integer(module, 8, &i8));
+  IREE_CHECK_OK(loom_metal_air_type_integer(module, 32, &i32));
+  IREE_CHECK_OK(loom_metal_air_type_integer(module, 1, &i1));
+  IREE_CHECK_OK(
+      loom_metal_air_type_get(module, LOOM_METAL_AIR_TYPE_VOID, &void_type));
+  loom_metal_air_type_t bytes = 0, words = 0;
+  IREE_CHECK_OK(loom_metal_air_type_pointer(module, i8, 3, &bytes));
+  IREE_CHECK_OK(loom_metal_air_type_pointer(module, i32, 3, &words));
+  const loom_metal_air_type_t params[2] = {bytes, i32};
+  IREE_CHECK_OK(
+      loom_metal_air_type_function(module, void_type, params, 2, &fn_type));
+  loom_metal_air_value_t fn = 0;
+  IREE_CHECK_OK(loom_metal_air_module_define_function(
+      module, iree_make_cstring_view("views"), fn_type, LOOM_METAL_AIR_NONE,
+      &fn));
+  loom_metal_air_block_t entry = 0, header = 0, exit_block = 0;
+  IREE_CHECK_OK(loom_metal_air_function_append_block(module, fn, &entry));
+  IREE_CHECK_OK(loom_metal_air_function_append_block(module, fn, &header));
+  IREE_CHECK_OK(loom_metal_air_function_append_block(module, fn, &exit_block));
+  const loom_metal_air_value_t base =
+      loom_metal_air_function_parameter(module, fn, 0);
+  const loom_metal_air_value_t stride =
+      loom_metal_air_function_parameter(module, fn, 1);
+
+  loom_metal_air_value_t base_view = 0, offset = 0, offset_view = 0;
+  if (!late_casts) {
+    IREE_CHECK_OK(loom_metal_air_build_cast(module, entry,
+                                            LOOM_METAL_AIR_CAST_BITCAST, base,
+                                            words, &base_view));
+  }
+  IREE_CHECK_OK(loom_metal_air_build_gep(module, entry, /*inbounds=*/false,
+                                         base, &stride, 1, &offset));
+  if (!late_casts) {
+    IREE_CHECK_OK(loom_metal_air_build_cast(module, entry,
+                                            LOOM_METAL_AIR_CAST_BITCAST,
+                                            offset, words, &offset_view));
+  }
+  IREE_CHECK_OK(loom_metal_air_build_br(module, entry, header));
+
+  loom_metal_air_value_t cursor = 0, cursor_view = 0;
+  IREE_CHECK_OK(loom_metal_air_build_phi(module, header, bytes, &cursor));
+  if (late_casts) {
+    IREE_CHECK_OK(loom_metal_air_build_cast_after_definition(
+        module, entry, LOOM_METAL_AIR_CAST_BITCAST, base, words, &base_view));
+    IREE_CHECK_OK(loom_metal_air_build_cast_after_definition(
+        module, entry, LOOM_METAL_AIR_CAST_BITCAST, offset, words,
+        &offset_view));
+    IREE_CHECK_OK(loom_metal_air_build_cast_after_definition(
+        module, entry, LOOM_METAL_AIR_CAST_BITCAST, cursor, words,
+        &cursor_view));
+  } else {
+    IREE_CHECK_OK(loom_metal_air_build_cast(module, header,
+                                            LOOM_METAL_AIR_CAST_BITCAST,
+                                            cursor, words, &cursor_view));
+  }
+  loom_metal_air_value_t a = 0, b = 0, c = 0, next = 0, done = 0;
+  IREE_CHECK_OK(loom_metal_air_build_load(module, header, base_view, 4, &a));
+  IREE_CHECK_OK(loom_metal_air_build_load(module, header, offset_view, 4, &b));
+  IREE_CHECK_OK(loom_metal_air_build_load(module, header, cursor_view, 4, &c));
+  IREE_CHECK_OK(loom_metal_air_build_gep(module, header, /*inbounds=*/false,
+                                         cursor, &a, 1, &next));
+  IREE_CHECK_OK(loom_metal_air_build_cmp(module, header, LOOM_METAL_AIR_ICMP_EQ,
+                                         0, b, c, &done));
+  IREE_CHECK_OK(
+      loom_metal_air_build_cond_br(module, header, done, exit_block, header));
+  IREE_CHECK_OK(loom_metal_air_phi_add_incoming(module, cursor, offset, entry));
+  IREE_CHECK_OK(loom_metal_air_phi_add_incoming(module, cursor, next, header));
+  IREE_CHECK_OK(
+      loom_metal_air_build_ret(module, exit_block, LOOM_METAL_AIR_NONE));
+}
+
+static std::vector<uint8_t> SerializeTypedViews(bool late_casts) {
+  iree_arena_block_pool_t block_pool;
+  iree_arena_block_pool_initialize(4096, iree_allocator_system(), &block_pool);
+  loom_metal_air_module_t module;
+  loom_metal_air_module_initialize(&block_pool, &module);
+  BuildTypedViews(&module, late_casts);
+  iree_byte_span_t contents = iree_make_byte_span(NULL, 0);
+  IREE_CHECK_OK(loom_metal_air_module_serialize(
+      &module, iree_allocator_system(), &contents));
+  std::vector<uint8_t> bytes(contents.data,
+                             contents.data + contents.data_length);
+  iree_allocator_free(iree_allocator_system(), contents.data);
+  loom_metal_air_module_deinitialize(&module);
+  iree_arena_block_pool_deinitialize(&block_pool);
+  return bytes;
+}
+
+TEST(AirModuleLoopTest, CastsAfterDefinitionMatchProgramOrder) {
+  // Casts placed after the fact land at the block start for a parameter,
+  // directly after a mid-block instruction, and after the phis for a phi.
+  EXPECT_EQ(SerializeTypedViews(false), SerializeTypedViews(true));
+}
+
 TEST(AirModuleLoopTest, PhisPrecedeTheirBlockRegardlessOfCreationOrder) {
   std::vector<uint8_t> phis_first = SerializeLoop(false);
   std::vector<uint8_t> phis_last = SerializeLoop(true);

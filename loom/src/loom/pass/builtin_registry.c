@@ -14,6 +14,7 @@
 #include "loom/codegen/low/transforms/cfg_tuple_decomposition.h"
 #include "loom/codegen/low/transforms/cse.h"
 #include "loom/codegen/low/transforms/dce.h"
+#include "loom/codegen/low/transforms/licm.h"
 #include "loom/codegen/low/transforms/operand_forms.h"
 #include "loom/codegen/low/transforms/pipeline/source_to_low.h"
 #include "loom/codegen/low/transforms/pipeline/target_legalize.h"
@@ -557,6 +558,13 @@ static const loom_pass_descriptor_t kBuiltinPassDescriptors[] = {
         .key = IREE_SVL("low-decompose-cfg-tuples"),
         .info = loom_low_decompose_cfg_tuples_pass_info,
         .module_run = loom_low_decompose_cfg_tuples_run,
+    },
+    {
+        .key = IREE_SVL("low-licm"),
+        .info = loom_low_licm_pass_info,
+        .function_run = loom_low_licm_run,
+        .requirement_defs = kLowDescriptorRegistryRequirements,
+        .requirement_count = IREE_ARRAYSIZE(kLowDescriptorRegistryRequirements),
     },
     {
         .key = IREE_SVL("low-materialize-allocation"),

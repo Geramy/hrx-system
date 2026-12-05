@@ -8,6 +8,7 @@
 
 #include "loom/ir/module.h"
 #include "loom/ops/vector/ops.h"
+#include "loom/pass/builder.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/descriptors/low_registry.h"
 #include "loom/target/arch/metal/fragment_legalization.h"
@@ -109,6 +110,14 @@ static iree_status_t loom_metal_materialize_definition(
       contract_set_key, config->contract_feature_bits, location, &target_op);
 }
 
+static iree_status_t loom_metal_build_low_licm(loom_builder_t* builder,
+                                               void* user_data) {
+  (void)user_data;
+  loom_op_t* run_op = NULL;
+  return loom_pass_ir_build_run(builder, 0, IREE_SV("low-licm"),
+                                loom_named_attr_slice_empty(), &run_op);
+}
+
 static iree_status_t loom_metal_contribute_pipeline(
     const loom_target_pipeline_contribution_t* contribution) {
   if (contribution->phase ==
@@ -116,7 +125,24 @@ static iree_status_t loom_metal_contribute_pipeline(
     return loom_pipeline_workgroup_build_pipeline(contribution->builder,
                                                   IREE_SV("metal"));
   }
-  return iree_ok_status();
+  if (contribution->phase !=
+      LOOM_TARGET_PIPELINE_PHASE_TARGET_LOW_PREPARATION) {
+    return iree_ok_status();
+  }
+  // Apple's AIR backend fails on loop-invariant threadgroup addressing that
+  // remains inside a loop also issuing simdgroup matrix operations.
+  loom_named_attr_t family_attr = {0};
+  loom_string_id_t family_value_id = 0;
+  IREE_RETURN_IF_ERROR(loom_module_intern_string(
+      contribution->builder->module, IREE_SV("family"), &family_attr.name_id));
+  IREE_RETURN_IF_ERROR(loom_module_intern_string(
+      contribution->builder->module, IREE_SV("metal"), &family_value_id));
+  family_attr.value = loom_attr_string(family_value_id);
+  loom_op_t* where_op = NULL;
+  return loom_pass_ir_build_where(
+      contribution->builder, LOOM_PASS_WHERE_BUILD_FLAG_HAS_ATTRS,
+      IREE_SV("target"), loom_make_named_attr_slice(&family_attr, 1),
+      loom_metal_build_low_licm, NULL, &where_op);
 }
 
 // Kernels are emitted as single AIR functions: semantic calls are inlined so

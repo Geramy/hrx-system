@@ -1296,7 +1296,9 @@ static inline loom_metal_air_instruction_record_t* loom_metal_air_instruction_at
 // Appends an instruction to |block| with |operands| and, when |result_type|
 // is not void or NONE, a result value. Phis are linked after the block's
 // existing phis; everything else at the end.
-static iree_status_t loom_metal_air_instruction_append(
+// Creates an instruction record owned by |block| without linking it into the
+// block's instruction list.
+static iree_status_t loom_metal_air_instruction_create(
     loom_metal_air_module_t* module, loom_metal_air_block_t block,
     loom_metal_air_opcode_t opcode, loom_metal_air_type_t result_type,
     const uint32_t* operands, iree_host_size_t operand_count,
@@ -1323,7 +1325,48 @@ static iree_status_t loom_metal_air_instruction_append(
   instruction->block = block;
   instruction->operand_offset = operand_offset;
   instruction->operand_count = (uint32_t)operand_count;
+  *out_index = index;
+  if (out_value) {
+    *out_value = result;
+  }
+  return iree_ok_status();
+}
 
+// Links the instruction at |index| into |block| directly after the link
+// |after|, or at the block start when |after| is 0.
+static void loom_metal_air_instruction_link_after(
+    loom_metal_air_module_t* module, loom_metal_air_block_t block,
+    uint32_t index, uint32_t after) {
+  loom_metal_air_block_record_t* record = loom_metal_air_block_at(module, block);
+  loom_metal_air_instruction_record_t* instruction =
+      loom_metal_air_instruction_at(module, index);
+  const uint32_t link = index + 1;
+  if (after) {
+    loom_metal_air_instruction_record_t* anchor =
+        loom_metal_air_instruction_at(module, after - 1);
+    instruction->next = anchor->next;
+    anchor->next = link;
+  } else {
+    instruction->next = record->first_instruction;
+    record->first_instruction = link;
+  }
+  if (record->last_instruction == after) {
+    record->last_instruction = link;
+  }
+}
+
+static iree_status_t loom_metal_air_instruction_append(
+    loom_metal_air_module_t* module, loom_metal_air_block_t block,
+    loom_metal_air_opcode_t opcode, loom_metal_air_type_t result_type,
+    const uint32_t* operands, iree_host_size_t operand_count,
+    uint32_t* out_index, loom_metal_air_value_t* out_value) {
+  uint32_t index = 0;
+  loom_metal_air_value_t result = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_instruction_create(
+      module, block, opcode, result_type, operands, operand_count, &index,
+      &result));
+  loom_metal_air_instruction_record_t* instruction =
+      loom_metal_air_instruction_at(module, index);
   loom_metal_air_block_record_t* record = loom_metal_air_block_at(module, block);
   const uint32_t link = index + 1;
   if (opcode == LOOM_METAL_AIR_OP_PHI) {
@@ -1420,6 +1463,31 @@ iree_status_t loom_metal_air_build_cast(loom_metal_air_module_t* module,
       module, block, LOOM_METAL_AIR_OP_CAST, result_type, &operand, 1, &index,
       out_value));
   loom_metal_air_instruction_at(module, index)->sub = (uint32_t)op;
+  return iree_ok_status();
+}
+
+iree_status_t loom_metal_air_build_cast_after_definition(
+    loom_metal_air_module_t* module, loom_metal_air_block_t entry_block,
+    loom_metal_air_cast_op_t op, loom_metal_air_value_t operand,
+    loom_metal_air_type_t result_type, loom_metal_air_value_t* out_value) {
+  loom_metal_air_block_t block = entry_block;
+  uint32_t after = loom_metal_air_block_at(module, entry_block)->last_phi;
+  const loom_metal_air_value_record_t* value_record =
+      loom_metal_air_value_at(module, operand);
+  if (value_record->kind == LOOM_METAL_AIR_VALUE_INSTRUCTION) {
+    const loom_metal_air_instruction_record_t* definition =
+        loom_metal_air_instruction_at(module, value_record->index);
+    block = definition->block;
+    after = definition->opcode == LOOM_METAL_AIR_OP_PHI
+                ? loom_metal_air_block_at(module, block)->last_phi
+                : value_record->index + 1;
+  }
+  uint32_t index = 0;
+  IREE_RETURN_IF_ERROR(loom_metal_air_instruction_create(
+      module, block, LOOM_METAL_AIR_OP_CAST, result_type, &operand, 1, &index,
+      out_value));
+  loom_metal_air_instruction_at(module, index)->sub = (uint32_t)op;
+  loom_metal_air_instruction_link_after(module, block, index, after);
   return iree_ok_status();
 }
 

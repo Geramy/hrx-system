@@ -592,6 +592,15 @@ iree_status_t loom_metal_air_build_cast(loom_metal_air_module_t* module,
                                         loom_metal_air_type_t result_type,
                                         loom_metal_air_value_t* out_value);
 
+// Conversion of |operand| to |result_type| placed directly after the
+// operand's definition: after its instruction, after the phis of its block
+// for a phi, or after the phis of |entry_block| for any other value. The cast
+// is available wherever the operand is, so one cast serves every use.
+iree_status_t loom_metal_air_build_cast_after_definition(
+    loom_metal_air_module_t* module, loom_metal_air_block_t entry_block,
+    loom_metal_air_cast_op_t op, loom_metal_air_value_t operand,
+    loom_metal_air_type_t result_type, loom_metal_air_value_t* out_value);
+
 // icmp or fcmp, selected by |predicate|; |flags| are fast-math flags for
 // fcmp. The result is i1 or a vector of i1.
 iree_status_t loom_metal_air_build_cmp(loom_metal_air_module_t* module,

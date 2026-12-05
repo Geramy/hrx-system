@@ -103,6 +103,11 @@ typedef enum loom_metal_air_attrs_e {
   LOOM_METAL_AIR_ATTRS_COUNT_,
 } loom_metal_air_attrs_t;
 
+typedef struct loom_metal_air_typed_pointer_entry_t {
+  loom_metal_air_type_t type;
+  loom_metal_air_value_t value;
+} loom_metal_air_typed_pointer_entry_t;
+
 typedef struct loom_metal_air_kernel_state_t {
   loom_module_t* module;
   const loom_op_t* function_op;
@@ -150,6 +155,9 @@ typedef struct loom_metal_air_kernel_state_t {
   loom_metal_air_type_t push_pointer_type;
   // Number of read-only data globals emitted, for unique names.
   uint32_t rodata_global_count;
+  // Most recent typed view of each byte pointer, by AIR value handle.
+  loom_metal_air_typed_pointer_entry_t* typed_pointers;
+  uint32_t typed_pointer_capacity;
 
   loom_metal_air_attribute_list_t attrs[LOOM_METAL_AIR_ATTRS_COUNT_];
 } loom_metal_air_kernel_state_t;
@@ -494,11 +502,12 @@ static void loom_metal_air_prefix(loom_metal_air_kernel_state_t* state,
 //===----------------------------------------------------------------------===//
 
 // Reinterprets the byte pointer |pointer| as a pointer to |element_type| in
-// its address space.
+// its address space. The cast sits at the pointer's definition and is reused
+// by later accesses: Apple's GPU compiler fails on threadgroup accesses inside
+// loops whose typed pointer is recomputed in the loop from an invariant base.
 static iree_status_t loom_metal_air_typed_pointer(
-    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
-    loom_metal_air_value_t pointer, loom_metal_air_type_t element_type,
-    loom_metal_air_value_t* out_pointer) {
+    loom_metal_air_kernel_state_t* state, loom_metal_air_value_t pointer,
+    loom_metal_air_type_t element_type, loom_metal_air_value_t* out_pointer) {
   const loom_metal_air_type_t pointer_type =
       loom_metal_air_value_type(state->air, pointer);
   const uint32_t address_space =
@@ -510,9 +519,33 @@ static iree_status_t loom_metal_air_typed_pointer(
     *out_pointer = pointer;
     return iree_ok_status();
   }
-  return loom_metal_air_build_cast(state->air, block,
-                                   LOOM_METAL_AIR_CAST_BITCAST, pointer,
-                                   typed_pointer_type, out_pointer);
+  if (pointer >= state->typed_pointer_capacity) {
+    uint32_t capacity = state->typed_pointer_capacity
+                            ? state->typed_pointer_capacity * 2
+                            : 1024;
+    while (capacity <= pointer) {
+      capacity *= 2;
+    }
+    loom_metal_air_typed_pointer_entry_t* entries = NULL;
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        state->arena, capacity, sizeof(*entries), (void**)&entries));
+    memset(entries, 0, capacity * sizeof(*entries));
+    if (state->typed_pointer_capacity) {
+      memcpy(entries, state->typed_pointers,
+             state->typed_pointer_capacity * sizeof(*entries));
+    }
+    state->typed_pointers = entries;
+    state->typed_pointer_capacity = capacity;
+  }
+  loom_metal_air_typed_pointer_entry_t* entry = &state->typed_pointers[pointer];
+  if (entry->value == LOOM_METAL_AIR_NONE || entry->type != typed_pointer_type) {
+    entry->type = typed_pointer_type;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast_after_definition(
+        state->air, state->blocks[0], LOOM_METAL_AIR_CAST_BITCAST, pointer,
+        typed_pointer_type, &entry->value));
+  }
+  *out_pointer = entry->value;
+  return iree_ok_status();
 }
 
 static uint32_t loom_metal_air_alignment(loom_attribute_t attribute) {
@@ -540,7 +573,7 @@ static iree_status_t loom_metal_air_load_push(
         state->air, block, /*inbounds=*/true, pointer, &index, 1, &pointer));
   }
   loom_metal_air_value_t typed_pointer = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(state, block, pointer, type,
+  IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(state, pointer, type,
                                                     &typed_pointer));
   return loom_metal_air_build_load(state->air, block, typed_pointer, alignment,
                                    out_value);
@@ -1232,7 +1265,7 @@ static iree_status_t loom_metal_air_emit_load(
   }
   loom_metal_air_value_t pointer = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
-      loom_metal_air_typed_pointer(state, packet->block, packet->operands[0],
+      loom_metal_air_typed_pointer(state, packet->operands[0],
                                    packet->result_type, &pointer));
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_build_load(state->air, packet->block,
@@ -1246,7 +1279,7 @@ static iree_status_t loom_metal_air_emit_store(
   const loom_metal_air_value_t value = packet->operands[1];
   loom_metal_air_value_t pointer = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
-      state, packet->block, packet->operands[0],
+      state, packet->operands[0],
       loom_metal_air_value_type(state->air, value), &pointer));
   return loom_metal_air_build_store(state->air, packet->block, value, pointer,
                                     alignment);
@@ -1278,7 +1311,7 @@ static iree_status_t loom_metal_air_emit_atomic(
   }
   loom_metal_air_value_t args[5];
   IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
-      state, packet->block, packet->operands[0], type, &args[0]));
+      state, packet->operands[0], type, &args[0]));
   args[1] = value;
   IREE_RETURN_IF_ERROR(
       loom_metal_air_const_i32(state, 0, &args[2]));  // relaxed
@@ -1709,7 +1742,7 @@ static iree_status_t loom_metal_air_emit_simdgroup_matrix_load(
       state, packet->result_type, &matrix_type));
   loom_metal_air_value_t args[4];
   IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
-      state, packet->block, packet->operands[0],
+      state, packet->operands[0],
       loom_metal_air_scalar_of(state, packet->result_type), &args[0]));
   IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_geometry(
       state, packet->block, packet->operands[1], transpose, &args[1]));
@@ -1741,7 +1774,7 @@ static iree_status_t loom_metal_air_emit_simdgroup_matrix_store(
   IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_widen(
       state, packet->block, fragment, &args[0]));
   IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
-      state, packet->block, packet->operands[0],
+      state, packet->operands[0],
       loom_metal_air_scalar_of(state, fragment_type), &args[1]));
   IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_geometry(
       state, packet->block, packet->operands[1], transpose, &args[2]));

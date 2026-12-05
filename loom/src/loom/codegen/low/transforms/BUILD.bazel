@@ -107,6 +107,34 @@ loom_cc_library(
 )
 
 loom_cc_library(
+    name = "licm",
+    srcs = ["licm.c"],
+    hdrs = ["licm.h"],
+    deps = [
+        "//loom/src/loom/analysis:availability",
+        "//loom/src/loom/analysis:motion_policy",
+        "//loom/src/loom/codegen/low:descriptors",
+        "//loom/src/loom/codegen/low:function",
+        "//loom/src/loom/codegen/low:representation_binding",
+        "//loom/src/loom/codegen/low:target_binding",
+        "//loom/src/loom/codegen/low/pipeline:pass_environment",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ops:op_defs",
+        "//loom/src/loom/ops/low",
+        "//loom/src/loom/pass:types",
+        "//loom/src/loom/rewrite:rewriter",
+        "//loom/src/loom/target:function_version",
+        "//loom/src/loom/transforms/cleanup:expression_scope",
+        "//loom/src/loom/util:cfg_dominance",
+        "//loom/src/loom/util:cfg_graph",
+        "//loom/src/loom/util:cfg_loop_nest",
+        "//loom/src/loom/util:dominance",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:arena",
+    ],
+)
+
+loom_cc_library(
     name = "operand_forms",
     srcs = ["operand_forms.c"],
     hdrs = ["operand_forms.h"],

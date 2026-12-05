@@ -317,6 +317,7 @@ loom_cc_library(
         "//loom/src/loom/codegen/low/transforms:cfg_tuple_decomposition",
         "//loom/src/loom/codegen/low/transforms:cse",
         "//loom/src/loom/codegen/low/transforms:dce",
+        "//loom/src/loom/codegen/low/transforms:licm",
         "//loom/src/loom/codegen/low/transforms:operand_forms",
         "//loom/src/loom/codegen/low/transforms:verification",
         "//loom/src/loom/codegen/low/transforms/pipeline:source_to_low",

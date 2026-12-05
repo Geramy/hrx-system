@@ -1,0 +1,70 @@
+// Metal runs low-licm while preparing target Low: after unreachable private
+// definitions are pruned, and before Low cleanup and operand-form selection.
+// RUN: with-checks pass-report pipeline=prepared-low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @pipeline_probe(%value: i32) -> (i32) {
+  func.return %value : i32
+}
+
+// ----
+CHECK: *"pass":"symbol-dce"*"pass":"low-licm","kind":"func"*"pass":"low-cse"*"pass":"low-select-operand-forms"*
+
+// ====
+
+// A threadgroup address computed inside a loop moves to the preheader as one
+// chain, including the pointer offset. Its store, the threadgroup load, and
+// the integer division keep their positions; AIR division is not speculatable.
+// RUN: with-low-asm pass low-licm
+
+metal.target<apple9> @target
+
+low.func.def target<metal.air.core>(@target) @threadgroup_address_hoists(%tile: reg<metal.ptr.threadgroup>, %row: reg<metal.value : i32>, %lane: reg<metal.value : i32>, %value: reg<metal.value : vector<8xf16>>, %start: reg<metal.value : index>, %limit: reg<metal.value : index>, %divisor: reg<metal.value : index>) -> (reg<metal.value : index>) asm {
+  low.br ^header(%start: reg<metal.value : index>)
+^header(%index: reg<metal.value : index>):
+  %continue = icmp.slt %index, %limit : reg<metal.value : i1>
+  low.cond_br %continue, ^body, ^exit : reg<metal.value : i1>
+^body:
+  %row_index = sext %row : reg<metal.value : offset>
+  %row_pitch = const 2176 : reg<metal.value : offset>
+  %row_bytes = mul %row_index, %row_pitch : reg<metal.value : offset>
+  %lane_index = sext %lane : reg<metal.value : offset>
+  %lane_shift = const 4 : reg<metal.value : offset>
+  %lane_bytes = shl %lane_index, %lane_shift : reg<metal.value : offset>
+  %byte_offset = add %row_bytes, %lane_bytes : reg<metal.value : offset>
+  %address = ptr.offset.threadgroup %tile, %byte_offset
+  store.threadgroup %address, %value {alignment = 2}
+  %loaded = load.threadgroup %address {alignment = 2} : reg<metal.value : vector<8xf16>>
+  %quotient = udiv %limit, %divisor : reg<metal.value : index>
+  %step = add %index, %quotient : reg<metal.value : index>
+  low.br ^header(%step: reg<metal.value : index>)
+^exit:
+  return %index
+}
+
+// ----
+metal.target<apple9> @target
+
+low.func.def target<metal.air.core>(@target) @threadgroup_address_hoists(%tile: reg<metal.ptr.threadgroup>, %row: reg<metal.value : i32>, %lane: reg<metal.value : i32>, %value: reg<metal.value : vector<8xf16>>, %start: reg<metal.value : index>, %limit: reg<metal.value : index>, %divisor: reg<metal.value : index>) -> (reg<metal.value : index>) asm {
+  %row_index = sext %row : reg<metal.value : offset>
+  %row_pitch = const 2176 : reg<metal.value : offset>
+  %row_bytes = mul %row_index, %row_pitch : reg<metal.value : offset>
+  %lane_index = sext %lane : reg<metal.value : offset>
+  %lane_shift = const 4 : reg<metal.value : offset>
+  %lane_bytes = shl %lane_index, %lane_shift : reg<metal.value : offset>
+  %byte_offset = add %row_bytes, %lane_bytes : reg<metal.value : offset>
+  %address = ptr.offset.threadgroup %tile, %byte_offset
+  low.br ^header(%start: reg<metal.value : index>)
+^header(%index: reg<metal.value : index>):
+  %continue = icmp.slt %index, %limit : reg<metal.value : i1>
+  low.cond_br %continue, ^body, ^exit : reg<metal.value : i1>
+^body:
+  store.threadgroup %address, %value {alignment = 2}
+  %loaded = load.threadgroup %address {alignment = 2} : reg<metal.value : vector<8xf16>>
+  %quotient = udiv %limit, %divisor : reg<metal.value : index>
+  %step = add %index, %quotient : reg<metal.value : index>
+  low.br ^header(%step: reg<metal.value : index>)
+^exit:
+  return %index
+}

@@ -32,6 +32,7 @@ loom_check_test_suite(
         "cse_private_copies.loom-test",
         "cse_state.loom-test",
         "dce.loom-test",
+        "licm.loom-test",
         "operand_forms.loom-test",
         "operand_ties.loom-test",
         "source_to_low_block_order.loom-test",

@@ -1,0 +1,215 @@
+// An invariant address chain hoists into the preheader in source order, even
+// from a block that only some iterations reach. Work consuming the induction
+// variable stays in the loop.
+// RUN: with-low-asm pass low-licm
+
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @invariant_chain_hoists(%base: reg<test.i32>, %row: reg<test.i32>, %stride: reg<test.i32>, %limit: reg<test.i32>, %select: reg<test.i32>) -> (reg<test.i32>) asm {
+  low.br ^header(%base: reg<test.i32>)
+^header(%index: reg<test.i32>):
+  %continue = test.cmp.slt.i32 %index, %limit
+  low.cond_br %continue, ^body, ^exit : reg<test.i32>
+^body:
+  low.cond_br %select, ^rare, ^latch : reg<test.i32>
+^rare:
+  %row_offset = test.total.add.i32 %row, %stride
+  %column_offset = test.total.add.i32 %row_offset, %stride
+  %address = test.total.add.i32 %base, %column_offset
+  %next = test.total.add.i32 %index, %address
+  low.br ^header(%next: reg<test.i32>)
+^latch:
+  %step = test.total.add.i32 %index, %stride
+  low.br ^header(%step: reg<test.i32>)
+^exit:
+  return %index
+}
+
+// ----
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @invariant_chain_hoists(%base: reg<test.i32>, %row: reg<test.i32>, %stride: reg<test.i32>, %limit: reg<test.i32>, %select: reg<test.i32>) -> (reg<test.i32>) asm {
+  %row_offset = test.total.add.i32 %row, %stride
+  %column_offset = test.total.add.i32 %row_offset, %stride
+  %address = test.total.add.i32 %base, %column_offset
+  low.br ^header(%base: reg<test.i32>)
+^header(%index: reg<test.i32>):
+  %continue = test.cmp.slt.i32 %index, %limit
+  low.cond_br %continue, ^body, ^exit : reg<test.i32>
+^body:
+  low.cond_br %select, ^rare, ^latch : reg<test.i32>
+^rare:
+  %next = test.total.add.i32 %index, %address
+  low.br ^header(%next: reg<test.i32>)
+^latch:
+  %step = test.total.add.i32 %index, %stride
+  low.br ^header(%step: reg<test.i32>)
+^exit:
+  return %index
+}
+
+// ====
+
+// Pure work without the descriptor's speculation contract, as for integer
+// division, and memory reads stay in the loop even when every operand is
+// invariant. A speculatable consumer of either result remains loop-varying.
+// RUN: with-low-asm pass low-licm
+
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @partial_and_memory_ops_stay(%source: reg<test.ptr>, %lhs: reg<test.i32>, %rhs: reg<test.i32>, %limit: reg<test.i32>) -> (reg<test.i32>, reg<test.i32 x4>) asm {
+  low.br ^header(%lhs: reg<test.i32>)
+^header(%index: reg<test.i32>):
+  %continue = test.cmp.slt.i32 %index, %limit
+  low.cond_br %continue, ^body, ^exit : reg<test.i32>
+^body:
+  %quotient = test.add.i32 %lhs, %rhs
+  %value = test.load.index.v4i32 %source, %rhs
+  %scaled = test.total.add.i32 %quotient, %rhs
+  %next = test.total.add.i32 %index, %scaled
+  low.br ^header(%next: reg<test.i32>)
+^exit:
+  %last = test.load.index.v4i32 %source, %index
+  return %index, %last
+}
+
+// ----
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @partial_and_memory_ops_stay(%source: reg<test.ptr>, %lhs: reg<test.i32>, %rhs: reg<test.i32>, %limit: reg<test.i32>) -> (reg<test.i32>, reg<test.i32 x4>) asm {
+  low.br ^header(%lhs: reg<test.i32>)
+^header(%index: reg<test.i32>):
+  %continue = test.cmp.slt.i32 %index, %limit
+  low.cond_br %continue, ^body, ^exit : reg<test.i32>
+^body:
+  %quotient = test.add.i32 %lhs, %rhs
+  %value = test.load.index.v4i32 %source, %rhs
+  %scaled = test.total.add.i32 %quotient, %rhs
+  %next = test.total.add.i32 %index, %scaled
+  low.br ^header(%next: reg<test.i32>)
+^exit:
+  %last = test.load.index.v4i32 %source, %index
+  return %index, %last
+}
+
+// ====
+
+// A header entered from two outside blocks has no preheader, and an entry
+// block that also branches elsewhere is not one. Neither loop changes.
+// RUN: with-low-asm pass low-licm
+
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @loops_without_preheader_stay(%start: reg<test.i32>, %row: reg<test.i32>, %stride: reg<test.i32>, %limit: reg<test.i32>, %select: reg<test.i32>) -> (reg<test.i32>) asm {
+  low.cond_br %select, ^left, ^right : reg<test.i32>
+^left:
+  low.br ^first(%start: reg<test.i32>)
+^right:
+  low.br ^first(%row: reg<test.i32>)
+^first(%index: reg<test.i32>):
+  %offset = test.total.add.i32 %row, %stride
+  %next = test.total.add.i32 %index, %offset
+  %continue = test.cmp.slt.i32 %next, %limit
+  low.cond_br %continue, ^first_latch, ^between : reg<test.i32>
+^first_latch:
+  low.br ^first(%next: reg<test.i32>)
+^between:
+  low.cond_br %select, ^second, ^first_exit : reg<test.i32>
+^second:
+  %scale = test.total.add.i32 %stride, %stride
+  %again = test.cmp.slt.i32 %scale, %limit
+  low.cond_br %again, ^second, ^second_exit : reg<test.i32>
+^first_exit:
+  low.br ^exit(%next: reg<test.i32>)
+^second_exit:
+  low.br ^exit(%scale: reg<test.i32>)
+^exit(%result: reg<test.i32>):
+  return %result
+}
+
+// ----
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @loops_without_preheader_stay(%start: reg<test.i32>, %row: reg<test.i32>, %stride: reg<test.i32>, %limit: reg<test.i32>, %select: reg<test.i32>) -> (reg<test.i32>) asm {
+  low.cond_br %select, ^left, ^right : reg<test.i32>
+^left:
+  low.br ^first(%start: reg<test.i32>)
+^right:
+  low.br ^first(%row: reg<test.i32>)
+^first(%index: reg<test.i32>):
+  %offset = test.total.add.i32 %row, %stride
+  %next = test.total.add.i32 %index, %offset
+  %continue = test.cmp.slt.i32 %next, %limit
+  low.cond_br %continue, ^first_latch, ^between : reg<test.i32>
+^first_latch:
+  low.br ^first(%next: reg<test.i32>)
+^between:
+  low.cond_br %select, ^second, ^first_exit : reg<test.i32>
+^second:
+  %scale = test.total.add.i32 %stride, %stride
+  %again = test.cmp.slt.i32 %scale, %limit
+  low.cond_br %again, ^second, ^second_exit : reg<test.i32>
+^first_exit:
+  low.br ^exit(%next: reg<test.i32>)
+^second_exit:
+  low.br ^exit(%scale: reg<test.i32>)
+^exit(%result: reg<test.i32>):
+  return %result
+}
+
+// ====
+
+// Inner loops are processed first. A value invariant in the inner loop but
+// derived from the outer induction variable stops at the inner preheader,
+// while work invariant in both loops continues to the outer preheader.
+// RUN: with-low-asm pass low-licm
+
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @nested_loops_hoist_to_matching_preheader(%start: reg<test.i32>, %stride: reg<test.i32>, %limit: reg<test.i32>) -> (reg<test.i32>) asm {
+  low.br ^outer(%start: reg<test.i32>)
+^outer(%row: reg<test.i32>):
+  %outer_continue = test.cmp.slt.i32 %row, %limit
+  low.cond_br %outer_continue, ^inner_preheader, ^exit : reg<test.i32>
+^inner_preheader:
+  low.br ^inner(%start: reg<test.i32>)
+^inner(%column: reg<test.i32>):
+  %inner_continue = test.cmp.slt.i32 %column, %limit
+  low.cond_br %inner_continue, ^inner_body, ^outer_latch : reg<test.i32>
+^inner_body:
+  %pitch = test.total.add.i32 %stride, %stride
+  %row_base = test.total.add.i32 %row, %pitch
+  %element = test.total.add.i32 %row_base, %column
+  low.br ^inner(%element: reg<test.i32>)
+^outer_latch:
+  %next_row = test.total.add.i32 %row, %stride
+  low.br ^outer(%next_row: reg<test.i32>)
+^exit:
+  return %row
+}
+
+// ----
+test.target<low_core> @test_target
+
+low.func.def target<test.low.core>(@test_target) @nested_loops_hoist_to_matching_preheader(%start: reg<test.i32>, %stride: reg<test.i32>, %limit: reg<test.i32>) -> (reg<test.i32>) asm {
+  %pitch = test.total.add.i32 %stride, %stride
+  low.br ^outer(%start: reg<test.i32>)
+^outer(%row: reg<test.i32>):
+  %outer_continue = test.cmp.slt.i32 %row, %limit
+  low.cond_br %outer_continue, ^inner_preheader, ^exit : reg<test.i32>
+^inner_preheader:
+  %row_base = test.total.add.i32 %row, %pitch
+  low.br ^inner(%start: reg<test.i32>)
+^inner(%column: reg<test.i32>):
+  %inner_continue = test.cmp.slt.i32 %column, %limit
+  low.cond_br %inner_continue, ^inner_body, ^outer_latch : reg<test.i32>
+^inner_body:
+  %element = test.total.add.i32 %row_base, %column
+  low.br ^inner(%element: reg<test.i32>)
+^outer_latch:
+  %next_row = test.total.add.i32 %row, %stride
+  low.br ^outer(%next_row: reg<test.i32>)
+^exit:
+  return %row
+}
+
