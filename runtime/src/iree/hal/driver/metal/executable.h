@@ -23,6 +23,13 @@ extern "C" {
 #define IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY "metal"
 #define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY "air2.8+bda"
 
+// Exact targets: the same metallib form compiled for one Apple GPU family.
+// The device advertises the newest family it runs beside the generic key.
+// Family 10 (M5 class) adds the neural accelerators reached through Metal 4
+// tensor operations, whose helpers need macOS 26.2.
+#define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE9 "air2.8+bda+apple9"
+#define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE10 "air2.8+bda+apple10"
+
 // One compiled export.
 typedef struct iree_hal_metal_pipeline_t {
   // Retained compute pipeline state.

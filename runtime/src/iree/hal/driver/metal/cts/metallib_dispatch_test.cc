@@ -191,6 +191,51 @@ TEST_P(MetalMetallibDispatchTest, HostHeapDirectReferences) {
   ExpectOutput(output_buffer_);
 }
 
+// Apple GPU family 9 and later devices also advertise an exact target naming
+// their newest family; the same metallib loads and runs through it.
+TEST_P(MetalMetallibDispatchTest, ExactFamilyTargetDispatch) {
+  const iree_hal_executable_target_t* exact_target = nullptr;
+  for (iree_string_view_t target_key :
+       {IREE_SV("air2.8+bda+apple10"), IREE_SV("air2.8+bda+apple9")}) {
+    iree_hal_executable_target_selection_t selection = {};
+    selection.family = IREE_SV("metal");
+    selection.target_key = target_key;
+    selection.kind_flags = IREE_HAL_EXECUTABLE_TARGET_KIND_FLAG_EXACT;
+    const iree_hal_executable_target_selection_result_t result =
+        iree_hal_device_spec_select_executable_target(
+            iree_hal_device_spec(device_), &selection);
+    if (result.outcome ==
+        IREE_HAL_EXECUTABLE_TARGET_SELECTION_OUTCOME_SELECTED) {
+      exact_target = result.target;
+      break;
+    }
+  }
+  if (exact_target == nullptr) {
+    GTEST_SKIP() << "device runs no modeled Apple GPU family";
+  }
+  EXPECT_EQ(IREE_HAL_EXECUTABLE_TARGET_KIND_EXACT, exact_target->kind);
+  iree_hal_executable_t* exact_executable = nullptr;
+  IREE_ASSERT_OK(LoadExecutable(iree_hal_queue_family(queue_), exact_target,
+                                IREE_HAL_EXECUTABLE_LOAD_FLAG_NONE,
+                                MetalTestExecutable("copy_i32.metallib"),
+                                &exact_executable));
+  SemaphoreList signal(device_, {0}, {1});
+  iree_status_t status = iree_hal_queue_dispatch(
+      queue_, iree_hal_semaphore_list_empty(), signal, exact_executable,
+      iree_hal_executable_function_from_index(0),
+      iree_hal_make_static_dispatch_config(1, 1, 1),
+      iree_const_byte_span_empty(),
+      DirectBindings(input_buffer_, output_buffer_), /*barriers=*/nullptr,
+      IREE_HAL_DISPATCH_FLAG_NONE);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_semaphore_list_wait(signal, iree_infinite_timeout(),
+                                          IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  iree_hal_executable_release(exact_executable);
+  IREE_ASSERT_OK(status);
+  ExpectOutput(output_buffer_);
+}
+
 TEST_P(MetalMetallibDispatchTest, QueueDispatch) {
   SemaphoreList signal(device_, {0}, {1});
   IREE_ASSERT_OK(iree_hal_queue_dispatch(

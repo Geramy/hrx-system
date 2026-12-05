@@ -105,6 +105,26 @@ static bool iree_hal_metal_device_query_pool_epoch(void* user_data, iree_async_a
          iree_async_frontier_tracker_query_epoch(device->queue.frontier_tracker, axis, epoch);
 }
 
+// Returns the exact executable target key for the newest Apple GPU family
+// |mtl_device| runs, or an empty key when it runs neither modeled family.
+static iree_string_view_t iree_hal_metal_device_exact_target_key(id<MTLDevice> mtl_device) {
+  if (@available(macOS 26.2, *)) {
+    if ([mtl_device supportsFamily:MTLGPUFamilyApple10]) {
+      return IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE10);
+    }
+  }
+  if ([mtl_device supportsFamily:MTLGPUFamilyApple9]) {
+    return IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE9);
+  }
+  return iree_string_view_empty();
+}
+
+static bool iree_hal_metal_executable_target_key_is_supported(iree_string_view_t target_key) {
+  return iree_string_view_equal(target_key, IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY)) ||
+         iree_string_view_equal(target_key, IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE9)) ||
+         iree_string_view_equal(target_key, IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_APPLE10));
+}
+
 static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identifier,
                                                        id<MTLDevice> mtl_device,
                                                        uint32_t gpu_core_count,
@@ -218,6 +238,14 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
       .addressing.minimum_buffer_device_address_alignment = 16,
       .flags = IREE_HAL_DEVICE_DISPATCH_SPEC_FLAG_NONE,
   };
+  const iree_hal_executable_target_t exact_executable_target = {
+      .family = IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY),
+      .target_key = iree_hal_metal_device_exact_target_key(mtl_device),
+      .kind = IREE_HAL_EXECUTABLE_TARGET_KIND_EXACT,
+      .priority = 100,
+      .physical_device_affinity = 1ull,
+      .flags = IREE_HAL_EXECUTABLE_TARGET_FLAG_NONE,
+  };
   iree_hal_executable_target_t executable_target = {
       .family = IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY),
       .target_key = IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY),
@@ -238,6 +266,9 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
   }
   if (iree_status_is_ok(status)) {
     status = iree_hal_device_spec_builder_set_dispatch(&builder, &dispatch);
+  }
+  if (iree_status_is_ok(status) && !iree_string_view_is_empty(exact_executable_target.target_key)) {
+    status = iree_hal_device_spec_builder_add_executable_target(&builder, &exact_executable_target);
   }
   if (iree_status_is_ok(status)) {
     status = iree_hal_device_spec_builder_add_executable_target(&builder, &executable_target);
@@ -503,12 +534,12 @@ static iree_status_t iree_hal_metal_device_load_executable(
     const iree_hal_executable_target_t* target,
     const iree_hal_executable_load_params_t* load_params, iree_hal_executable_t** out_executable) {
   iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
-  if (IREE_UNLIKELY(
-          !iree_string_view_equal(target->family,
-                                  IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY)) ||
-          !iree_string_view_equal(target->target_key,
-                                  IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_KEY)))) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "Metal executable target must be '%s:%s'",
+  if (IREE_UNLIKELY(!iree_string_view_equal(target->family,
+                                            IREE_SV(IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY)) ||
+                    !iree_hal_metal_executable_target_key_is_supported(target->target_key))) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "Metal executable target must be '%s:%s' or an Apple GPU family "
+                            "form of it",
                             IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY,
                             IREE_HAL_METAL_EXECUTABLE_TARGET_KEY);
   }
