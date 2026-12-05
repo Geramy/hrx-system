@@ -215,6 +215,23 @@ loom_cc_library(
 )
 
 loom_cc_library(
+    name = "matrix_fragment_representation",
+    srcs = ["matrix_fragment_representation.c"],
+    hdrs = ["matrix_fragment_representation.h"],
+    visibility = _LOWER_VISIBILITY,
+    deps = [
+        ":lower",
+        ":representation_observer",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ir:facts",
+        "//loom/src/loom/ops/scf",
+        "//loom/src/loom/ops/vector",
+        "//loom/src/loom/util:fact_table",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_library(
     name = "representation_observer",
     srcs = ["representation_observer.c"],
     hdrs = ["representation_observer.h"],

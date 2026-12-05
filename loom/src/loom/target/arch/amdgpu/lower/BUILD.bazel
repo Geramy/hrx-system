@@ -344,6 +344,7 @@ loom_cc_library(
         "//loom/src/loom/codegen/low:representation_plan",
         "//loom/src/loom/codegen/low:source_memory_plan",
         "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/codegen/low/lower:matrix_fragment_representation",
         "//loom/src/loom/codegen/low/lower:representation_observer",
         "//loom/src/loom/error:error_defs",
         "//loom/src/loom/ir",

@@ -8,8 +8,8 @@
 
 #include "iree/base/internal/math.h"
 #include "loom/analysis/contract_vector.h"
+#include "loom/codegen/low/lower/matrix_fragment_representation.h"
 #include "loom/codegen/low/lower/source_call.h"
-#include "loom/ir/float_facts.h"
 #include "loom/ops/index/carrier.h"
 #include "loom/ops/index/ops.h"
 #include "loom/ops/scalar/ops.h"
@@ -33,36 +33,22 @@ static_assert(LOOM_AMDGPU_NARROW_INTEGER_REPRESENTATION_LOW_BITS >
                   LOOM_AMDGPU_ADDRESS_REPRESENTATION_WIDE,
               "AMDGPU representation namespaces must not overlap");
 
-typedef enum loom_amdgpu_matrix_representation_action_e {
-  LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE = 0,
-  LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MEMORY = 1,
-  LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MMA = 2,
-  LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_FRAGMENT = 3,
-  LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_SELECT = 4,
-  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_LOOP = 11,
-  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_CAST = 12,
-  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_ARITHMETIC = 13,
-  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_SHIFT = 14,
-} loom_amdgpu_matrix_representation_action_t;
+// Target boundary actions above the shared matrix fragment actions.
+typedef enum loom_amdgpu_source_representation_action_e {
+  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_LOOP = 12,
+  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_CAST = 13,
+  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_ARITHMETIC = 14,
+  LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_SHIFT = 15,
+} loom_amdgpu_source_representation_action_t;
 static_assert(
-    (uint8_t)LOOM_AMDGPU_SOURCE_INTEGER_REPRESENTATION_ACTION_FLEXIBLE_RESULT >
-        (uint8_t)LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_SELECT,
+    (uint8_t)LOOM_AMDGPU_SOURCE_INTEGER_REPRESENTATION_ACTION_FLEXIBLE_RESULT >=
+        (uint8_t)LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_COUNT_,
     "AMDGPU representation action namespaces must not overlap");
-
-IREE_ATTRIBUTE_NOINLINE static bool
-loom_amdgpu_matrix_representation_accumulator_fact(
-    loom_low_lower_context_t* context, loom_value_id_t value_id,
-    loom_vector_fragment_fact_t* out_fragment) {
-  loom_vector_fragment_fact_initialize(out_fragment);
-  const loom_value_fact_table_t* fact_table =
-      loom_low_lower_context_fact_table(context);
-  return fact_table != NULL &&
-         loom_vector_fragment_fact_query_value_facts(
-             &fact_table->context,
-             loom_value_fact_table_lookup(fact_table, value_id),
-             out_fragment) &&
-         loom_vector_fragment_fact_is_accumulator_like(*out_fragment);
-}
+static_assert(
+    (uint8_t)LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_LOOP >
+        (uint8_t)
+            LOOM_AMDGPU_SOURCE_INTEGER_REPRESENTATION_ACTION_TRANSPORT_PAYLOAD,
+    "AMDGPU representation action namespaces must not overlap");
 
 static bool loom_amdgpu_matrix_representation_matches_fragment(
     const loom_value_fact_table_t* fact_table, loom_type_t payload_type,
@@ -169,17 +155,6 @@ static void loom_amdgpu_matrix_representation_constrain_canonical(
     loom_amdgpu_matrix_representation_record_available(
         context, value_id, fragment,
         contracts->canonical_result_representation_bits, recorder);
-  }
-}
-
-static void loom_amdgpu_matrix_representation_pin_value(
-    loom_low_lower_context_t* context, loom_value_id_t value_id,
-    loom_low_lower_representation_recorder_t* recorder) {
-  loom_vector_fragment_fact_t fragment;
-  if (loom_amdgpu_matrix_representation_accumulator_fact(context, value_id,
-                                                         &fragment)) {
-    loom_amdgpu_matrix_representation_constrain_canonical(context, value_id,
-                                                          fragment, recorder);
   }
 }
 
@@ -342,160 +317,6 @@ static bool loom_amdgpu_address_representation_relation_is_exact(
   return false;
 }
 
-IREE_ATTRIBUTE_NOINLINE static void
-loom_amdgpu_matrix_representation_pin_values(
-    loom_low_lower_context_t* context, const loom_value_id_t* value_ids,
-    iree_host_size_t value_count,
-    loom_low_lower_representation_recorder_t* recorder) {
-  for (iree_host_size_t i = 0; i < value_count; ++i) {
-    loom_amdgpu_matrix_representation_pin_value(context, value_ids[i],
-                                                recorder);
-  }
-}
-
-static bool loom_amdgpu_matrix_representation_is_coordinate_invariant(
-    loom_low_lower_context_t* context, loom_value_id_t value_id) {
-  const loom_value_fact_table_t* fact_table =
-      loom_low_lower_context_fact_table(context);
-  const loom_module_t* module = loom_low_lower_context_module(context);
-  const loom_type_t type = loom_module_value_type(module, value_id);
-  const loom_value_facts_t facts =
-      loom_value_fact_table_lookup(fact_table, value_id);
-  if (loom_type_is_scalar(type)) {
-    return loom_value_facts_is_subgroup_uniform(facts);
-  }
-  loom_value_id_t scalar = LOOM_VALUE_ID_INVALID;
-  if (loom_value_fact_table_query_uniform_element_origin(fact_table, module,
-                                                         value_id, &scalar) &&
-      loom_value_facts_is_subgroup_uniform(
-          loom_value_fact_table_lookup(fact_table, scalar))) {
-    return true;
-  }
-  // Equal abstract element facts alone do not prove equal values. A constant
-  // bit pattern does; a lane-dependent splat does not survive operand exchange.
-  loom_value_facts_t element_facts = loom_value_facts_unknown();
-  uint64_t bits = 0;
-  const loom_scalar_type_t element_type = loom_type_element_type(type);
-  return loom_value_facts_query_all_equal_element(&fact_table->context, facts,
-                                                  &element_facts) &&
-         (loom_value_facts_as_exact_raw_bits(
-              element_facts, loom_scalar_type_bitwidth(element_type), &bits) ||
-          loom_value_facts_as_exact_float_bits(element_type, element_facts,
-                                               &bits));
-}
-
-// Keep conversion shape queries out of the equal-type relation path's frame.
-IREE_ATTRIBUTE_NOINLINE static bool
-loom_amdgpu_matrix_representation_has_numeric_carrier_relation(
-    loom_low_lower_context_t* context, const loom_value_relation_t* relation) {
-  if (relation->kind != LOOM_VALUE_RELATION_ELEMENTWISE) {
-    return false;
-  }
-  const loom_module_t* module = loom_low_lower_context_module(context);
-  const loom_type_t source_type =
-      loom_module_value_type(module, relation->source_value_id);
-  const loom_type_t destination_type =
-      loom_module_value_type(module, relation->destination_value_id);
-  uint64_t source_elements = 0;
-  uint64_t destination_elements = 0;
-  return loom_type_is_vector(source_type) &&
-         loom_type_is_vector(destination_type) &&
-         loom_type_static_element_count(source_type, &source_elements) &&
-         loom_type_static_element_count(destination_type,
-                                        &destination_elements) &&
-         source_elements == destination_elements;
-}
-
-static bool loom_amdgpu_source_representation_relation(
-    void* user_data, loom_low_lower_context_t* context,
-    const loom_op_t* source_op, const loom_value_relation_t* relation,
-    loom_low_lower_representation_recorder_t* recorder) {
-  (void)user_data;
-  // Matrix instructions define their result representation together with the
-  // selected descriptor. Their tied accumulator/result relation is only exact
-  // when the matrix boundary below admits a generated realization.
-  if (source_op->kind == LOOM_OP_VECTOR_MMA &&
-      relation->kind == LOOM_VALUE_RELATION_TIED_RESULT) {
-    return false;
-  }
-  if (iree_any_bit_set(relation->flags, LOOM_VALUE_RELATION_FLAG_TYPE_CHANGE)) {
-    return false;
-  }
-  const loom_module_t* module = loom_low_lower_context_module(context);
-  const loom_type_t source_type =
-      loom_module_value_type(module, relation->source_value_id);
-  const bool equal_types = loom_type_equal(
-      source_type,
-      loom_module_value_type(module, relation->destination_value_id));
-  if (!equal_types &&
-      !loom_amdgpu_matrix_representation_has_numeric_carrier_relation(
-          context, relation)) {
-    return false;
-  }
-  if (loom_amdgpu_type_is_address_scalar(source_type) &&
-      loom_amdgpu_address_representation_relation_is_exact(relation->kind)) {
-    loom_amdgpu_address_representation_constrain_value(
-        context, relation->source_value_id, recorder);
-    loom_amdgpu_address_representation_constrain_value(
-        context, relation->destination_value_id, recorder);
-    return true;
-  }
-  if (loom_amdgpu_type_is_address_scalar(source_type) &&
-      relation->kind == LOOM_VALUE_RELATION_SELECT_PAYLOAD) {
-    // Payloads retain independent representations and are converted by select
-    // lowering, but the result must represent the union of their values.
-    loom_amdgpu_address_representation_constrain_value(
-        context, relation->destination_value_id, recorder);
-    return false;
-  }
-  switch ((loom_value_relation_kind_t)relation->kind) {
-    case LOOM_VALUE_RELATION_FACT_IDENTITY:
-    case LOOM_VALUE_RELATION_VALUE_ALIAS:
-    case LOOM_VALUE_RELATION_SELECT_PAYLOAD:
-      if (loom_amdgpu_source_integer_representation_type_is_narrow(
-              source_type)) {
-        return true;
-      }
-      break;
-    case LOOM_VALUE_RELATION_CFG_ARGUMENT:
-    case LOOM_VALUE_RELATION_LOOP_CARRIED:
-    case LOOM_VALUE_RELATION_LOOP_BYPASS:
-    case LOOM_VALUE_RELATION_REGION_RESULT:
-      // Control-flow transport may temporarily lose fragment facts at raw
-      // carrier values. Equal source types preserve the representation; an
-      // unrelated carrier remains absent from the sparse plan until a matrix
-      // boundary constrains its component.
-      return true;
-    default:
-      break;
-  }
-  loom_vector_fragment_fact_t destination_fragment;
-  if (!loom_amdgpu_matrix_representation_accumulator_fact(
-          context, relation->destination_value_id, &destination_fragment)) {
-    return false;
-  }
-  loom_vector_fragment_fact_t source_fragment;
-  if (loom_amdgpu_matrix_representation_accumulator_fact(
-          context, relation->source_value_id, &source_fragment)) {
-    return loom_vector_fragment_facts_match_accumulator_contract(
-        source_fragment, destination_fragment);
-  }
-  if (relation->kind == LOOM_VALUE_RELATION_ELEMENTWISE ||
-      relation->kind == LOOM_VALUE_RELATION_SELECT_PAYLOAD) {
-    if (equal_types && loom_low_lower_representation_component_is_constrained(
-                           recorder, relation->source_value_id)) {
-      return true;
-    }
-    if (!loom_amdgpu_matrix_representation_is_coordinate_invariant(
-            context, relation->source_value_id)) {
-      loom_amdgpu_matrix_representation_constrain_canonical(
-          context, relation->destination_value_id, destination_fragment,
-          recorder);
-    }
-  }
-  return false;
-}
-
 static void loom_amdgpu_matrix_representation_observe_mma(
     loom_low_lower_context_t* context, const loom_op_t* source_op,
     loom_low_lower_representation_recorder_t* recorder) {
@@ -563,72 +384,78 @@ static void loom_amdgpu_matrix_representation_observe_mma(
   }
 }
 
-static void loom_amdgpu_matrix_representation_observe_fragment(
+static iree_status_t loom_amdgpu_matrix_representation_memory_realizations(
     loom_low_lower_context_t* context, const loom_op_t* source_op,
-    loom_low_lower_representation_recorder_t* recorder) {
-  const loom_value_id_t data = loom_vector_fragment_data(source_op);
-  const loom_value_id_t result = loom_vector_fragment_result(source_op);
-  loom_vector_fragment_fact_t data_fragment;
-  loom_vector_fragment_fact_t result_fragment;
-  if (!loom_amdgpu_matrix_representation_accumulator_fact(context, result,
-                                                          &result_fragment)) {
-    return;
-  }
-  if (loom_amdgpu_matrix_representation_accumulator_fact(context, data,
-                                                         &data_fragment) &&
-      loom_vector_fragment_facts_match_accumulator_contract(data_fragment,
-                                                            result_fragment)) {
-    return;
-  }
-  if (loom_amdgpu_matrix_representation_is_coordinate_invariant(context,
-                                                                data)) {
-    return;
-  }
-  if (loom_low_lower_representation_component_is_constrained(recorder, data)) {
-    // Raw control-flow carriers may lose fragment facts at a meet while still
-    // belonging to a component constrained by matrix operations. Preserve
-    // that established identity through the fragment value alias.
-    loom_low_lower_representation_record_union(recorder, data, result);
-    return;
-  }
-  loom_amdgpu_matrix_representation_pin_value(context, result, recorder);
+    loom_low_representation_candidate_t* candidates,
+    iree_host_size_t candidate_capacity, iree_host_size_t* out_count) {
+  IREE_ASSERT(
+      candidate_capacity >=
+      (iree_host_size_t)LOOM_AMDGPU_MATRIX_RESULT_REPRESENTATION_MAX_ID);
+  return loom_amdgpu_query_accumulator_fragment_memory_coordinates(
+      context, source_op, candidates, out_count);
 }
+static_assert(LOOM_AMDGPU_MATRIX_RESULT_REPRESENTATION_MAX_ID <=
+                  LOOM_LOW_LOWER_MATRIX_FRAGMENT_MEMORY_CANDIDATE_CAPACITY,
+              "shared fragment memory candidates must hold every AMDGPU "
+              "result representation");
 
-static void loom_amdgpu_matrix_representation_observe_memory(
-    loom_low_lower_context_t* context, const loom_op_t* source_op,
+// AMDGPU matrix instructions tie init and result, and every lane observation
+// selects one of the canonical result coordinate maps.
+static const loom_low_lower_matrix_fragment_representation_target_t
+    kAmdgpuMatrixFragmentRepresentationTarget = {
+        .constrain_observable =
+            loom_amdgpu_matrix_representation_constrain_canonical,
+        .observe_mma = loom_amdgpu_matrix_representation_observe_mma,
+        .memory_realizations =
+            loom_amdgpu_matrix_representation_memory_realizations,
+        // AMDGPU observable coordinate maps depend on the fragment tile
+        // shape, which a fact-free payload no longer carries.
+        .capabilities = LOOM_LOW_LOWER_MATRIX_FRAGMENT_CAPABILITY_NONE,
+};
+
+static bool loom_amdgpu_source_representation_relation(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_op, const loom_value_relation_t* relation,
     loom_low_lower_representation_recorder_t* recorder) {
-  const bool is_load = source_op->kind == LOOM_OP_VECTOR_FRAGMENT_LOAD;
-  const loom_value_id_t payload =
-      is_load ? loom_vector_fragment_load_result(source_op)
-              : loom_vector_fragment_store_value(source_op);
-  loom_vector_fragment_fact_t fragment;
-  if (!loom_amdgpu_matrix_representation_accumulator_fact(context, payload,
-                                                          &fragment)) {
-    return;
+  (void)user_data;
+  bool equal_types = false;
+  if (!loom_low_lower_matrix_fragment_relation_admits(context, source_op,
+                                                      relation, &equal_types)) {
+    return false;
   }
-  if (!is_load &&
-      loom_vector_fragment_store_role(source_op) != LOOM_VECTOR_ROLE_RESULT) {
-    loom_amdgpu_matrix_representation_constrain_canonical(context, payload,
-                                                          fragment, recorder);
-    return;
+  const loom_type_t source_type = loom_module_value_type(
+      loom_low_lower_context_module(context), relation->source_value_id);
+  if (loom_amdgpu_type_is_address_scalar(source_type) &&
+      loom_amdgpu_address_representation_relation_is_exact(relation->kind)) {
+    loom_amdgpu_address_representation_constrain_value(
+        context, relation->source_value_id, recorder);
+    loom_amdgpu_address_representation_constrain_value(
+        context, relation->destination_value_id, recorder);
+    return true;
   }
-  loom_low_representation_candidate_t
-      candidates[LOOM_AMDGPU_MATRIX_RESULT_REPRESENTATION_MAX_ID];
-  iree_host_size_t candidate_count = 0;
-  iree_status_t status =
-      loom_amdgpu_query_accumulator_fragment_memory_coordinates(
-          context, source_op, candidates, &candidate_count);
-  if (!iree_status_is_ok(status)) {
-    loom_low_lower_representation_record_failure(recorder, status);
-    return;
+  if (loom_amdgpu_type_is_address_scalar(source_type) &&
+      relation->kind == LOOM_VALUE_RELATION_SELECT_PAYLOAD) {
+    // Payloads retain independent representations and are converted by select
+    // lowering, but the result must represent the union of their values.
+    loom_amdgpu_address_representation_constrain_value(
+        context, relation->destination_value_id, recorder);
+    return false;
   }
-  if (candidate_count != 0) {
-    loom_low_lower_representation_record_candidates(
-        recorder, payload, candidates, candidate_count);
-  } else {
-    loom_amdgpu_matrix_representation_constrain_canonical(context, payload,
-                                                          fragment, recorder);
+  switch ((loom_value_relation_kind_t)relation->kind) {
+    case LOOM_VALUE_RELATION_FACT_IDENTITY:
+    case LOOM_VALUE_RELATION_VALUE_ALIAS:
+    case LOOM_VALUE_RELATION_SELECT_PAYLOAD:
+      if (loom_amdgpu_source_integer_representation_type_is_narrow(
+              source_type)) {
+        return true;
+      }
+      break;
+    default:
+      break;
   }
+  return loom_low_lower_matrix_fragment_relation(
+      &kAmdgpuMatrixFragmentRepresentationTarget, context, relation,
+      equal_types, recorder);
 }
 
 static void loom_amdgpu_source_representation_observe_unclaimed_operand(
@@ -636,13 +463,9 @@ static void loom_amdgpu_source_representation_observe_unclaimed_operand(
     const loom_op_t* source_op, uint16_t source_operand_index,
     loom_low_lower_representation_recorder_t* recorder) {
   (void)user_data;
-  const loom_value_id_t value_id =
-      loom_op_const_operands(source_op)[source_operand_index];
-  const loom_type_t type =
-      loom_module_value_type(loom_low_lower_context_module(context), value_id);
-  if (loom_type_is_vector(type)) {
-    loom_amdgpu_matrix_representation_pin_value(context, value_id, recorder);
-  }
+  loom_low_lower_matrix_fragment_observe_unclaimed_operand(
+      &kAmdgpuMatrixFragmentRepresentationTarget, context, source_op,
+      source_operand_index, recorder);
 }
 
 static void loom_amdgpu_source_representation_observe_boundary(
@@ -660,7 +483,7 @@ static void loom_amdgpu_source_representation_observe_boundary(
         source_op, recorder);
     return;
   }
-  switch ((loom_amdgpu_matrix_representation_action_t)action) {
+  switch ((loom_amdgpu_source_representation_action_t)action) {
     case LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_ADDRESS_ARITHMETIC:
       loom_amdgpu_address_representation_observe_arithmetic(
           context, source_op, source_op->operand_count, recorder);
@@ -680,60 +503,22 @@ static void loom_amdgpu_source_representation_observe_boundary(
       loom_amdgpu_address_representation_observe_loop(context, source_op,
                                                       recorder);
       return;
-    case LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE:
-      if (iree_any_bit_set(
-              flags, LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_OPERANDS)) {
-        loom_amdgpu_matrix_representation_pin_values(
-            context, loom_op_operands(source_op), source_op->operand_count,
-            recorder);
-        for (uint16_t i = 0; i < source_op->operand_count; ++i) {
-          loom_low_lower_representation_claim_operand(recorder, i);
-        }
-      }
-      if (iree_any_bit_set(
-              flags, LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_RESULTS)) {
-        loom_amdgpu_matrix_representation_pin_values(
-            context, loom_op_results(source_op), source_op->result_count,
-            recorder);
-      }
-      return;
-    case LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MEMORY:
-      loom_amdgpu_matrix_representation_observe_memory(context, source_op,
-                                                       recorder);
-      if (source_op->kind == LOOM_OP_VECTOR_FRAGMENT_STORE) {
-        loom_low_lower_representation_claim_operand(recorder, 0);
-      }
-      return;
-    case LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MMA:
-      loom_amdgpu_matrix_representation_observe_mma(context, source_op,
-                                                    recorder);
-      loom_low_lower_representation_claim_operand(recorder, 2);
-      return;
-    case LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_FRAGMENT:
-      loom_amdgpu_matrix_representation_observe_fragment(context, source_op,
-                                                         recorder);
-      return;
-    case LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_SELECT:
-      if (!loom_type_is_vector(
-              loom_module_value_type(loom_low_lower_context_module(context),
-                                     loom_op_const_results(source_op)[0]))) {
-        loom_amdgpu_address_representation_observe_arithmetic(
-            context, source_op, source_op->operand_count, recorder);
-        return;
-      }
-      // Both select forms have condition/payload/payload operands. A splatted
-      // vector predicate canonicalizes to whole-value scf.select, but a
-      // lane-varying scalar condition still fixes physical lane ownership.
-      if (!loom_amdgpu_matrix_representation_is_coordinate_invariant(
-              context, loom_op_const_operands(source_op)[0])) {
-        loom_amdgpu_matrix_representation_pin_values(
-            context, loom_op_const_operands(source_op) + 1, 2, recorder);
-        loom_amdgpu_matrix_representation_pin_values(
-            context, loom_op_const_results(source_op), 1, recorder);
-      }
-      return;
+    default:
+      break;
   }
-  IREE_ASSERT_UNREACHABLE("unknown AMDGPU matrix representation action");
+  if (action == LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_SELECT &&
+      !loom_type_is_vector(
+          loom_module_value_type(loom_low_lower_context_module(context),
+                                 loom_op_const_results(source_op)[0]))) {
+    loom_amdgpu_address_representation_observe_arithmetic(
+        context, source_op, source_op->operand_count, recorder);
+    return;
+  }
+  IREE_ASSERT(action < LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_COUNT_,
+              "unknown AMDGPU representation action");
+  loom_low_lower_matrix_fragment_observe_boundary(
+      &kAmdgpuMatrixFragmentRepresentationTarget, action, flags, context,
+      source_op, recorder);
 }
 
 static void loom_amdgpu_source_representation_observe_callable_boundary(
@@ -744,53 +529,31 @@ static void loom_amdgpu_source_representation_observe_callable_boundary(
   (void)user_data;
   loom_amdgpu_source_integer_representation_observe_callable_boundary(
       kind, context, source_op, recorder);
-  const loom_module_t* module = loom_low_lower_context_module(context);
-  switch (kind) {
-    case LOOM_LOW_LOWER_REPRESENTATION_CALLABLE_DEFINITION: {
-      const loom_func_like_t function =
-          loom_func_like_const_cast(module, source_op);
-      uint16_t argument_count = 0;
-      const loom_value_id_t* argument_ids =
-          loom_func_like_arg_ids(function, &argument_count);
-      loom_amdgpu_matrix_representation_pin_values(context, argument_ids,
-                                                   argument_count, recorder);
-      return;
-    }
-    case LOOM_LOW_LOWER_REPRESENTATION_CALLABLE_CALL: {
-      const loom_call_like_t call =
-          loom_call_like_const_cast(module, source_op);
-      const loom_value_slice_t operands = loom_call_like_operands(call);
-      const loom_value_slice_t results = loom_call_like_results(call);
-      loom_amdgpu_matrix_representation_pin_values(context, operands.values,
-                                                   operands.count, recorder);
-      loom_amdgpu_matrix_representation_pin_values(context, results.values,
-                                                   results.count, recorder);
-      const loom_low_lower_call_interface_t* interface =
-          loom_call_like_is_direct_semantic(call)
-              ? loom_low_lower_source_call_interface(context, call)
-              : NULL;
-      if (interface) {
-        for (uint16_t i = 0; i < results.count; ++i) {
-          if (loom_type_equal(loom_module_value_type(module, results.values[i]),
-                              loom_type_scalar(LOOM_SCALAR_TYPE_INDEX)) &&
-              loom_low_register_type_unit_count(interface->result_types[i]) ==
-                  2) {
-            const loom_low_representation_candidate_t candidate = {
-                .representation = LOOM_AMDGPU_ADDRESS_REPRESENTATION_WIDE};
-            loom_low_lower_representation_record_candidates(
-                recorder, results.values[i], &candidate, 1);
-          }
-        }
-      }
-      return;
-    }
-    case LOOM_LOW_LOWER_REPRESENTATION_CALLABLE_EXIT:
-      loom_amdgpu_matrix_representation_pin_values(
-          context, loom_op_const_operands(source_op), source_op->operand_count,
-          recorder);
-      return;
+  loom_low_lower_matrix_fragment_observe_callable_boundary(
+      &kAmdgpuMatrixFragmentRepresentationTarget, kind, context, source_op,
+      recorder);
+  if (kind != LOOM_LOW_LOWER_REPRESENTATION_CALLABLE_CALL) {
+    return;
   }
-  IREE_ASSERT_UNREACHABLE("unknown callable representation boundary kind");
+  const loom_module_t* module = loom_low_lower_context_module(context);
+  const loom_call_like_t call = loom_call_like_const_cast(module, source_op);
+  const loom_value_slice_t results = loom_call_like_results(call);
+  const loom_low_lower_call_interface_t* interface =
+      loom_call_like_is_direct_semantic(call)
+          ? loom_low_lower_source_call_interface(context, call)
+          : NULL;
+  if (interface) {
+    for (uint16_t i = 0; i < results.count; ++i) {
+      if (loom_type_equal(loom_module_value_type(module, results.values[i]),
+                          loom_type_scalar(LOOM_SCALAR_TYPE_INDEX)) &&
+          loom_low_register_type_unit_count(interface->result_types[i]) == 2) {
+        const loom_low_representation_candidate_t candidate = {
+            .representation = LOOM_AMDGPU_ADDRESS_REPRESENTATION_WIDE};
+        loom_low_lower_representation_record_candidates(
+            recorder, results.values[i], &candidate, 1);
+      }
+    }
+  }
 }
 
 static const loom_low_lower_representation_boundary_t
@@ -824,7 +587,7 @@ static const loom_low_lower_representation_boundary_t
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_RESULTS},
         {LOOM_OP_SCF_FOR, LOOM_AMDGPU_SOURCE_REPRESENTATION_ACTION_LOOP,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
-        {LOOM_OP_SCF_SELECT, LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_SELECT,
+        {LOOM_OP_SCF_SELECT, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_SELECT,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
         {LOOM_OP_VIEW_LOAD,
          LOOM_AMDGPU_SOURCE_INTEGER_REPRESENTATION_ACTION_FLEXIBLE_RESULT,
@@ -839,38 +602,33 @@ static const loom_low_lower_representation_boundary_t
          LOOM_AMDGPU_SOURCE_INTEGER_REPRESENTATION_ACTION_FLEXIBLE_RESULT,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_RESULTS},
         {LOOM_OP_VECTOR_FRAGMENT_LOAD,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MEMORY,
+         LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_MEMORY,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
         {LOOM_OP_VECTOR_FRAGMENT_STORE,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MEMORY,
+         LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_MEMORY,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
-        {LOOM_OP_VECTOR_SELECT, LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_SELECT,
+        {LOOM_OP_VECTOR_SELECT, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_SELECT,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
-        {LOOM_OP_VECTOR_EXTSI,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+        {LOOM_OP_VECTOR_EXTSI, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_ALL},
-        {LOOM_OP_VECTOR_EXTUI,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+        {LOOM_OP_VECTOR_EXTUI, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_ALL},
-        {LOOM_OP_VECTOR_TRUNCI,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+        {LOOM_OP_VECTOR_TRUNCI, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_ALL},
-        {LOOM_OP_VECTOR_FPTOSI,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+        {LOOM_OP_VECTOR_FPTOSI, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_ALL},
-        {LOOM_OP_VECTOR_FPTOUI,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+        {LOOM_OP_VECTOR_FPTOUI, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_ALL},
         {LOOM_OP_VECTOR_BITCAST,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+         LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_ALL},
-        {LOOM_OP_VECTOR_MMA, LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_MMA,
+        {LOOM_OP_VECTOR_MMA, LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_MMA,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
         {LOOM_OP_VECTOR_FRAGMENT,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_FRAGMENT,
+         LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_FRAGMENT,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_NONE},
         {LOOM_OP_VECTOR_FRAGMENT_REPACK,
-         LOOM_AMDGPU_MATRIX_REPRESENTATION_ACTION_PIN_VALUE,
+         LOOM_LOW_LOWER_MATRIX_FRAGMENT_ACTION_PIN_VALUE,
          LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_OPERANDS |
              LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_RESULTS},
         {LOOM_OP_INDEX_CAST,
