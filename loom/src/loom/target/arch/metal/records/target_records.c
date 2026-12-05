@@ -56,6 +56,7 @@ static const loom_target_snapshot_t kMetalApple10Snapshot = {
     .max_flat_workgroup_size = 1024,
     .max_workgroup_storage_bytes = 65536,
     .subgroup_size = 32,
+    .max_workgroup_count = {.x = UINT32_MAX, .y = UINT16_MAX, .z = UINT16_MAX},
     .memory_spaces =
         {
             .generic = LOOM_METAL_ADDRESS_SPACE_DEVICE,
