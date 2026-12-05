@@ -11,6 +11,7 @@
 #include "loom/codegen/low/diagnostics.h"
 #include "loom/codegen/low/lower/control_carriers.h"
 #include "loom/codegen/low/lower/realization.h"
+#include "loom/codegen/low/lower/source_call.h"
 #include "loom/codegen/low/source_memory_plan.h"
 #include "loom/error/error_catalog.h"
 #include "loom/ir/context.h"
@@ -423,6 +424,12 @@ const loom_low_descriptor_set_t* loom_low_lower_context_descriptor_set(
 const loom_low_schedule_model_t* loom_low_lower_context_schedule_model(
     const loom_low_lower_context_t* context) {
   return context->schedule_model;
+}
+
+const loom_low_lower_call_interface_t* loom_low_lower_context_call_interface(
+    const loom_low_lower_context_t* context, const loom_op_t* source_op) {
+  return loom_low_lower_source_call_interface(
+      context, loom_call_like_const_cast(context->module, source_op));
 }
 
 const loom_value_fact_table_t* loom_low_lower_context_fact_table(

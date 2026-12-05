@@ -522,9 +522,22 @@ static void loom_metal_index_observe_callable(
   }
   loom_metal_index_constrain_all(context, loom_op_const_operands(source_op),
                                  source_op->operand_count, recorder);
-  if (kind == LOOM_LOW_LOWER_REPRESENTATION_CALLABLE_CALL) {
-    loom_metal_index_constrain_all(context, loom_op_const_results(source_op),
-                                   source_op->result_count, recorder);
+  if (kind != LOOM_LOW_LOWER_REPRESENTATION_CALLABLE_CALL) {
+    return;
+  }
+  // A retained call returns the callee's planned carriers: a wide result
+  // stays wide in the caller even when its facts cannot tell.
+  const loom_low_lower_call_interface_t* interface =
+      loom_low_lower_context_call_interface(context, source_op);
+  const loom_value_id_t* results = loom_op_const_results(source_op);
+  for (uint16_t i = 0; i < source_op->result_count; ++i) {
+    if (interface != NULL && i < interface->result_count &&
+        loom_metal_index_is_index(module, results[i]) &&
+        loom_metal_index_carrier_bitwidth(interface->result_types[i]) == 64) {
+      loom_metal_index_require_wide(results[i], recorder);
+    } else {
+      loom_metal_index_constrain(context, results[i], recorder);
+    }
   }
 }
 

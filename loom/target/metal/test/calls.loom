@@ -1,0 +1,161 @@
+// Callees marked noinline stay AIR functions that the kernel calls. Each lane
+// passes scalar, i1, vector, native and wide index, and buffer arguments, and
+// receives single, multiple and absent results.
+
+func.def noinline @mix(%value: i32, %lane: i32) -> (i32) {
+  %c3 = scalar.constant 3 : i32
+  %scaled = scalar.muli %value, %c3 : i32
+  %mixed = scalar.addi %scaled, %lane : i32
+  func.return %mixed : i32
+}
+
+func.def noinline @is_odd(%value: i32) -> (i1) {
+  %c1 = scalar.constant 1 : i32
+  %c0 = scalar.constant 0 : i32
+  %low = scalar.andi %value, %c1 : i32
+  %odd = scalar.cmpi ne, %low, %c0 : i32
+  func.return %odd : i1
+}
+
+func.def noinline @pick(%condition: i1, %when_true: i32, %when_false: i32) -> (i32) {
+  %picked = scf.select %condition, %when_true, %when_false : i32
+  func.return %picked : i32
+}
+
+func.def noinline @scale_and_shift(%value: vector<4xf32>, %factor: f32) -> (vector<4xf32>, vector<4xf32>) {
+  %factors = vector.splat %factor : vector<4xf32>
+  %product = vector.mulf %value, %factors : vector<4xf32>
+  %sum = vector.addf %value, %factors : vector<4xf32>
+  func.return %product, %sum : vector<4xf32>, vector<4xf32>
+}
+
+func.def noinline @wide_step(%position: index) -> (index) {
+  %stride = index.constant 4294967297 : index
+  %bias = index.constant 7 : index
+  %scaled = index.mul %position, %stride : index
+  %stepped = index.add %scaled, %bias : index
+  func.return %stepped : index
+}
+
+func.def noinline @lane_slot(%group: index) -> (index) {
+  %lane = kernel.workitem.id<x> : index
+  %width = index.constant 32 : index
+  %base = index.mul %group, %width : index
+  %slot = index.add %base, %lane : index
+  func.return %slot : index
+}
+
+func.def noinline @load_word(%input: buffer, %slot: index) -> (i32) {
+  %origin = index.constant 0 : offset
+  %words = buffer.view %input[%origin] : buffer -> view<32xi32>
+  %value = view.load %words[%slot] : view<32xi32> -> i32
+  func.return %value : i32
+}
+
+func.def noinline @store_word(%output: buffer, %slot: index, %value: i32) {
+  %origin = index.constant 0 : offset
+  %words = buffer.view %output[%origin] : buffer -> view<64xi32>
+  view.store %value, %words[%slot] : i32, view<64xi32>
+  func.return
+}
+
+kernel.def @call_lanes() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%words_in: buffer, %floats_in: buffer, %words_out: buffer, %floats_out: buffer, %wide_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %lane_word = index.cast %lane : index to i32
+  %value = func.call @load_word(%words_in, %lane) : (buffer, index) -> (i32)
+  %mixed = func.call @mix(%value, %lane_word) : (i32, i32) -> (i32)
+  %odd = func.call @is_odd(%mixed) : (i32) -> (i1)
+  %picked = func.call @pick(%odd, %mixed, %value) : (i1, i32, i32) -> (i32)
+  func.call @store_word(%words_out, %lane, %picked) : (buffer, index, i32)
+  %c0 = index.constant 0 : index
+  %slot = func.call @lane_slot(%c0) : (index) -> (index)
+  %slot_word = index.cast %slot : index to i32
+  %c32 = index.constant 32 : index
+  %slot_position = index.add %lane, %c32 : index
+  func.call @store_word(%words_out, %slot_position, %slot_word) : (buffer, index, i32)
+
+  %floats = buffer.view %floats_in[%origin] : buffer -> view<128xf32>
+  %results = buffer.view %floats_out[%origin] : buffer -> view<256xf32>
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %input_position = index.mul %lane, %c4 : index
+  %input = vector.load %floats[%input_position] : view<128xf32> -> vector<4xf32>
+  %factor = scalar.constant 2.5 : f32
+  %product, %sum = func.call @scale_and_shift(%input, %factor) : (vector<4xf32>, f32) -> (vector<4xf32>, vector<4xf32>)
+  %product_position = index.mul %lane, %c8 : index
+  %sum_position = index.add %product_position, %c4 : index
+  vector.store %product, %results[%product_position] : vector<4xf32>, view<256xf32>
+  vector.store %sum, %results[%sum_position] : vector<4xf32>, view<256xf32>
+
+  %wide = func.call @wide_step(%lane) : (index) -> (index)
+  %wide_word = index.cast %wide : index to i64
+  %wides = buffer.view %wide_out[%origin] : buffer -> view<32xi64>
+  view.store %wide_word, %wides[%lane] : i64, view<32xi64>
+  kernel.return
+}
+
+func.def @call_lanes_oracle(%words_in: buffer, %floats_in: buffer, %words_out: buffer, %floats_out: buffer, %wide_out: buffer) {
+  %origin = index.constant 0 : offset
+  %words = buffer.view %words_in[%origin] : buffer -> view<32xi32>
+  %word_results = buffer.view %words_out[%origin] : buffer -> view<64xi32>
+  %floats = buffer.view %floats_in[%origin] : buffer -> view<32x4xf32>
+  %float_results = buffer.view %floats_out[%origin] : buffer -> view<32x8xf32>
+  %wides = buffer.view %wide_out[%origin] : buffer -> view<32xi64>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %three = scalar.constant 3 : i32
+  %one = scalar.constant 1 : i32
+  %zero = scalar.constant 0 : i32
+  %factor = scalar.constant 2.5 : f32
+  %stride = scalar.constant 4294967297 : i64
+  %bias = scalar.constant 7 : i64
+  scf.for %lane = [%c0 to %c32 step %c1] {
+    %lane_word = index.cast %lane : index to i32
+    %value = view.load %words[%lane] : view<32xi32> -> i32
+    %scaled = scalar.muli %value, %three : i32
+    %mixed = scalar.addi %scaled, %lane_word : i32
+    %low = scalar.andi %mixed, %one : i32
+    %odd = scalar.cmpi ne, %low, %zero : i32
+    %picked = scf.select %odd, %mixed, %value : i32
+    view.store %picked, %word_results[%lane] : i32, view<64xi32>
+    %slot_position = index.add %lane, %c32 : index
+    view.store %lane_word, %word_results[%slot_position] : i32, view<64xi32>
+    scf.for %element = [%c0 to %c4 step %c1] {
+      %input = view.load %floats[%lane, %element] : view<32x4xf32> -> f32
+      %product = scalar.mulf %input, %factor : f32
+      %sum = scalar.addf %input, %factor : f32
+      %sum_element = index.add %element, %c4 : index
+      view.store %product, %float_results[%lane, %element] : f32, view<32x8xf32>
+      view.store %sum, %float_results[%lane, %sum_element] : f32, view<32x8xf32>
+    }
+    %lane_wide = index.cast %lane : index to i64
+    %wide_scaled = scalar.muli %lane_wide, %stride : i64
+    %wide = scalar.addi %wide_scaled, %bias : i64
+    view.store %wide, %wides[%lane] : i64, view<32xi64>
+  }
+  func.return
+}
+
+check.scenario @call_lane_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %words_in = check.generate.iota offset(-11) step(5) : tensor<32xi32>
+    %floats_in = check.generate.iota offset(-7.5) step(0.25) : tensor<128xf32>
+    %words_out = check.generate.fill value(0) : tensor<64xi32>
+    %floats_out = check.generate.fill value(0.0) : tensor<256xf32>
+    %wide_out = check.generate.fill value(0) : tensor<32xi64>
+    check.compare<@call_lanes, @call_lanes_oracle>(%words_in, %floats_in, %words_out, %floats_out, %wide_out) : (tensor<32xi32>, tensor<128xf32>, tensor<64xi32>, tensor<256xf32>, tensor<32xi64>) -> () {
+      check.expect.bitwise actual(%words_out) expected(%words_out) : tensor<64xi32>
+      check.expect.bitwise actual(%floats_out) expected(%floats_out) : tensor<256xf32>
+      check.expect.bitwise actual(%wide_out) expected(%wide_out) : tensor<32xi64>
+    }
+  }
+  check.return
+}

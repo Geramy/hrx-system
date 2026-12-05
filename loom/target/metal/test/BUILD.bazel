@@ -131,3 +131,10 @@ loom_test(
     benchmark_smoke = False,
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
+
+loom_test(
+    name = "calls_tests",
+    srcs = ["calls.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)

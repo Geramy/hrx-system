@@ -1501,6 +1501,12 @@ const loom_low_descriptor_set_t* loom_low_lower_context_descriptor_set(
 const loom_low_schedule_model_t* loom_low_lower_context_schedule_model(
     const loom_low_lower_context_t* context);
 
+// Returns the planned receiving interface of the module-local callee of the
+// direct call |source_op|, or NULL when the callee has none. Call results take
+// the interface's result types, so representation observers record them.
+const loom_low_lower_call_interface_t* loom_low_lower_context_call_interface(
+    const loom_low_lower_context_t* context, const loom_op_t* source_op);
+
 // Returns source value facts computed before planning, or NULL when planning
 // a bodyless declaration. Valid only during planning callbacks; emission
 // consumes retained decisions instead.

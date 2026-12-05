@@ -7,6 +7,7 @@
 #include "loom/target/arch/metal/provider.h"
 
 #include "loom/ir/module.h"
+#include "loom/ops/callable_effects.h"
 #include "loom/ops/vector/ops.h"
 #include "loom/pass/builder.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
@@ -18,6 +19,7 @@
 #include "loom/target/arch/metal/ops/ops.h"
 #include "loom/target/arch/metal/ops/registry.h"
 #include "loom/target/arch/metal/records/target_records.h"
+#include "loom/target/registers.h"
 #include "loom/transforms/kernel/target_legalization.h"
 #include "loom/transforms/pipeline/workgroup.h"
 #include "loom/transforms/vector/packet_legalization.h"
@@ -146,21 +148,90 @@ static iree_status_t loom_metal_contribute_pipeline(
       loom_metal_build_low_licm, NULL, &where_op);
 }
 
-// Kernels are emitted as single AIR functions: semantic calls are inlined so
-// every value keeps a direct SSA definition in the kernel body.
+// Returns true when |type| is a Low register an AIR function can take as a
+// parameter or return: a pointer register, or a value register with a scalar
+// or rank-1 vector value type.
+static bool loom_metal_call_register_is_representable(loom_type_t type) {
+  if (!loom_type_is_register(type)) {
+    return false;
+  }
+  switch (loom_low_register_type_class_id(type)) {
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_DEVICE:
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP:
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD:
+      return true;
+    case METAL_AIR_CORE_REG_CLASS_ID_VALUE: {
+      if (!loom_type_register_has_value_type(type)) {
+        return false;
+      }
+      const loom_type_t value_type = *loom_type_register_value_type(type);
+      return loom_type_is_scalar(value_type) ||
+             (loom_type_is_vector(value_type) &&
+              loom_type_rank(value_type) == 1);
+    }
+    default:
+      return false;
+  }
+}
+
+// A retained call is a real AIR call to a non-kernel AIR function. Loom's Low
+// lowering and AIR emission plan one function at a time, so calls stay
+// inlined by default and only an authored noinline boundary is preserved.
+// Retained callees are leaves without entry resources or workgroup storage:
+// bindings, thread-position builtins and threadgroup memory belong to the
+// kernel, which passes what a callee uses as arguments.
 static loom_target_call_policy_t loom_metal_select_call_policy(
     const loom_resolved_target_t* resolved_target, const loom_module_t* module,
     loom_call_like_kind_t kind, loom_call_like_t call,
     loom_func_like_t callee) {
   (void)resolved_target;
-  (void)module;
-  (void)call;
-  (void)callee;
-  if (kind != LOOM_CALL_LIKE_KIND_SEMANTIC) {
-    return LOOM_TARGET_CALL_POLICY_NO_RESOURCES |
-           LOOM_TARGET_CALL_POLICY_NO_STORAGE;
+  if (kind != LOOM_CALL_LIKE_KIND_SEMANTIC &&
+      kind != LOOM_CALL_LIKE_KIND_LOW_INTERNAL) {
+    return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
   }
-  return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
+  if (!loom_func_like_body(callee)) {
+    return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
+  }
+  if (kind == LOOM_CALL_LIKE_KIND_SEMANTIC) {
+    if (loom_func_like_inline_policy(callee) != LOOM_INLINE_POLICY_NOINLINE &&
+        loom_call_like_inline_policy(call) != LOOM_INLINE_POLICY_NOINLINE) {
+      return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
+    }
+    if (loom_callable_effects_may_create_resources(callee)) {
+      // A reference created by the callee would outlive its frame; borrowed
+      // references, including caller-owned storage, cross the boundary.
+      const loom_value_id_t* results = loom_op_const_results(callee.op);
+      for (uint16_t i = 0; i < callee.op->result_count; ++i) {
+        const loom_type_t result_type =
+            loom_module_value_type(module, results[i]);
+        if (loom_type_is_buffer(result_type) ||
+            loom_type_is_view(result_type)) {
+          return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
+        }
+      }
+    }
+    return LOOM_TARGET_CALL_POLICY_REQUIRE_LEAF;
+  }
+
+  uint16_t argument_count = 0;
+  const loom_value_id_t* argument_ids =
+      loom_func_like_arg_ids(callee, &argument_count);
+  for (uint16_t i = 0; i < argument_count; ++i) {
+    if (!loom_metal_call_register_is_representable(
+            loom_module_value_type(module, argument_ids[i]))) {
+      return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
+    }
+  }
+  const loom_value_id_t* result_ids = loom_op_const_results(callee.op);
+  for (uint16_t i = 0; i < callee.op->result_count; ++i) {
+    if (!loom_metal_call_register_is_representable(
+            loom_module_value_type(module, result_ids[i]))) {
+      return LOOM_TARGET_CALL_POLICY_REQUIRE_INLINE;
+    }
+  }
+  return LOOM_TARGET_CALL_POLICY_REQUIRE_LEAF |
+         LOOM_TARGET_CALL_POLICY_NO_RESOURCES |
+         LOOM_TARGET_CALL_POLICY_NO_WORKGROUP_STORAGE;
 }
 
 // AIR has no lane-permutation descriptor. Slices, concats and permutations
@@ -327,6 +398,11 @@ const loom_target_provider_t loom_metal_target_provider = {
     .select_profile = loom_metal_select_profile,
     .materialize_definition = loom_metal_materialize_definition,
     .select_call_policy = loom_metal_select_call_policy,
+    // AIR has no view type: a view crossing a call, branch or loop boundary
+    // travels as its root pointer and byte offset.
+    .view_boundary_carrier = LOOM_TARGET_VIEW_BOUNDARY_CARRIER_BUFFER_OFFSET,
+    .import_view_boundary_carrier =
+        LOOM_TARGET_VIEW_BOUNDARY_CARRIER_BUFFER_OFFSET,
     .register_context = loom_metal_ops_register_dialect,
     .initialize_low_descriptor_registry =
         loom_metal_low_descriptor_registry_initialize,
