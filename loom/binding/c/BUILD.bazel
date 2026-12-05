@@ -109,7 +109,6 @@ LOOMC_TARGET_SPIRV_VULKAN_PUBLIC_HDRS = [
 
 LOOMC_TARGET_SPIRV_IREE_HAL_PUBLIC_HDRS = [
     "include/loomc/target/spirv/iree_hal.h",
-    "include/loomc/target/spirv/metal_iree_hal.h",
 ]
 
 LOOMC_TARGET_IREE_HAL_PUBLIC_HDRS = [
