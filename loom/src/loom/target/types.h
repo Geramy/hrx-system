@@ -44,8 +44,6 @@ typedef enum loom_target_artifact_format_e {
   LOOM_TARGET_ARTIFACT_FORMAT_SPIRV_BINARY = 4,
   LOOM_TARGET_ARTIFACT_FORMAT_WASM_BINARY = 6,
   LOOM_TARGET_ARTIFACT_FORMAT_VM_BINARY = 9,
-  // Metal Shading Language source text compiled by the Metal driver at load.
-  LOOM_TARGET_ARTIFACT_FORMAT_METAL_SOURCE = 10,
   // Apple Metal library (MTLB container of AIR bitcode modules).
   LOOM_TARGET_ARTIFACT_FORMAT_METALLIB = 11,
 } loom_target_artifact_format_e;
@@ -104,8 +102,6 @@ static inline iree_string_view_t loom_target_artifact_format_name(
       return IREE_SV("wasm_binary");
     case LOOM_TARGET_ARTIFACT_FORMAT_VM_BINARY:
       return IREE_SV("vm_binary");
-    case LOOM_TARGET_ARTIFACT_FORMAT_METAL_SOURCE:
-      return IREE_SV("metal_source");
     case LOOM_TARGET_ARTIFACT_FORMAT_METALLIB:
       return IREE_SV("metallib");
     case LOOM_TARGET_ARTIFACT_FORMAT_UNKNOWN:
