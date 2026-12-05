@@ -59,6 +59,29 @@ bool loom_low_lower_matrix_fragment_is_coordinate_invariant(
                                                &bits));
 }
 
+bool loom_low_lower_matrix_fragment_is_lane_uniform(
+    loom_low_lower_context_t* context, loom_value_id_t value_id) {
+  const loom_value_fact_table_t* fact_table =
+      loom_low_lower_context_fact_table(context);
+  if (fact_table == NULL) {
+    return false;
+  }
+  if (loom_value_facts_is_subgroup_uniform(
+          loom_value_fact_table_lookup(fact_table, value_id))) {
+    return true;
+  }
+  const loom_value_t* value =
+      loom_module_value(loom_low_lower_context_module(context), value_id);
+  if (loom_value_is_block_arg(value)) {
+    return false;
+  }
+  const loom_op_t* definition = loom_value_def_op(value);
+  return definition && loom_vector_fragment_isa(definition) &&
+         loom_vector_fragment_params(definition).count == 0 &&
+         loom_value_facts_is_subgroup_uniform(loom_value_fact_table_lookup(
+             fact_table, loom_vector_fragment_data(definition)));
+}
+
 bool loom_low_lower_matrix_fragment_executes_uniformly(
     loom_low_lower_context_t* context, const loom_op_t* op) {
   const loom_value_fact_cfg_region_t* cfg = loom_low_lower_context_cfg(context);

@@ -114,6 +114,13 @@ bool loom_low_lower_matrix_fragment_accumulator_fact(
 bool loom_low_lower_matrix_fragment_is_coordinate_invariant(
     loom_low_lower_context_t* context, loom_value_id_t value_id);
 
+// Returns whether every lane holds the same |value_id|, looking through a
+// vector.fragment wrapper without parameters to its data. Its elements may
+// differ; a fragment of it has equal rows in every half-wave, so a layout
+// change moves values only within each lane.
+bool loom_low_lower_matrix_fragment_is_lane_uniform(
+    loom_low_lower_context_t* context, loom_value_id_t value_id);
+
 // Returns whether |op| executes with every SIMD-group lane together, so a
 // cross-lane realization placed beside it reads only active lanes.
 bool loom_low_lower_matrix_fragment_executes_uniformly(

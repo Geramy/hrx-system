@@ -826,19 +826,15 @@ static loom_metal_matrix_source_types_t loom_metal_matrix_source_types(
                                           : kMetalMatrixSourceF16Types;
 }
 
-// lhs: native lane l needs K = 8kb + 2q + c of row 2r + p of A_p, held by
-// wave32 lane 16p + 2r + p. Holder u of a source offers K = 8kb + 2u + c at
-// element 2kb + c. Round t reads half 0 when q == t and half 1 when
-// q == t ^ 2, so a source of half p offers holder t ^ 2p. Four shuffles.
-static iree_status_t loom_metal_matrix_convert_lhs(
+// Holder u of a wave32 lhs offers K = 8kb + 2u + c at element 2kb + c.
+static iree_status_t loom_metal_matrix_lhs_holders(
     loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
-    loom_value_id_t wave32, loom_value_id_t* out_native) {
+    loom_value_id_t wave32, loom_value_id_t holders[4]) {
   loom_value_id_t elements[16];
   for (int64_t k = 0; k < 16; ++k) {
     IREE_RETURN_IF_ERROR(
         loom_metal_matrix_extract(e, wave32, k, types.scalar, &elements[k]));
   }
-  loom_value_id_t holders[4];
   for (int64_t u = 0; u < 4; ++u) {
     loom_value_id_t values[4];
     for (int64_t kb = 0; kb < 2; ++kb) {
@@ -849,6 +845,49 @@ static iree_status_t loom_metal_matrix_convert_lhs(
     IREE_RETURN_IF_ERROR(
         loom_metal_matrix_pack(e, values, 4, types.quad, &holders[u]));
   }
+  return iree_ok_status();
+}
+
+// lhs held alike by every lane: every row of A_0 and A_1 is the lane's own
+// vector, so native lane l selects holder q(l) for both halves. No shuffles.
+static iree_status_t loom_metal_matrix_convert_uniform_lhs(
+    loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
+    loom_value_id_t wave32, loom_value_id_t* out_native) {
+  loom_value_id_t holders[4];
+  IREE_RETURN_IF_ERROR(
+      loom_metal_matrix_lhs_holders(e, types, wave32, holders));
+  loom_value_id_t pair_bit0 = LOOM_VALUE_ID_INVALID;
+  loom_value_id_t pair_bit1 = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_metal_matrix_lane_bit_set(
+      e, kMetalMatrixLayout.pair_bits[0], &pair_bit0));
+  IREE_RETURN_IF_ERROR(loom_metal_matrix_lane_bit_set(
+      e, kMetalMatrixLayout.pair_bits[1], &pair_bit1));
+  loom_value_id_t tile_pair = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_metal_matrix_select4(e, pair_bit0, pair_bit1,
+                                                 holders, types.quad,
+                                                 &tile_pair));
+  loom_value_id_t native[8];
+  for (int64_t p = 0; p < 2; ++p) {
+    for (int64_t kb = 0; kb < 2; ++kb) {
+      for (int64_t c = 0; c < 2; ++c) {
+        IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
+            e, tile_pair, 2 * kb + c, types.scalar,
+            &native[loom_metal_matrix_lhs_element(p, kb) + c]));
+      }
+    }
+  }
+  return loom_metal_matrix_pack(e, native, 8, types.octet, out_native);
+}
+
+// lhs: native lane l needs K = 8kb + 2q + c of row 2r + p of A_p, held by
+// wave32 lane 16p + 2r + p. Round t reads half 0 when q == t and half 1 when
+// q == t ^ 2, so a source of half p offers holder t ^ 2p. Four shuffles.
+static iree_status_t loom_metal_matrix_convert_lhs(
+    loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
+    loom_value_id_t wave32, loom_value_id_t* out_native) {
+  loom_value_id_t holders[4];
+  IREE_RETURN_IF_ERROR(
+      loom_metal_matrix_lhs_holders(e, types, wave32, holders));
   loom_value_id_t high_half = LOOM_VALUE_ID_INVALID;
   IREE_RETURN_IF_ERROR(
       loom_metal_matrix_lane_bit_set(e, kMetalMatrixLayout.half_bit, &high_half));
@@ -1081,7 +1120,9 @@ typedef enum loom_metal_matrix_conversion_e {
   LOOM_METAL_MATRIX_CONVERSION_RHS = 1,
   LOOM_METAL_MATRIX_CONVERSION_ACCUMULATOR_TO_NATIVE = 2,
   LOOM_METAL_MATRIX_CONVERSION_ACCUMULATOR_TO_WAVE32 = 3,
-  LOOM_METAL_MATRIX_CONVERSION_COUNT_ = 4,
+  // An lhs every lane holds alike, rearranged within each lane.
+  LOOM_METAL_MATRIX_CONVERSION_UNIFORM_LHS = 4,
+  LOOM_METAL_MATRIX_CONVERSION_COUNT_ = 5,
 } loom_metal_matrix_conversion_t;
 
 // How one operand reaches the native layout or the observed layout.
@@ -1090,7 +1131,7 @@ typedef enum loom_metal_matrix_operand_kind_e {
   LOOM_METAL_MATRIX_OPERAND_DIRECT = 0,
   // Equal in every lane coordinate: element 0 fills every native tile.
   LOOM_METAL_MATRIX_OPERAND_INVARIANT = 1,
-  // Converted with SIMD-group shuffles.
+  // Converted by |conversion|.
   LOOM_METAL_MATRIX_OPERAND_CONVERT = 2,
 } loom_metal_matrix_operand_kind_t;
 
@@ -1122,6 +1163,9 @@ static iree_status_t loom_metal_matrix_convert(
   switch (conversion) {
     case LOOM_METAL_MATRIX_CONVERSION_LHS:
       return loom_metal_matrix_convert_lhs(e, source_types, value, out_value);
+    case LOOM_METAL_MATRIX_CONVERSION_UNIFORM_LHS:
+      return loom_metal_matrix_convert_uniform_lhs(e, source_types, value,
+                                                   out_value);
     case LOOM_METAL_MATRIX_CONVERSION_RHS:
       return loom_metal_matrix_convert_rhs(e, source_types, value, out_value);
     case LOOM_METAL_MATRIX_CONVERSION_ACCUMULATOR_TO_NATIVE:
@@ -1177,7 +1221,8 @@ static iree_status_t loom_metal_matrix_request_conversion(
           [operand->conversion],
       .inputs = &input,
       .input_count = 1,
-      .convergent = true,
+      .convergent =
+          operand->conversion != LOOM_METAL_MATRIX_CONVERSION_UNIFORM_LHS,
       .confine_to_use_loop = true,
       .initialize = loom_metal_matrix_initialize_conversion,
       .data = operand,
@@ -1258,6 +1303,9 @@ static loom_metal_matrix_operand_t loom_metal_matrix_native_operand(
     operand.kind = LOOM_METAL_MATRIX_OPERAND_DIRECT;
   } else if (loom_metal_matrix_operand_is_invariant(context, value)) {
     operand.kind = LOOM_METAL_MATRIX_OPERAND_INVARIANT;
+  } else if (conversion == LOOM_METAL_MATRIX_CONVERSION_LHS &&
+             loom_low_lower_matrix_fragment_is_lane_uniform(context, value)) {
+    operand.conversion = LOOM_METAL_MATRIX_CONVERSION_UNIFORM_LHS;
   }
   return operand;
 }
