@@ -99,9 +99,10 @@ typedef struct loom_low_lower_realization_recipe_t {
   // Initialization never executes in a loop that excludes the requesting
   // operation. When the dependencies would place it in such a loop (a value
   // carried out of the loop through its header), initialization moves to the
-  // entry of the block the loop exits into on the way to the requesting
-  // operation (its outermost dominator outside the loop), and only requests
-  // from that same block share the value.
+  // entry of the requesting operation's block. A convergent initializer whose
+  // requesting block is divergent moves instead to the entry of the block the
+  // loop exits into on the way to the request (its outermost dominator
+  // outside the loop). Only requests from the chosen block share the value.
   bool confine_to_use_loop;
   // Pure arithmetic emitted once after all dependencies have become available.
   loom_low_lower_realization_emit_fn_t initialize;

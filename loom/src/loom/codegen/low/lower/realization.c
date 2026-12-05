@@ -693,16 +693,22 @@ static bool loom_low_lower_realization_find_anchor(
     if (loop != LOOM_CFG_LOOP_NEST_NONE &&
         !loom_cfg_loop_nest_contains(loops, loop,
                                      use->parent_block->region_index)) {
-      // The use's outermost dominator outside the loop: the block the loop
-      // exits into on the way to the use.
+      // Initialize where the use runs, so a use its path skips pays nothing.
+      // A convergent initializer cannot run in a divergent use block; it
+      // moves up to the use's outermost dominator outside the loop, the block
+      // the loop exits into on the way to the use.
       uint16_t index = use->parent_block->region_index;
-      for (;;) {
-        const uint16_t dominator = dominance->immediate_dominators[index];
-        if (dominator == LOOM_CFG_DOMINATOR_INVALID || dominator == index ||
-            loom_cfg_loop_nest_contains(loops, loop, dominator)) {
-          break;
+      if (recipe->convergent &&
+          !loom_value_facts_is_subgroup_uniform(
+              loom_value_fact_control_execution(cfg->control, index))) {
+        for (;;) {
+          const uint16_t dominator = dominance->immediate_dominators[index];
+          if (dominator == LOOM_CFG_DOMINATOR_INVALID || dominator == index ||
+              loom_cfg_loop_nest_contains(loops, loop, dominator)) {
+            break;
+          }
+          index = dominator;
         }
-        index = dominator;
       }
       block = cfg->graph.blocks[index].block;
       anchor = NULL;
