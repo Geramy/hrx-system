@@ -21,10 +21,10 @@ iree_status_t loom_metal_descriptor_matrix_options(
     const loom_target_contract_descriptor_matrix_rule_t* rule,
     loom_contract_vector_mma_options_t* out_options);
 
-// Selects metal.simdgroup_matrix_mma for 8x8x8 contractions with f16 or f32
-// operands whose lanes each carry two elements of every fragment, and for
-// wave32 16x16x16 f16 x f16 + f32 contractions that lowering executes as eight
-// native steps.
+// Selects metal.simdgroup_matrix_mma for 8x8x8 contractions with f16, bf16 or
+// f32 operands whose lanes each carry two elements of every fragment, and for
+// wave32 16x16x16 f16 x f16 + f32 contractions that lowering executes as
+// eight native steps.
 iree_status_t loom_metal_descriptor_matrix_query(
     void* user_data,
     const loom_target_contract_query_environment_t* environment,

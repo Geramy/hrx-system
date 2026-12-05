@@ -102,6 +102,8 @@ TEST(MetalMatrixCapabilityTest, SimdgroupMatrixFollowsItsTypeRule) {
     EXPECT_EQ(Evaluate(selector, 8, 8, 8, kF16, kF16),
               LOOM_TARGET_CONDITION_MATCH);
     EXPECT_EQ(Evaluate(selector, 8, 8, 8, kBF16, kF32),
+              LOOM_TARGET_CONDITION_MATCH);
+    EXPECT_EQ(Evaluate(selector, 8, 8, 8, kBF16, kBF16),
               LOOM_TARGET_CONDITION_REJECT);
   }
 }

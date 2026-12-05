@@ -3111,6 +3111,20 @@ static iree_status_t loom_metal_air_emit_simdgroup_matrix_mma(
     }
     IREE_RETURN_IF_ERROR(loom_metal_air_simdgroup_matrix_widen(
         state, packet->block, packet->operands[i], &args[i]));
+    // bf16 travels as its i16 encoding; the intrinsic takes <64 x bfloat>.
+    if (loom_metal_air_low_value_is_bfloat(
+            state, loom_op_const_operands(packet->op)[i])) {
+      loom_metal_air_type_t bfloat_type = LOOM_METAL_AIR_NONE;
+      loom_metal_air_type_t matrix_type = LOOM_METAL_AIR_NONE;
+      IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+          state->air, LOOM_METAL_AIR_TYPE_BFLOAT, &bfloat_type));
+      IREE_RETURN_IF_ERROR(loom_metal_air_type_vector(
+          state->air, bfloat_type, LOOM_METAL_AIR_SIMDGROUP_MATRIX_VALUE_LANES,
+          &matrix_type));
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+          state->air, packet->block, LOOM_METAL_AIR_CAST_BITCAST, args[i],
+          matrix_type, &args[i]));
+    }
   }
   const loom_metal_air_type_t result_type =
       loom_metal_air_value_type(state->air, args[2]);

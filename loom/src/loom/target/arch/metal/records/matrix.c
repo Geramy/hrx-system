@@ -15,7 +15,8 @@ bool loom_metal_simdgroup_matrix_types_are_supported(
   if (lhs != rhs || accumulator != result) {
     return false;
   }
-  if (lhs != LOOM_CONTRACT_NUMERIC_F16 && lhs != LOOM_CONTRACT_NUMERIC_F32) {
+  if (lhs != LOOM_CONTRACT_NUMERIC_F16 && lhs != LOOM_CONTRACT_NUMERIC_BF16 &&
+      lhs != LOOM_CONTRACT_NUMERIC_F32) {
     return false;
   }
   return accumulator == LOOM_CONTRACT_NUMERIC_F32 ||

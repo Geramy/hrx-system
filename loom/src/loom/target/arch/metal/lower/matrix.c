@@ -222,7 +222,10 @@ static bool loom_metal_matrix_is_index_constant(const loom_module_t* module,
 }
 
 // True when |value_id| is a 16-element f16 payload whose fragment facts name
-// |role| over a 16x16 matrix.
+// |role| over a 16x16 matrix. The shuffle realization would also take bf16,
+// but loses to the reference path on decode kernels whose accumulators are
+// carried between products (bd-28z.8.21.9), so bf16 stays on the reference
+// path until accumulators stay in the native layout.
 static bool loom_metal_matrix_is_wave32_source(
     const loom_module_t* module, const loom_value_fact_table_t* fact_table,
     loom_value_id_t value_id, loom_vector_fragment_role_flags_t role) {

@@ -3,7 +3,9 @@
 // L%16. Each half-wave computes its result rows from its own lhs/rhs copy:
 // lanes 16-31 may hold different data than lanes 0-15 (independent halves), or
 // the same data (replicated halves). Both are pinned here for f16 and bf16
-// sources, which take different realizations on Metal.
+// sources. The random scenarios compare within a tolerance; the exact
+// scenarios use quarter-integer data whose products and sums are exact in f32
+// in any order, and compare bitwise.
 
 // Independent halves: half h loads lhs x[h] and rhs w[h], so result row r comes from x[r%2] and w[r%2].
 kernel.def @independent_f16() {
@@ -74,6 +76,18 @@ check.scenario @independent_f16_values {
     %y = check.generate.fill value(0.0) : tensor<16x16xf32>
     check.compare<@independent_f16, @independent_f16_oracle>(%x, %w, %y) : (tensor<2x16x16xf16>, tensor<2x16x16xf16>, tensor<16x16xf32>) -> () {
       check.expect.approximate actual(%y) expected(%y) atol(1.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+check.scenario @independent_f16_exact {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-64.0) step(0.25) : tensor<2x16x16xf16>
+    %w = check.generate.iota offset(-31.0) step(0.25) : tensor<2x16x16xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@independent_f16, @independent_f16_oracle>(%x, %w, %y) : (tensor<2x16x16xf16>, tensor<2x16x16xf16>, tensor<16x16xf32>) -> () {
+      check.expect.equal actual(%y) expected(%y) : tensor<16x16xf32>
     }
   }
   check.return
@@ -153,6 +167,18 @@ check.scenario @replicated_f16_values {
   check.return
 }
 
+check.scenario @replicated_f16_exact {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-64.0) step(0.25) : tensor<16x16xf16>
+    %w = check.generate.iota offset(-31.0) step(0.25) : tensor<16x16xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@replicated_f16, @replicated_f16_oracle>(%x, %w, %y) : (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf32>) -> () {
+      check.expect.equal actual(%y) expected(%y) : tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
 // Independent halves: half h loads lhs x[h] and rhs w[h], so result row r comes from x[r%2] and w[r%2].
 kernel.def @independent_bf16() {
   %unit = index.constant 1 : index
@@ -227,6 +253,18 @@ check.scenario @independent_bf16_values {
   check.return
 }
 
+check.scenario @independent_bf16_exact {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-64.0) step(0.25) : tensor<2x16x16xbf16>
+    %w = check.generate.iota offset(-31.0) step(0.25) : tensor<2x16x16xbf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@independent_bf16, @independent_bf16_oracle>(%x, %w, %y) : (tensor<2x16x16xbf16>, tensor<2x16x16xbf16>, tensor<16x16xf32>) -> () {
+      check.expect.equal actual(%y) expected(%y) : tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
 // Replicated halves: lanes L and L+16 load the same lhs row and rhs column.
 kernel.def @replicated_bf16() {
   %unit = index.constant 1 : index
@@ -296,6 +334,18 @@ check.scenario @replicated_bf16_values {
     %y = check.generate.fill value(0.0) : tensor<16x16xf32>
     check.compare<@replicated_bf16, @replicated_bf16_oracle>(%x, %w, %y) : (tensor<16x16xbf16>, tensor<16x16xbf16>, tensor<16x16xf32>) -> () {
       check.expect.approximate actual(%y) expected(%y) atol(1.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+check.scenario @replicated_bf16_exact {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %x = check.generate.iota offset(-64.0) step(0.25) : tensor<16x16xbf16>
+    %w = check.generate.iota offset(-31.0) step(0.25) : tensor<16x16xbf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@replicated_bf16, @replicated_bf16_oracle>(%x, %w, %y) : (tensor<16x16xbf16>, tensor<16x16xbf16>, tensor<16x16xf32>) -> () {
+      check.expect.equal actual(%y) expected(%y) : tensor<16x16xf32>
     }
   }
   check.return

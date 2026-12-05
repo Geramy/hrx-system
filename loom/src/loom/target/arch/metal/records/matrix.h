@@ -23,7 +23,8 @@ extern "C" {
 #define LOOM_METAL_SIMDGROUP_MATRIX_SIZE 8
 
 // Returns whether air.simdgroup_matrix_8x8_multiply_accumulate accepts these
-// operand types: f16 x f16 + f32, f32 x f32 + f32 and f16 x f16 + f16.
+// operand types: f16 x f16 + f32, bf16 x bf16 + f32, f32 x f32 + f32 and
+// f16 x f16 + f16.
 bool loom_metal_simdgroup_matrix_types_are_supported(
     loom_contract_numeric_type_t lhs, loom_contract_numeric_type_t rhs,
     loom_contract_numeric_type_t accumulator,
