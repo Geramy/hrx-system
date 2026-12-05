@@ -1,0 +1,37 @@
+// RUN: with-checks emit source-low output=low
+
+// The fma result is observed through a dynamic flat extract, so its component
+// is not packetized by component materialization. The decayed product shares
+// its packet closure and must slice the authored fma result instead of
+// expecting packets the producer never retained. The test target's native
+// vector widths keep both components whole, so this needs Metal's 4-lane
+// packets to reach that path.
+metal.target<apple9> @target
+
+func.def target(@target) @unretained_closure_producer(%buffer: buffer, %out: buffer, %slot: index, %position: index, %scale: f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %base = index.constant 0 : offset
+  %view = buffer.view %buffer[%base] : buffer -> view<2x8x16xf32>
+  %results = buffer.view %out[%base] : buffer -> view<2xf32>
+  %row = index.assume %slot [range(%slot, 0, 1)] : index
+  %lane = index.assume %position [range(%position, 0, 31)] : index
+  %rows = vector.load %view[%row, %c0, %c0] : view<2x8x16xf32> -> vector<8x4xf32>
+  %scales = vector.splat %scale : vector<8x4xf32>
+  %updated = vector.fmaf %rows, %scales, %rows : vector<8x4xf32>
+  %updated_flat = vector.bitcast %updated : vector<8x4xf32> to vector<32xf32>
+  %observed = vector.extract %updated_flat[%lane] : vector<32xf32> -> f32
+  %decayed = vector.mulf %updated, %scales : vector<8x4xf32>
+  %decayed_flat = vector.bitcast %decayed : vector<8x4xf32> to vector<32xf32>
+  %next = vector.extract %decayed_flat[%lane] : vector<32xf32> -> f32
+  view.store %observed, %results[%c0] : f32, view<2xf32>
+  view.store %next, %results[%c1] : f32, view<2xf32>
+  func.return
+}
+
+// ----
+CHECK: %* = load.device * {alignment = 4} : reg<metal.value : vector<4xf32>>
+CHECK: %* = fma *, %scale, * : reg<metal.value : f32>
+CHECK: %next = fmul *, %scale : reg<metal.value : f32>
+CHECK: store.device *, %observed {alignment = 4}
+CHECK: store.device *, %next {alignment = 4}

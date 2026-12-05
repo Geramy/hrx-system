@@ -1522,6 +1522,12 @@ static bool loom_vector_component_retained_producer_packet(
   if (consumer_root_index != producer_root_index) {
     return false;
   }
+  // A producer component whose memory roots stay with the store or shaped-load
+  // planner is not materialized here and retains no packets; the consumer
+  // slices its authored whole-vector result instead.
+  if (!plan->components[producer->component_index].memory_roots_ready) {
+    return false;
+  }
   IREE_ASSERT(producer_closure->retained_packets != NULL);
   IREE_ASSERT_EQ(producer_closure->retained_packet_lane_count,
                  component->packet_lane_count);
