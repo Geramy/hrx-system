@@ -1,0 +1,39 @@
+// AIR's only 64-bit atomics are device air.atomic.global.{min,max}.u.i64, and
+// they return void. Apple's compiler service crashes on any other i64 atomic,
+// so the contract admits unsigned min/max reductions and rejects the rest.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def target(@target) @device_umax_i64(%value: i64, %buffer: buffer) {
+  %base = index.constant 0 : offset
+  %global = buffer.assume.memory_space<global> %buffer : buffer
+  %aligned = buffer.assume.alignment %global {minimum_alignment = 8} : buffer
+  %view = buffer.view %aligned[%base] : buffer -> view<1xi64>
+  view.atomic.reduce<maxui> %value, %view[0] {ordering = relaxed, scope = device} : i64, view<1xi64>
+  func.return
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @device_umax_i64(%value: reg<metal.value : i64>) asm {
+  %aligned = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %8 = const 0 : reg<metal.value : offset>
+  %9 = ptr.offset.device %aligned, %8
+  %10 = atomic.umax.device %9, %value : reg<metal.value : i64>
+  return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+func.def target(@target) @rejects_add_i64(%value: i64, %buffer: buffer) {
+  %base = index.constant 0 : offset
+  %global = buffer.assume.memory_space<global> %buffer : buffer
+  %aligned = buffer.assume.alignment %global {minimum_alignment = 8} : buffer
+  %view = buffer.view %aligned[%base] : buffer -> view<1xi64>
+  // ERROR@+1: TARGET/002 {field_name="view", actual_type="view<1xi64>"}
+  view.atomic.reduce<addi> %value, %view[0] {ordering = relaxed, scope = device} : i64, view<1xi64>
+  func.return
+}
