@@ -346,7 +346,16 @@ static iree_status_t loom_benchmark_run_comparison_window(
         &work_plan->work_items[candidate->work_item_index];
     loom_benchmark_hal_compile_context_t* compile_context =
         &compile_contexts[work_item->hal_compile_item_index];
-    if (compile_context->uses_sequence) {
+    if (compile_context->uses_case_product) {
+      status = loom_benchmark_run_hal_case_product_benchmark_sample(
+          options->run, &candidate->selection->identity, options->module_plan,
+          candidate->selection->benchmark_plan, &measurement_policy,
+          options->benchmark_options, options->hal_context,
+          &compile_context->case_products,
+          &compile_context->benchmark_execution_options,
+          options->execution_arena, candidate->begin_sample,
+          options->host_allocator, &benchmark_result);
+    } else if (compile_context->uses_sequence) {
       status = loom_benchmark_run_hal_sequence_benchmark_sample(
           options->run, &candidate->selection->identity, options->module_plan,
           candidate->selection->benchmark_plan, &measurement_policy,

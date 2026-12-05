@@ -60,6 +60,7 @@ loom_cc_library(
     deps = [
         ":api",
         ":testbench",
+        ":value_materializer",
         "//loom/src/loom/ir:builders",
         "//loom/src/loom/ops:builders",
         "//loom/src/loom/ops/buffer:builders",
@@ -282,6 +283,7 @@ loom_cc_test(
     deps = [
         ":case_command_program",
         ":testbench",
+        ":value_materializer",
         "//loom/src/loom/ir",
         "//loom/src/loom/ops/buffer",
         "//loom/src/loom/ops/check",

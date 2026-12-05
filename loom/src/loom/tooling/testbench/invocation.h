@@ -65,7 +65,9 @@ typedef iree_status_t(IREE_API_PTR* loom_testbench_invocation_issue_query_fn_t)(
     loom_testbench_sample_issue_t* out_issue);
 
 typedef struct loom_testbench_invocation_provider_t {
-  // Callback used to execute one invocation.
+  // Callback used to execute one invocation. A kernel launch provider may
+  // leave it NULL to receive every span, including singletons, through
+  // |invoke_sequence| against the materialized table.
   loom_testbench_invocation_fn_t invoke;
   // Optional callback used for contiguous runs longer than one invocation.
   loom_testbench_invocation_sequence_fn_t invoke_sequence;
@@ -224,7 +226,7 @@ iree_status_t loom_testbench_run_prepared_invocation(
 
 // Executes one prepared provider span against |table| using reusable scratch.
 // Sequence-capable providers receive the complete span in one callback;
-// singleton spans use the ordinary invocation callback.
+// singleton spans use the ordinary invocation callback when one exists.
 iree_status_t loom_testbench_run_prepared_invocation_span(
     loom_testbench_invocation_executor_t* executor,
     iree_host_size_t execution_index,

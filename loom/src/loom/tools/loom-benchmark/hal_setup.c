@@ -58,6 +58,44 @@ static iree_status_t loom_benchmark_initialize_sequence_compile_context(
   return status;
 }
 
+static iree_status_t loom_benchmark_initialize_case_product_compile_context(
+    const loom_benchmark_hal_setup_options_t* options,
+    const loom_benchmark_selected_benchmark_t* selection,
+    loom_benchmark_hal_compile_context_t* context) {
+  const loom_testbench_case_plan_t* case_plan = selection->case_plan;
+  context->uses_case_product = true;
+  context->execution_options = *options->case_execution_options;
+  iree_status_t status = loom_run_hal_testbench_context_ensure_runtime(
+      &options->hal_context->execution);
+  if (iree_status_is_ok(status)) {
+    // Correctness values stay in the CPU heap; the product stages and reads
+    // back device copies itself.
+    context->execution_options.materializer.staging_pool =
+        options->hal_context->execution.runtime.staging_pool;
+    context->execution_options.materializer.transfer_queue =
+        options->hal_context->execution.runtime.transfer_queue;
+    status = loom_benchmark_case_products_initialize(
+        options->hal_context, options->compilation, options->run,
+        options->benchmark_options->target, case_plan,
+        (iree_host_size_t)(case_plan - options->module_plan->cases),
+        options->host_allocator, &context->case_products);
+    context->case_products_initialized = true;
+  }
+  if (iree_status_is_ok(status)) {
+    context->execution_options.invocation.kernel_launch =
+        loom_benchmark_case_products_provider(&context->case_products);
+    loom_benchmark_configure_reference_oracles(
+        &options->hal_context->execution,
+        context->execution_options.materializer.host_allocator,
+        &context->execution_options, &context->reference_oracles);
+    // Timed calls are materialized in host memory too: the product uploads
+    // every ring slot to device-local storage before its timing loop, as a
+    // command scenario product does.
+    context->benchmark_execution_options = context->execution_options;
+  }
+  return status;
+}
+
 static iree_status_t loom_benchmark_initialize_single_compile_context(
     const loom_benchmark_hal_setup_options_t* options,
     const loom_benchmark_selected_benchmark_t* selection,
@@ -113,7 +151,11 @@ iree_status_t loom_benchmark_hal_compile_context_initialize(
       &options->work_plan
            ->selected_benchmarks[compile_item->representative_selection_index];
   iree_status_t status = iree_ok_status();
-  if (selection->case_plan->kernel_launch_count > 1) {
+  if (options->benchmark_options->case_product ==
+      LOOM_BENCHMARK_CASE_PRODUCT_SPECIALIZED) {
+    status = loom_benchmark_initialize_case_product_compile_context(
+        options, selection, context);
+  } else if (selection->case_plan->kernel_launch_count > 1) {
     status = loom_benchmark_initialize_sequence_compile_context(
         options, selection, compile_item->execution_sample_count, context);
   } else {
@@ -128,7 +170,9 @@ iree_status_t loom_benchmark_hal_compile_context_initialize(
       context->uses_sequence ? context->hal_sequence.providers
                              : &context->hal_provider;
   const iree_host_size_t provider_count =
-      context->uses_sequence ? context->hal_sequence.provider_count : 1;
+      context->uses_case_product
+          ? 0
+          : (context->uses_sequence ? context->hal_sequence.provider_count : 1);
   for (iree_host_size_t i = 0; iree_status_is_ok(status) && i < provider_count;
        ++i) {
     if (providers[i].compile_entry_index != i) {
@@ -158,6 +202,9 @@ iree_status_t loom_benchmark_hal_compile_context_initialize(
 
 void loom_benchmark_hal_compile_context_deinitialize(
     loom_benchmark_hal_compile_context_t* context) {
+  if (context->case_products_initialized) {
+    loom_benchmark_case_products_deinitialize(&context->case_products);
+  }
   if (context->hal_sequence_initialized) {
     loom_benchmark_hal_actual_sequence_deinitialize(&context->hal_sequence);
   }
@@ -171,7 +218,7 @@ void loom_benchmark_hal_compile_context_set_result_artifacts(
     const loom_benchmark_hal_compile_context_t* context,
     loom_benchmark_benchmark_result_t* result) {
   result->compile_item = context->compile_item;
-  if (context->uses_sequence) {
+  if (context->uses_sequence || context->uses_case_product) {
     return;
   }
   const loom_benchmark_hal_actual_provider_t* provider = &context->hal_provider;
@@ -266,7 +313,10 @@ iree_status_t loom_benchmark_prepare_hal_work_item(
 
   IREE_RETURN_IF_ERROR(loom_benchmark_hal_compile_context_initialize(
       options, compile_item, compile_context));
-  if (compile_context->uses_sequence) {
+  if (compile_context->uses_case_product) {
+    // Specialized products compile per materialized sample; failures surface
+    // as statuses during correctness.
+  } else if (compile_context->uses_sequence) {
     const loom_benchmark_hal_actual_provider_t* rejected_provider =
         compile_context->rejected_sequence_provider;
     if (rejected_provider != NULL) {
@@ -298,13 +348,18 @@ iree_status_t loom_benchmark_prepare_hal_work_item(
   iree_host_size_t correctness_failed_sample_count = 0;
   const iree_host_size_t sample_count =
       work_item->end_benchmark_sample - work_item->begin_benchmark_sample;
+  // Specialized products expose no per-launch workload evidence.
   const iree_host_size_t launches_per_sample =
-      compile_context->uses_sequence
-          ? compile_context->hal_sequence.provider_count
-          : 1;
+      compile_context->uses_case_product
+          ? 0
+          : (compile_context->uses_sequence
+                 ? compile_context->hal_sequence.provider_count
+                 : 1);
   bool evidence_size_valid = true;
   iree_host_size_t workload_values_per_sample = 0;
-  if (compile_context->uses_sequence) {
+  if (compile_context->uses_case_product) {
+    workload_values_per_sample = 0;
+  } else if (compile_context->uses_sequence) {
     for (iree_host_size_t i = 0;
          i < compile_context->hal_sequence.provider_count; ++i) {
       const iree_host_size_t workload_count =
@@ -346,10 +401,12 @@ iree_status_t loom_benchmark_prepare_hal_work_item(
     status = loom_benchmark_run_work_item_correctness_range(
         options->run, options->module_plan, work_plan, work_item,
         &compile_context->execution_options, options->execution_arena,
-        (loom_benchmark_case_sample_observer_t){
-            .fn = loom_benchmark_capture_case_sample_launches,
-            .user_data = &launch_capture,
-        },
+        compile_context->uses_case_product
+            ? (loom_benchmark_case_sample_observer_t){0}
+            : (loom_benchmark_case_sample_observer_t){
+                  .fn = loom_benchmark_capture_case_sample_launches,
+                  .user_data = &launch_capture,
+              },
         options->event_sink, &correctness_sample_count,
         &correctness_failed_sample_count);
   }

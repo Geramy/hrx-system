@@ -12,6 +12,7 @@
 #include "iree/base/api.h"
 #include "iree/base/internal/arena.h"
 #include "loom/tooling/testbench/executor.h"
+#include "loom/tools/loom-benchmark/case_product.h"
 #include "loom/tools/loom-benchmark/context.h"
 #include "loom/tools/loom-benchmark/event.h"
 #include "loom/tools/loom-benchmark/hal_actual.h"
@@ -53,6 +54,13 @@ typedef struct loom_benchmark_hal_compile_context_t {
   const loom_benchmark_hal_compile_item_t* compile_item;
   // True once this compile item has been initialized.
   bool initialized;
+  // True when kernel launches execute the class-specialized command product.
+  // Generic providers are then neither compiled nor reported.
+  bool uses_case_product;
+  // Specialized command products keyed by their frozen case scalars.
+  loom_benchmark_case_products_t case_products;
+  // True when |case_products| owns initialized state.
+  bool case_products_initialized;
   // True when this compile item executes a multi-actual sequence.
   bool uses_sequence;
   // Compiled multi-actual sequence reused by all work items in the compile

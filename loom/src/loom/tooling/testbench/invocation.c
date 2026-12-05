@@ -54,7 +54,7 @@ iree_status_t loom_testbench_prepare_invocation(
       break;
     case LOOM_TESTBENCH_INVOCATION_KERNEL_LAUNCH:
       provider = options->kernel_launch;
-      if (!provider.invoke) {
+      if (!provider.invoke && !provider.invoke_sequence) {
         return iree_make_status(IREE_STATUS_UNAVAILABLE,
                                 "no kernel launch provider is configured");
       }
@@ -330,7 +330,7 @@ iree_status_t loom_testbench_run_prepared_invocation_span(
     const loom_testbench_prepared_invocation_span_t* span,
     loom_testbench_value_table_t* table) {
   const loom_testbench_prepared_invocation_t* prepared = span->invocations;
-  if (span->invocation_count > 1) {
+  if (span->invocation_count > 1 || prepared->provider.invoke == NULL) {
     IREE_ASSERT(prepared->provider.invoke_sequence != NULL);
     IREE_RETURN_IF_ERROR(prepared->provider.invoke_sequence(
         prepared->provider.user_data, execution_index, span->invocation_count,

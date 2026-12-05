@@ -58,6 +58,8 @@ typedef struct loom_benchmark_snapshot_state_t {
   char* artifact_bundle_policy_storage;
   // Copied artifact bundle policy name.
   iree_string_view_t artifact_bundle_policy;
+  // Static check.case product name borrowed from the run identity.
+  iree_string_view_t case_product;
   // Final aggregate run counts emitted under the summary object.
   loom_benchmark_summary_counts_t summary;
   // True after |device_json| receives a device object.
@@ -165,6 +167,7 @@ static iree_status_t loom_benchmark_snapshot_append_run(
   IREE_RETURN_IF_ERROR(loom_benchmark_snapshot_copy_string(
       state, event->run->artifact_bundle_dir,
       &state->artifact_bundle_dir_storage, &state->artifact_bundle_dir));
+  state->case_product = event->run->case_product;
   return loom_benchmark_snapshot_copy_string(
       state, event->run->artifact_bundle_policy,
       &state->artifact_bundle_policy_storage, &state->artifact_bundle_policy);
@@ -818,6 +821,8 @@ static iree_status_t loom_benchmark_snapshot_append_run_json(
   }
   IREE_RETURN_IF_ERROR(loom_json_object_write_string_field(
       object, IREE_SV("output_format"), IREE_SV("snapshot")));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_string_field_if_nonempty(
+      object, IREE_SV("case_product"), state->case_product));
   IREE_RETURN_IF_ERROR(loom_json_object_write_bool_field(
       object, IREE_SV("dry_run"), state->dry_run));
   IREE_RETURN_IF_ERROR(

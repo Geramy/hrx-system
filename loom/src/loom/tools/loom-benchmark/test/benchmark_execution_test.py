@@ -202,11 +202,13 @@ class BenchmarkExecutionTest(unittest.TestCase):
         self.assertEqual(benchmark_result["correctness"]["sample_count"], 1)
         self.assertEqual(benchmark_result["correctness"]["failed_sample_count"], 0)
 
+        # The specialized product binds each storage root once: three roots of
+        # 12, 8 and 12 bytes. Reachable ranges stay the launches' views.
         cache = benchmark_result["data_cache"]
-        self.assertEqual(cache["binding_count"], 4)
+        self.assertEqual(cache["binding_count"], 3)
         self.assertEqual(cache["binding_ring_count"], 3)
-        self.assertEqual(cache["binding_set_bytes"], 16)
-        self.assertEqual(cache["binding_ring_bytes"], 48)
+        self.assertEqual(cache["binding_set_bytes"], 32)
+        self.assertEqual(cache["binding_ring_bytes"], 96)
         self.assertEqual(cache["binding_range_count"], 3)
         self.assertEqual(cache["binding_range_set_bytes"], 12)
         self.assertEqual(cache["binding_range_ring_bytes"], 36)

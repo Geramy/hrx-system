@@ -394,6 +394,8 @@ iree_status_t loom_benchmark_append_run_row(
         run->artifact_bundle_policy));
     IREE_RETURN_IF_ERROR(loom_json_object_end(&artifact_bundle_object));
   }
+  IREE_RETURN_IF_ERROR(loom_json_object_write_string_field_if_nonempty(
+      &object, IREE_SV("case_product"), run->case_product));
   IREE_RETURN_IF_ERROR(
       loom_json_object_write_bool_field(&object, IREE_SV("dry_run"), dry_run));
   IREE_RETURN_IF_ERROR(

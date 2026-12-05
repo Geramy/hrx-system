@@ -35,7 +35,25 @@ static iree_status_t loom_benchmark_run_dispatch_sample_work_item(
       inout_correctness_failed_sample_count, inout_failed_benchmark_count,
       &work_item_state);
   if (iree_status_is_ok(status) && work_item_state.runnable) {
-    if (compile_context->uses_sequence) {
+    if (compile_context->uses_case_product) {
+      loom_benchmark_benchmark_result_t benchmark_result = {0};
+      status = loom_benchmark_run_hal_case_product_benchmark_sample(
+          options->run, &selection->identity, options->module_plan,
+          benchmark_plan, policy, options->benchmark_options,
+          options->hal_context, &compile_context->case_products,
+          &compile_context->benchmark_execution_options,
+          options->execution_arena, work_item->begin_benchmark_sample,
+          options->host_allocator, &benchmark_result);
+      if (iree_status_is_ok(status)) {
+        benchmark_result.compile_item = compile_context->compile_item;
+        benchmark_result.launch_evidence = &work_item_state.launch_evidence;
+        status = loom_benchmark_emit_work_item_result_aliases(
+            options->run, options->module_plan, work_plan, work_item,
+            &benchmark_result, work_item_state.correctness_sample_count,
+            work_item_state.correctness_failed_sample_count,
+            options->event_sink, inout_failed_benchmark_count);
+      }
+    } else if (compile_context->uses_sequence) {
       loom_benchmark_benchmark_result_t benchmark_result = {0};
       status = loom_benchmark_run_hal_sequence_benchmark_sample(
           options->run, &selection->identity, options->module_plan,

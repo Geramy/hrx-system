@@ -362,6 +362,8 @@ iree_status_t loom_benchmark_run_file(
       .artifact_bundle_dir = artifact_bundle.dir,
       .artifact_bundle_policy =
           loom_benchmark_artifact_bundle_policy_name(artifact_bundle.policy),
+      .case_product =
+          loom_benchmark_case_product_name(benchmark_options->case_product),
   };
   if (iree_status_is_ok(status)) {
     if (event_sink == NULL) {

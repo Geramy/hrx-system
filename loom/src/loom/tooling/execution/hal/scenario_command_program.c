@@ -9,6 +9,7 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "iree/base/internal/arena.h"
 #include "iree/base/internal/math.h"
 #include "loom/ops/command/ops.h"
 #include "loom/ops/index/ops.h"
@@ -19,6 +20,7 @@
 #include "loom/tooling/execution/hal/artifact.h"
 #include "loom/tooling/execution/hal/invocation.h"
 #include "loom/tooling/execution/hal/testbench_staging.h"
+#include "loom/tooling/testbench/case_command_program.h"
 #include "loomc/interop.h"
 #include "loomc/iree.h"
 #include "loomc/target/cmd/program.h"
@@ -65,6 +67,16 @@ typedef struct loom_run_hal_command_scenario_product_t {
   iree_host_size_t executable_capacity;
   // Number of physical kernel dispatches in one complete program execution.
   iree_host_size_t dispatch_count;
+  // Optional observer of each kernel request before it compiles.
+  loom_run_hal_command_request_observer_t request_observer;
+  // Synthesized subject of a check.case product; |subject| points here.
+  loom_testbench_invocation_plan_t case_subject;
+  // Case storage-root value IDs bound by a check.case product, in order.
+  loom_value_id_t* case_binding_value_ids;
+  // Case scalar value IDs frozen into a check.case product.
+  loom_value_id_t* case_scalar_value_ids;
+  // Number of entries in |case_scalar_value_ids|.
+  iree_host_size_t case_scalar_count;
 } loom_run_hal_command_scenario_product_t;
 
 static iree_status_t loom_run_hal_command_scenario_allocate_array(
@@ -194,175 +206,6 @@ static iree_status_t loom_run_hal_command_scenario_add_wrapper_symbol(
   }
 }
 
-static iree_status_t loom_run_hal_command_scenario_integer_attribute(
-    loom_scalar_type_t type, const loom_testbench_value_t* value,
-    loom_attribute_t* out_attribute) {
-  if (value->kind != LOOM_TESTBENCH_VALUE_KIND_SCALAR) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "command specialization is not a scalar");
-  }
-  switch (type) {
-    case LOOM_SCALAR_TYPE_I1:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32 ||
-          (value->scalar.storage.i32 != 0 && value->scalar.storage.i32 != 1)) {
-        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                "i1 specialization is not zero or one");
-      }
-      *out_attribute = loom_attr_bool(value->scalar.storage.i32 != 0);
-      return iree_ok_status();
-    case LOOM_SCALAR_TYPE_I8:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32 ||
-          value->scalar.storage.i32 < INT8_MIN ||
-          value->scalar.storage.i32 > INT8_MAX) {
-        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                "i8 specialization is out of range");
-      }
-      *out_attribute = loom_attr_i64(value->scalar.storage.i32);
-      return iree_ok_status();
-    case LOOM_SCALAR_TYPE_I16:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32 ||
-          value->scalar.storage.i32 < INT16_MIN ||
-          value->scalar.storage.i32 > INT16_MAX) {
-        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                "i16 specialization is out of range");
-      }
-      *out_attribute = loom_attr_i64(value->scalar.storage.i32);
-      return iree_ok_status();
-    case LOOM_SCALAR_TYPE_I32:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32) {
-        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                "i32 specialization has the wrong value kind");
-      }
-      *out_attribute = loom_attr_i64(value->scalar.storage.i32);
-      return iree_ok_status();
-    case LOOM_SCALAR_TYPE_I64:
-    case LOOM_SCALAR_TYPE_INDEX:
-    case LOOM_SCALAR_TYPE_OFFSET:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I64 ||
-          (type == LOOM_SCALAR_TYPE_OFFSET && value->scalar.storage.i64 < 0)) {
-        return iree_make_status(
-            IREE_STATUS_INVALID_ARGUMENT,
-            "64-bit command specialization has an invalid value");
-      }
-      *out_attribute = loom_attr_i64(value->scalar.storage.i64);
-      return iree_ok_status();
-    default:
-      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "unsupported integer specialization type %u",
-                              (unsigned)type);
-  }
-}
-
-static iree_status_t loom_run_hal_command_scenario_float_bits(
-    loom_scalar_type_t type, const loom_testbench_value_t* value,
-    loom_scalar_type_t* out_integer_type, int64_t* out_signed_bits) {
-  if (value->kind != LOOM_TESTBENCH_VALUE_KIND_SCALAR) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "command specialization is not a scalar");
-  }
-
-  uint64_t bits = 0;
-  int32_t bit_count = 0;
-  switch (type) {
-    case LOOM_SCALAR_TYPE_F8E4M3:
-    case LOOM_SCALAR_TYPE_F8E5M2:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_RAW_U32 ||
-          value->scalar.storage.u32 > UINT8_MAX) {
-        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                "f8 specialization has invalid bits");
-      }
-      bits = value->scalar.storage.u32;
-      bit_count = 8;
-      *out_integer_type = LOOM_SCALAR_TYPE_I8;
-      break;
-    case LOOM_SCALAR_TYPE_F16:
-    case LOOM_SCALAR_TYPE_BF16:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_RAW_U32 ||
-          value->scalar.storage.u32 > UINT16_MAX) {
-        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                "16-bit float specialization has invalid bits");
-      }
-      bits = value->scalar.storage.u32;
-      bit_count = 16;
-      *out_integer_type = LOOM_SCALAR_TYPE_I16;
-      break;
-    case LOOM_SCALAR_TYPE_F32: {
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_F32) {
-        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                "f32 specialization has the wrong value kind");
-      }
-      uint32_t raw_bits = 0;
-      memcpy(&raw_bits, &value->scalar.storage.f32, sizeof(raw_bits));
-      bits = raw_bits;
-      bit_count = 32;
-      *out_integer_type = LOOM_SCALAR_TYPE_I32;
-      break;
-    }
-    case LOOM_SCALAR_TYPE_F64:
-      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_F64) {
-        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                "f64 specialization has the wrong value kind");
-      }
-      memcpy(&bits, &value->scalar.storage.f64, sizeof(bits));
-      bit_count = 64;
-      *out_integer_type = LOOM_SCALAR_TYPE_I64;
-      break;
-    default:
-      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "unsupported float specialization type %u",
-                              (unsigned)type);
-  }
-
-  if (bit_count == 64) {
-    memcpy(out_signed_bits, &bits, sizeof(*out_signed_bits));
-  } else {
-    const uint64_t sign_bit = UINT64_C(1) << (bit_count - 1);
-    *out_signed_bits =
-        (int64_t)bits - ((bits & sign_bit) ? (INT64_C(1) << bit_count) : 0);
-  }
-  return iree_ok_status();
-}
-
-static iree_status_t loom_run_hal_command_scenario_build_constant(
-    loom_builder_t* builder, loom_type_t type,
-    const loom_testbench_value_t* value, loom_location_id_t location,
-    loom_value_id_t* out_value) {
-  const loom_scalar_type_t scalar_type = loom_type_element_type(type);
-  if (loom_scalar_type_is_float(scalar_type)) {
-    loom_scalar_type_t integer_scalar_type = LOOM_SCALAR_TYPE_NONE;
-    int64_t signed_bits = 0;
-    IREE_RETURN_IF_ERROR(loom_run_hal_command_scenario_float_bits(
-        scalar_type, value, &integer_scalar_type, &signed_bits));
-    const loom_type_t integer_type = loom_type_scalar(integer_scalar_type);
-    loom_op_t* bits_constant = NULL;
-    IREE_RETURN_IF_ERROR(
-        loom_scalar_constant_build(builder, loom_attr_i64(signed_bits),
-                                   integer_type, location, &bits_constant));
-    loom_op_t* bitcast = NULL;
-    IREE_RETURN_IF_ERROR(loom_scalar_bitcast_build(
-        builder, loom_scalar_constant_result(bits_constant), integer_type, type,
-        location, &bitcast));
-    *out_value = loom_scalar_bitcast_result(bitcast);
-    return iree_ok_status();
-  }
-
-  loom_attribute_t attribute = {0};
-  IREE_RETURN_IF_ERROR(loom_run_hal_command_scenario_integer_attribute(
-      scalar_type, value, &attribute));
-  loom_op_t* constant = NULL;
-  if (scalar_type == LOOM_SCALAR_TYPE_INDEX ||
-      scalar_type == LOOM_SCALAR_TYPE_OFFSET) {
-    IREE_RETURN_IF_ERROR(loom_index_constant_build(builder, attribute, type,
-                                                   location, &constant));
-    *out_value = loom_index_constant_result(constant);
-  } else {
-    IREE_RETURN_IF_ERROR(loom_scalar_constant_build(builder, attribute, type,
-                                                    location, &constant));
-    *out_value = loom_scalar_constant_result(constant);
-  }
-  return iree_ok_status();
-}
-
 static iree_status_t loom_run_hal_command_scenario_build_wrapper(
     loom_run_hal_command_scenario_product_t* product,
     const loom_testbench_value_table_t* configuration,
@@ -483,7 +326,7 @@ static iree_status_t loom_run_hal_command_scenario_build_wrapper(
     const loom_testbench_value_t* value = NULL;
     IREE_RETURN_IF_ERROR(loom_testbench_value_table_lookup_borrow(
         configuration, invocation->workload_value_ids[i], &value));
-    IREE_RETURN_IF_ERROR(loom_run_hal_command_scenario_build_constant(
+    IREE_RETURN_IF_ERROR(loom_testbench_scalar_constant_build(
         &builder, loom_module_value_type(module, arguments[i]), value,
         program.op->location, &specialization_values[i]));
   }
@@ -721,8 +564,14 @@ static loomc_status_t LOOMC_API_PTR loom_run_hal_command_scenario_publish(
     void* user_data, loomc_request_t* request) {
   loom_run_hal_command_scenario_product_t* product =
       (loom_run_hal_command_scenario_product_t*)user_data;
-  iree_status_t status =
-      loom_run_hal_command_scenario_compile_request(product, request);
+  iree_status_t status = iree_ok_status();
+  if (product->request_observer.fn != NULL) {
+    status = product->request_observer.fn(product->request_observer.user_data,
+                                          request);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_command_scenario_compile_request(product, request);
+  }
   loomc_request_release(request);
   return loomc_status_from_iree(status);
 }
@@ -738,6 +587,8 @@ static void loom_run_hal_command_scenario_product_destroy(void* user_data) {
     iree_hal_executable_release(product->executables[i - 1]);
   }
   iree_allocator_free(host_allocator, product->executables);
+  iree_allocator_free(host_allocator, product->case_scalar_value_ids);
+  iree_allocator_free(host_allocator, product->case_binding_value_ids);
   iree_allocator_free(host_allocator, product->requirements);
   iree_allocator_free(host_allocator, product->entries);
   iree_allocator_free(host_allocator, product->program_image.data);
@@ -1385,50 +1236,17 @@ static iree_status_t loom_run_hal_command_scenario_resolve_program(
   return iree_ok_status();
 }
 
-iree_status_t loom_run_hal_testbench_command_scenario_product_prepare(
-    loom_run_hal_testbench_scenario_profile_t* profile,
-    const loom_testbench_invocation_plan_t* invocation,
-    const loom_testbench_value_table_t* configuration,
-    iree_allocator_t host_allocator,
+// Selects the live target, builds the command product for |root_symbol| in
+// |product->adapted_module|, compiles each published kernel request, and
+// publishes |product| through |out_product|. Consumes |product| on failure.
+static iree_status_t loom_run_hal_command_scenario_product_finish(
+    loom_run_hal_command_scenario_product_t* product,
+    loomc_string_view_t root_symbol,
     loom_testbench_prepared_product_t* out_product) {
-  *out_product = (loom_testbench_prepared_product_t){0};
-  if (invocation->kind != LOOM_TESTBENCH_INVOCATION_COMMAND_PROGRAM ||
-      invocation->result_count != 0) {
-    return iree_make_status(
-        IREE_STATUS_INVALID_ARGUMENT,
-        "command scenario product requires a result-free command program");
-  }
   const loom_run_hal_testbench_actual_provider_options_t* provider_options =
-      &profile->provider_options;
-  if (provider_options->compilation == NULL ||
-      provider_options->compilation->context == NULL ||
-      provider_options->compilation->compiler == NULL ||
-      provider_options->compilation->workspace == NULL ||
-      provider_options->module == NULL ||
-      provider_options->native_module == NULL ||
-      provider_options->native_module != invocation->module) {
-    return iree_make_status(
-        IREE_STATUS_FAILED_PRECONDITION,
-        "command scenario profile is not bound to the invocation module");
-  }
-
-  IREE_RETURN_IF_ERROR(loom_run_hal_testbench_context_emit_progress(
-      provider_options->context,
-      LOOM_RUN_HAL_TESTBENCH_PROGRESS_PHASE_MATERIALIZE));
-  loom_run_hal_command_scenario_product_t* product = NULL;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(host_allocator, sizeof(*product),
-                                             (void**)&product));
-  memset(product, 0, sizeof(*product));
-  product->host_allocator = host_allocator;
-  product->profile = profile;
-  product->subject = invocation;
-
-  loomc_string_view_t root_symbol = loomc_string_view_empty();
-  iree_status_t status = loom_run_hal_command_scenario_build_wrapper(
-      product, configuration, &root_symbol);
-  if (iree_status_is_ok(status)) {
-    status = loom_run_hal_command_scenario_select_target(product);
-  }
+      &product->profile->provider_options;
+  const iree_allocator_t host_allocator = product->host_allocator;
+  iree_status_t status = loom_run_hal_command_scenario_select_target(product);
   if (iree_status_is_ok(status)) {
     status = iree_status_from_loomc(loomc_workspace_create(
         /*options=*/NULL, loomc_allocator_from_iree(host_allocator),
@@ -1497,6 +1315,215 @@ iree_status_t loom_run_hal_testbench_command_scenario_product_prepare(
     loom_run_hal_command_scenario_product_destroy(product);
   }
   return status;
+}
+
+static iree_status_t loom_run_hal_command_scenario_validate_profile(
+    const loom_run_hal_testbench_actual_provider_options_t* provider_options) {
+  if (provider_options->compilation == NULL ||
+      provider_options->compilation->context == NULL ||
+      provider_options->compilation->compiler == NULL ||
+      provider_options->compilation->workspace == NULL ||
+      provider_options->module == NULL ||
+      provider_options->native_module == NULL) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "command product profile has no compiler services "
+                            "or source module");
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_run_hal_command_scenario_product_allocate(
+    loom_run_hal_testbench_scenario_profile_t* profile,
+    iree_allocator_t host_allocator,
+    loom_run_hal_command_scenario_product_t** out_product) {
+  *out_product = NULL;
+  IREE_RETURN_IF_ERROR(loom_run_hal_testbench_context_emit_progress(
+      profile->provider_options.context,
+      LOOM_RUN_HAL_TESTBENCH_PROGRESS_PHASE_MATERIALIZE));
+  loom_run_hal_command_scenario_product_t* product = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(host_allocator, sizeof(*product),
+                                             (void**)&product));
+  memset(product, 0, sizeof(*product));
+  product->host_allocator = host_allocator;
+  product->profile = profile;
+  *out_product = product;
+  return iree_ok_status();
+}
+
+iree_status_t loom_run_hal_testbench_command_scenario_product_prepare(
+    loom_run_hal_testbench_scenario_profile_t* profile,
+    const loom_testbench_invocation_plan_t* invocation,
+    const loom_testbench_value_table_t* configuration,
+    iree_allocator_t host_allocator,
+    loom_testbench_prepared_product_t* out_product) {
+  *out_product = (loom_testbench_prepared_product_t){0};
+  if (invocation->kind != LOOM_TESTBENCH_INVOCATION_COMMAND_PROGRAM ||
+      invocation->result_count != 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "command scenario product requires a result-free command program");
+  }
+  const loom_run_hal_testbench_actual_provider_options_t* provider_options =
+      &profile->provider_options;
+  IREE_RETURN_IF_ERROR(
+      loom_run_hal_command_scenario_validate_profile(provider_options));
+  if (provider_options->native_module != invocation->module) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "command scenario profile is not bound to the invocation module");
+  }
+
+  loom_run_hal_command_scenario_product_t* product = NULL;
+  IREE_RETURN_IF_ERROR(loom_run_hal_command_scenario_product_allocate(
+      profile, host_allocator, &product));
+  product->subject = invocation;
+
+  loomc_string_view_t root_symbol = loomc_string_view_empty();
+  iree_status_t status = loom_run_hal_command_scenario_build_wrapper(
+      product, configuration, &root_symbol);
+  if (!iree_status_is_ok(status)) {
+    loom_run_hal_command_scenario_product_destroy(product);
+    return status;
+  }
+  return loom_run_hal_command_scenario_product_finish(product, root_symbol,
+                                                      out_product);
+}
+
+static iree_status_t loom_run_hal_command_scenario_copy_value_ids(
+    iree_allocator_t host_allocator, const loom_value_id_t* source,
+    iree_host_size_t count, loom_value_id_t** out_ids) {
+  *out_ids = NULL;
+  if (count == 0) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+      host_allocator, count, sizeof(**out_ids), (void**)out_ids));
+  memcpy(*out_ids, source, count * sizeof(**out_ids));
+  return iree_ok_status();
+}
+
+// Clones the profile module, plans the clone, and appends the case sample's
+// command program. Clones preserve value IDs, so the program's binding and
+// scalar IDs name the same values in the profile's native module.
+static iree_status_t loom_run_hal_command_scenario_build_case_program(
+    loom_run_hal_command_scenario_product_t* product,
+    const loom_run_hal_testbench_case_command_product_options_t* options,
+    loomc_string_view_t* out_root_symbol) {
+  *out_root_symbol = loomc_string_view_empty();
+  const loom_run_hal_testbench_actual_provider_options_t* provider_options =
+      &product->profile->provider_options;
+  IREE_RETURN_IF_ERROR(iree_status_from_loomc(loomc_module_clone(
+      provider_options->module, provider_options->compilation->workspace,
+      loomc_allocator_from_iree(product->host_allocator),
+      &product->adapted_module)));
+  const loomc_module_mutable_interop_view_t mutable_view =
+      loomc_module_get_mutable_interop_view(product->adapted_module);
+  if (mutable_view.module == NULL) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "case command module has no exact-version native IR");
+  }
+  loom_module_t* module = mutable_view.module;
+
+  iree_arena_block_pool_t block_pool;
+  iree_arena_block_pool_initialize(32 * 1024, product->host_allocator,
+                                   &block_pool);
+  iree_arena_allocator_t plan_arena;
+  iree_arena_initialize(&block_pool, &plan_arena);
+  loom_testbench_plan_options_t plan_options;
+  loom_testbench_plan_options_initialize(&plan_options);
+  loom_testbench_module_plan_t module_plan = {0};
+  iree_status_t status = loom_testbench_plan_module(module, &plan_options,
+                                                    &plan_arena, &module_plan);
+  if (iree_status_is_ok(status) &&
+      options->case_index >= module_plan.case_count) {
+    status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "case %" PRIhsz " is not planned in the clone",
+                              options->case_index);
+  }
+  loom_testbench_case_command_program_t program = {0};
+  if (iree_status_is_ok(status)) {
+    status = loom_testbench_case_command_program_build(
+        module, &module_plan, &module_plan.cases[options->case_index],
+        options->sample, options->known_values,
+        LOOM_RUN_HAL_DEVICE_POOL_MINIMUM_ALIGNMENT, &program);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_command_scenario_copy_value_ids(
+        product->host_allocator, program.binding_value_ids,
+        program.binding_count, &product->case_binding_value_ids);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_command_scenario_copy_value_ids(
+        product->host_allocator, program.scalar_value_ids, program.scalar_count,
+        &product->case_scalar_value_ids);
+  }
+  if (iree_status_is_ok(status)) {
+    product->case_scalar_count = program.scalar_count;
+    product->case_subject = (loom_testbench_invocation_plan_t){
+        .kind = LOOM_TESTBENCH_INVOCATION_COMMAND_PROGRAM,
+        .module = provider_options->native_module,
+        .op = options->case_op,
+        .callee_ref = loom_symbol_ref_null(),
+        .provider_id = LOOM_STRING_ID_INVALID,
+        .execution_epoch = LOOM_TESTBENCH_EXECUTION_EPOCH_INVALID,
+        .input_value_ids = product->case_binding_value_ids,
+        .input_count = program.binding_count,
+    };
+    product->subject = &product->case_subject;
+    const loom_symbol_t* symbol =
+        &module->symbols.entries[program.root_ref.symbol_id];
+    *out_root_symbol = loomc_string_view_from_iree(
+        loom_string_table_get(&module->strings, symbol->name_id));
+  }
+  iree_arena_deinitialize(&plan_arena);
+  iree_arena_block_pool_deinitialize(&block_pool);
+  return status;
+}
+
+iree_status_t loom_run_hal_testbench_case_command_product_prepare(
+    loom_run_hal_testbench_scenario_profile_t* profile,
+    const loom_run_hal_testbench_case_command_product_options_t* options,
+    iree_allocator_t host_allocator,
+    loom_testbench_prepared_product_t* out_product) {
+  *out_product = (loom_testbench_prepared_product_t){0};
+  IREE_RETURN_IF_ERROR(loom_run_hal_command_scenario_validate_profile(
+      &profile->provider_options));
+  loom_run_hal_command_scenario_product_t* product = NULL;
+  IREE_RETURN_IF_ERROR(loom_run_hal_command_scenario_product_allocate(
+      profile, host_allocator, &product));
+  product->request_observer = options->request_observer;
+
+  loomc_string_view_t root_symbol = loomc_string_view_empty();
+  iree_status_t status = loom_run_hal_command_scenario_build_case_program(
+      product, options, &root_symbol);
+  if (!iree_status_is_ok(status)) {
+    loom_run_hal_command_scenario_product_destroy(product);
+    return status;
+  }
+  return loom_run_hal_command_scenario_product_finish(product, root_symbol,
+                                                      out_product);
+}
+
+const loom_testbench_invocation_plan_t*
+loom_run_hal_testbench_case_command_product_subject(
+    const loom_testbench_prepared_product_t* prepared_product,
+    const loom_value_id_t** out_scalar_value_ids,
+    iree_host_size_t* out_scalar_count) {
+  *out_scalar_value_ids = NULL;
+  *out_scalar_count = 0;
+  if (!loom_run_hal_testbench_is_command_scenario_product(prepared_product)) {
+    return NULL;
+  }
+  const loom_run_hal_command_scenario_product_t* product =
+      (const loom_run_hal_command_scenario_product_t*)
+          prepared_product->user_data;
+  if (product->subject != &product->case_subject) {
+    return NULL;
+  }
+  *out_scalar_value_ids = product->case_scalar_value_ids;
+  *out_scalar_count = product->case_scalar_count;
+  return product->subject;
 }
 
 bool loom_run_hal_testbench_is_command_scenario_product(

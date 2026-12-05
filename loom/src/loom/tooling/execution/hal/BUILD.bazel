@@ -259,9 +259,13 @@ loom_cc_library(
         "//loom/src/loom/runtime/command:hal_command_buffer",
         "//loom/src/loom/runtime/command:program",
         "//loom/src/loom/tooling/execution:benchmark",
+        "//loom/src/loom/tooling/testbench",
+        "//loom/src/loom/tooling/testbench:case_command_program",
+        "//loom/src/loom/tooling/testbench:value_materializer",
         "//loom/src/loom/tooling/testbench/scenario:executor",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal",
+        "//runtime/src/iree/base/internal:arena",
         "//runtime/src/iree/hal",
     ],
 )

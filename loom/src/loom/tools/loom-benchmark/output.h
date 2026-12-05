@@ -37,6 +37,9 @@ typedef struct loom_benchmark_run_identity_t {
   iree_string_view_t artifact_bundle_dir;
   // Active artifact bundle policy name, or "none" when bundling is disabled.
   iree_string_view_t artifact_bundle_policy;
+  // Static name of the product executed for check.case kernel launches, or
+  // empty when unreported.
+  iree_string_view_t case_product;
 } loom_benchmark_run_identity_t;
 
 typedef struct loom_benchmark_jsonl_sink_t {

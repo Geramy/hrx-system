@@ -41,6 +41,13 @@ typedef enum loom_benchmark_interleave_mode_e {
   LOOM_BENCHMARK_INTERLEAVE_ROUND_ROBIN = 2,
 } loom_benchmark_interleave_mode_t;
 
+typedef enum loom_benchmark_case_product_e {
+  // Time the class-specialized command product a served program runs.
+  LOOM_BENCHMARK_CASE_PRODUCT_SPECIALIZED = 0,
+  // Time each launch's generic kernel compiled from its callee root.
+  LOOM_BENCHMARK_CASE_PRODUCT_GENERIC = 1,
+} loom_benchmark_case_product_t;
+
 typedef enum loom_benchmark_output_format_e {
   // Emit one compact JSON document after the benchmark run completes.
   LOOM_BENCHMARK_OUTPUT_FORMAT_SNAPSHOT = 0,
@@ -104,6 +111,8 @@ typedef struct loom_benchmark_options_t {
   bool compile_only;
   // Check each selected scenario trial before timing; false skips oracle work.
   bool scenario_correctness;
+  // Product compiled and executed for HAL check.case kernel launches.
+  loom_benchmark_case_product_t case_product;
   // Requested measurement mode, including automatic subject-based selection.
   iree_string_view_t measure;
   // Structured compile-report request.
@@ -179,6 +188,14 @@ iree_status_t loom_benchmark_options_from_flags(
 // Returns the stable JSON spelling for an artifact bundle policy.
 iree_string_view_t loom_benchmark_artifact_bundle_policy_name(
     loom_benchmark_artifact_bundle_policy_t policy);
+
+// Returns the stable flag and JSON spelling for a check.case product.
+iree_string_view_t loom_benchmark_case_product_name(
+    loom_benchmark_case_product_t case_product);
+
+// Parses a check.case product flag value.
+iree_status_t loom_benchmark_parse_case_product(
+    iree_string_view_t value, loom_benchmark_case_product_t* out_case_product);
 
 // Returns the stable flag and JSON spelling for an output format.
 iree_string_view_t loom_benchmark_output_format_name(

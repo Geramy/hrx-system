@@ -284,7 +284,7 @@ TEST_F(CaseCommandProgramTest,
   const iree_host_size_t assignments[] = {0, 0, 1};
   IREE_ASSERT_OK(loom_testbench_case_command_program_build(
       module_, &module_plan, &case_plan, {.assignments = assignments},
-      /*minimum_binding_alignment=*/0, &program));
+      /*known_values=*/nullptr, /*minimum_binding_alignment=*/0, &program));
   ASSERT_TRUE(loom_symbol_ref_is_valid(program.root_ref));
   ASSERT_EQ(program.binding_count, 1u);
   ASSERT_NE(program.binding_value_ids, nullptr);
@@ -450,12 +450,52 @@ TEST_F(CaseCommandProgramTest, RejectsRuntimeScalarWithoutMutatingTheModule) {
   IREE_EXPECT_STATUS_IS(IREE_STATUS_FAILED_PRECONDITION,
                         loom_testbench_case_command_program_build(
                             module_, &module_plan, &module_plan.cases[0],
-                            {.ordinal = 0}, /*minimum_binding_alignment=*/0,
-                            &program));
+                            {.ordinal = 0}, /*known_values=*/nullptr,
+                            /*minimum_binding_alignment=*/0, &program));
   EXPECT_FALSE(loom_symbol_ref_is_valid(program.root_ref));
   EXPECT_EQ(module_->symbols.count, symbol_count);
   EXPECT_EQ(module_->values.count, value_count);
   EXPECT_EQ(loom_module_block(module_)->last_op, last_module_op);
+
+  // The materialized sample supplies the host-computed scalar, which the
+  // program freezes as a constant.
+  loom_testbench_value_table_t table = {};
+  IREE_ASSERT_OK(loom_testbench_value_table_initialize_case(
+      module_, &module_plan.cases[0], iree_allocator_system(), &table));
+  loom_testbench_value_t known = {};
+  known.kind = LOOM_TESTBENCH_VALUE_KIND_SCALAR;
+  known.scalar.kind = IREE_TOOLING_VALUE_KIND_I32;
+  known.scalar.storage.i32 = 9;
+  IREE_ASSERT_OK(
+      loom_testbench_value_table_assign_move(&table, generated, &known));
+  IREE_ASSERT_OK(loom_testbench_case_command_program_build(
+      module_, &module_plan, &module_plan.cases[0], {.ordinal = 0}, &table,
+      /*minimum_binding_alignment=*/0, &program));
+  loom_testbench_value_table_deinitialize(&table);
+  ASSERT_TRUE(loom_symbol_ref_is_valid(program.root_ref));
+  EXPECT_EQ(program.binding_count, 0u);
+  ASSERT_EQ(program.scalar_count, 1u);
+  EXPECT_EQ(program.scalar_value_ids[0], generated);
+
+  const loom_op_t* program_op =
+      module_->symbols.entries[program.root_ref.symbol_id].defining_op;
+  const loom_block_t* program_block =
+      loom_region_const_entry_block(loom_command_def_body(program_op));
+  const loom_op_t* frozen_launch = nullptr;
+  const loom_op_t* body_op = nullptr;
+  loom_block_for_each_op(program_block, body_op) {
+    if (loom_kernel_launch_isa(body_op)) {
+      frozen_launch = body_op;
+    }
+  }
+  ASSERT_NE(frozen_launch, nullptr);
+  const loom_value_id_t frozen_argument =
+      loom_kernel_launch_arguments(frozen_launch).values[0];
+  const loom_op_t* constant =
+      loom_value_def_op(loom_module_value(module_, frozen_argument));
+  ASSERT_TRUE(loom_scalar_constant_isa(constant));
+  EXPECT_EQ(loom_attr_as_i64(loom_scalar_constant_value(constant)), 9);
+  ExpectModuleValid();
 }
 
 }  // namespace

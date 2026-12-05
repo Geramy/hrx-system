@@ -301,6 +301,68 @@ check.case @invoke {
   loom_module_free(module);
 }
 
+static iree_status_t CountLaunchSequence(
+    void* user_data, iree_host_size_t execution_index,
+    iree_host_size_t invocation_count,
+    const loom_testbench_prepared_invocation_t* invocations,
+    loom_testbench_value_table_t* table) {
+  (void)execution_index;
+  (void)invocations;
+  (void)table;
+  iree_host_size_t* span_lengths = static_cast<iree_host_size_t*>(user_data);
+  span_lengths[span_lengths[0] + 1] = invocation_count;
+  ++span_lengths[0];
+  return iree_ok_status();
+}
+
+TEST_F(InvocationTest, RoutesSingletonLaunchesToSequenceOnlyProvider) {
+  loom_module_t* module = ParseModule(R"(
+kernel.decl @callee(%workload: index) launch(%payload: i32, %abi_workload: index)
+
+check.case @invoke {
+  %workload = check.literal value(3) : index
+  %payload = check.literal value(7) : i32
+  kernel.launch @callee[%workload](%payload, %workload) : [index](i32, index)
+  check.return
+}
+)");
+  ASSERT_NE(module, nullptr);
+  loom_testbench_module_plan_t plan = PlanModule(module);
+  ASSERT_EQ(plan.case_count, 1u);
+  ASSERT_EQ(plan.issue_count, 0u);
+  const loom_testbench_case_plan_t& case_plan = plan.cases[0];
+
+  // Entry zero counts spans; later entries record each span's length.
+  iree_host_size_t span_lengths[3] = {0, 0, 0};
+  loom_testbench_invocation_options_t options = {};
+  loom_testbench_invocation_options_initialize(&options);
+  options.kernel_launch.invoke_sequence = CountLaunchSequence;
+  options.kernel_launch.user_data = span_lengths;
+
+  loom_testbench_invocation_schedule_t schedule = {};
+  IREE_ASSERT_OK(loom_testbench_prepare_case_invocations(&options, &case_plan,
+                                                         &arena_, &schedule));
+  loom_testbench_value_table_t table = {};
+  IREE_ASSERT_OK(loom_testbench_value_table_initialize_case(
+      module, &case_plan, iree_allocator_system(), &table));
+  loom_testbench_value_materializer_options_t materializer_options = {};
+  loom_testbench_value_materializer_options_initialize(&materializer_options);
+  IREE_ASSERT_OK(loom_testbench_materialize_case_sample(
+      &materializer_options, &case_plan, {.ordinal = 0}, &table));
+  loom_testbench_invocation_executor_t executor = {};
+  IREE_ASSERT_OK(loom_testbench_invocation_executor_initialize(
+      &schedule, iree_allocator_system(), &executor));
+  IREE_ASSERT_OK(loom_testbench_run_case_invocations(
+      &executor, /*sample_ordinal=*/0, &table));
+
+  EXPECT_EQ(span_lengths[0], 1u);
+  EXPECT_EQ(span_lengths[1], 1u);
+
+  loom_testbench_invocation_executor_deinitialize(&executor);
+  loom_testbench_value_table_deinitialize(&table);
+  loom_module_free(module);
+}
+
 TEST_F(InvocationTest, ReportsMissingOracleProviderDuringPreparation) {
   loom_module_t* module = ParseModule(R"(
 test.func @callee(%input: i32) -> (i32) {

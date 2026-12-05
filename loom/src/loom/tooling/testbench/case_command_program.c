@@ -25,6 +25,8 @@ typedef struct loom_testbench_case_scalar_t {
   loom_value_id_t value_id;
   // Concrete sampled or literal payload.
   loom_attribute_t value;
+  // Materialized value used instead of |value|, or NULL for a recipe scalar.
+  const loom_testbench_value_t* known_value;
   // Source location used by the generated constant.
   loom_location_id_t location;
   // True when a launch operand or dependent type consumes this scalar.
@@ -45,6 +47,8 @@ typedef struct loom_testbench_case_command_program_build_t {
   const loom_testbench_case_plan_t* case_plan;
   // Concrete case sample being projected.
   loom_testbench_case_sample_t sample;
+  // Optional materialized sample supplying parameters and host scalars.
+  const loom_testbench_value_table_t* known_values;
   // Alignment stated on every binding, or zero for none.
   uint64_t minimum_binding_alignment;
   // Transient storage returned before this build completes.
@@ -53,6 +57,14 @@ typedef struct loom_testbench_case_command_program_build_t {
   loom_testbench_case_scalar_t* scalars;
   // Number of entries in |scalars|.
   iree_host_size_t scalar_count;
+  // Allocated entries in |scalars|.
+  iree_host_size_t scalar_capacity;
+  // Required scalar value IDs in first-use order.
+  loom_value_id_t* required_scalar_value_ids;
+  // Number of entries in |required_scalar_value_ids|.
+  iree_host_size_t required_scalar_count;
+  // Allocated entries in |required_scalar_value_ids|.
+  iree_host_size_t required_scalar_capacity;
   // Authored storage roots in first-launch-use order.
   loom_value_id_t* binding_value_ids;
   // Number of entries in |binding_value_ids|.
@@ -82,6 +94,175 @@ typedef struct loom_testbench_case_command_program_build_t {
   // Number of allocated entries in |schedule_frames|.
   iree_host_size_t schedule_frame_capacity;
 } loom_testbench_case_command_program_build_t;
+
+static iree_status_t loom_testbench_scalar_integer_attribute(
+    loom_scalar_type_t type, const loom_testbench_value_t* value,
+    loom_attribute_t* out_attribute) {
+  if (value->kind != LOOM_TESTBENCH_VALUE_KIND_SCALAR) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "constant source value is not a scalar");
+  }
+  switch (type) {
+    case LOOM_SCALAR_TYPE_I1:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32 ||
+          (value->scalar.storage.i32 != 0 && value->scalar.storage.i32 != 1)) {
+        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "i1 constant is not zero or one");
+      }
+      *out_attribute = loom_attr_bool(value->scalar.storage.i32 != 0);
+      return iree_ok_status();
+    case LOOM_SCALAR_TYPE_I8:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32 ||
+          value->scalar.storage.i32 < INT8_MIN ||
+          value->scalar.storage.i32 > INT8_MAX) {
+        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "i8 constant is out of range");
+      }
+      *out_attribute = loom_attr_i64(value->scalar.storage.i32);
+      return iree_ok_status();
+    case LOOM_SCALAR_TYPE_I16:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32 ||
+          value->scalar.storage.i32 < INT16_MIN ||
+          value->scalar.storage.i32 > INT16_MAX) {
+        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "i16 constant is out of range");
+      }
+      *out_attribute = loom_attr_i64(value->scalar.storage.i32);
+      return iree_ok_status();
+    case LOOM_SCALAR_TYPE_I32:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I32) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "i32 constant has the wrong value kind");
+      }
+      *out_attribute = loom_attr_i64(value->scalar.storage.i32);
+      return iree_ok_status();
+    case LOOM_SCALAR_TYPE_I64:
+    case LOOM_SCALAR_TYPE_INDEX:
+    case LOOM_SCALAR_TYPE_OFFSET:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_I64 ||
+          (type == LOOM_SCALAR_TYPE_OFFSET && value->scalar.storage.i64 < 0)) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "64-bit scalar constant has an invalid value");
+      }
+      *out_attribute = loom_attr_i64(value->scalar.storage.i64);
+      return iree_ok_status();
+    default:
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "unsupported integer constant type %u",
+                              (unsigned)type);
+  }
+}
+
+static iree_status_t loom_testbench_scalar_float_bits(
+    loom_scalar_type_t type, const loom_testbench_value_t* value,
+    loom_scalar_type_t* out_integer_type, int64_t* out_signed_bits) {
+  if (value->kind != LOOM_TESTBENCH_VALUE_KIND_SCALAR) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "constant source value is not a scalar");
+  }
+
+  uint64_t bits = 0;
+  int32_t bit_count = 0;
+  switch (type) {
+    case LOOM_SCALAR_TYPE_F8E4M3:
+    case LOOM_SCALAR_TYPE_F8E5M2:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_RAW_U32 ||
+          value->scalar.storage.u32 > UINT8_MAX) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "f8 constant has invalid bits");
+      }
+      bits = value->scalar.storage.u32;
+      bit_count = 8;
+      *out_integer_type = LOOM_SCALAR_TYPE_I8;
+      break;
+    case LOOM_SCALAR_TYPE_F16:
+    case LOOM_SCALAR_TYPE_BF16:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_RAW_U32 ||
+          value->scalar.storage.u32 > UINT16_MAX) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "16-bit float constant has invalid bits");
+      }
+      bits = value->scalar.storage.u32;
+      bit_count = 16;
+      *out_integer_type = LOOM_SCALAR_TYPE_I16;
+      break;
+    case LOOM_SCALAR_TYPE_F32: {
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_F32) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "f32 constant has the wrong value kind");
+      }
+      uint32_t raw_bits = 0;
+      memcpy(&raw_bits, &value->scalar.storage.f32, sizeof(raw_bits));
+      bits = raw_bits;
+      bit_count = 32;
+      *out_integer_type = LOOM_SCALAR_TYPE_I32;
+      break;
+    }
+    case LOOM_SCALAR_TYPE_F64:
+      if (value->scalar.kind != IREE_TOOLING_VALUE_KIND_F64) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "f64 constant has the wrong value kind");
+      }
+      memcpy(&bits, &value->scalar.storage.f64, sizeof(bits));
+      bit_count = 64;
+      *out_integer_type = LOOM_SCALAR_TYPE_I64;
+      break;
+    default:
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "unsupported float constant type %u",
+                              (unsigned)type);
+  }
+
+  if (bit_count == 64) {
+    memcpy(out_signed_bits, &bits, sizeof(*out_signed_bits));
+  } else {
+    const uint64_t sign_bit = UINT64_C(1) << (bit_count - 1);
+    *out_signed_bits =
+        (int64_t)bits - ((bits & sign_bit) ? (INT64_C(1) << bit_count) : 0);
+  }
+  return iree_ok_status();
+}
+
+iree_status_t loom_testbench_scalar_constant_build(
+    loom_builder_t* builder, loom_type_t type,
+    const loom_testbench_value_t* value, loom_location_id_t location,
+    loom_value_id_t* out_value) {
+  const loom_scalar_type_t scalar_type = loom_type_element_type(type);
+  if (loom_scalar_type_is_float(scalar_type)) {
+    loom_scalar_type_t integer_scalar_type = LOOM_SCALAR_TYPE_NONE;
+    int64_t signed_bits = 0;
+    IREE_RETURN_IF_ERROR(loom_testbench_scalar_float_bits(
+        scalar_type, value, &integer_scalar_type, &signed_bits));
+    const loom_type_t integer_type = loom_type_scalar(integer_scalar_type);
+    loom_op_t* bits_constant = NULL;
+    IREE_RETURN_IF_ERROR(
+        loom_scalar_constant_build(builder, loom_attr_i64(signed_bits),
+                                   integer_type, location, &bits_constant));
+    loom_op_t* bitcast = NULL;
+    IREE_RETURN_IF_ERROR(loom_scalar_bitcast_build(
+        builder, loom_scalar_constant_result(bits_constant), integer_type, type,
+        location, &bitcast));
+    *out_value = loom_scalar_bitcast_result(bitcast);
+    return iree_ok_status();
+  }
+
+  loom_attribute_t attribute = {0};
+  IREE_RETURN_IF_ERROR(loom_testbench_scalar_integer_attribute(
+      scalar_type, value, &attribute));
+  loom_op_t* constant = NULL;
+  if (scalar_type == LOOM_SCALAR_TYPE_INDEX ||
+      scalar_type == LOOM_SCALAR_TYPE_OFFSET) {
+    IREE_RETURN_IF_ERROR(loom_index_constant_build(builder, attribute, type,
+                                                   location, &constant));
+    *out_value = loom_index_constant_result(constant);
+  } else {
+    IREE_RETURN_IF_ERROR(loom_scalar_constant_build(builder, attribute, type,
+                                                    location, &constant));
+    *out_value = loom_scalar_constant_result(constant);
+  }
+  return iree_ok_status();
+}
 
 static bool loom_testbench_case_is_buffer_value(loom_type_t type) {
   return loom_type_is_buffer(type) || loom_type_is_tensor(type) ||
@@ -126,6 +307,7 @@ static iree_status_t loom_testbench_case_command_program_initialize_tables(
     IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
         build->scratch_arena, scalar_capacity, sizeof(*build->scalars),
         (void**)&build->scalars));
+    build->scalar_capacity = scalar_capacity;
   }
   const loom_ir_remap_options_t remap_options = {0};
   return loom_ir_remap_initialize(build->module, build->module,
@@ -136,18 +318,22 @@ static iree_status_t loom_testbench_case_command_program_initialize_tables(
 static iree_status_t loom_testbench_case_command_program_collect_scalars(
     loom_testbench_case_command_program_build_t* build) {
   loom_testbench_case_sample_t remaining = build->sample;
-  for (iree_host_size_t i = 0; i < build->case_plan->parameter_count; ++i) {
+  // A materialized sample supplies its own parameter values.
+  const iree_host_size_t recipe_parameter_count =
+      build->known_values ? 0 : build->case_plan->parameter_count;
+  for (iree_host_size_t i = 0; i < recipe_parameter_count; ++i) {
     const loom_testbench_parameter_plan_t* parameter =
         &build->case_plan->parameters[i];
     const iree_host_size_t parameter_sample_ordinal =
         loom_testbench_case_sample_next(&remaining, parameter->sample_count);
     loom_testbench_case_scalar_t* scalar =
         &build->scalars[build->scalar_count++];
-    scalar->value_id = parameter->value_id;
+    *scalar = (loom_testbench_case_scalar_t){
+        .value_id = parameter->value_id,
+        .location = parameter->op->location,
+    };
     IREE_RETURN_IF_ERROR(loom_testbench_parameter_sample_value(
         parameter, parameter_sample_ordinal, &scalar->value));
-    scalar->location = parameter->op->location;
-    scalar->required = false;
   }
 
   for (iree_host_size_t i = 0; i < build->case_plan->value_source_count; ++i) {
@@ -168,15 +354,55 @@ static iree_status_t loom_testbench_case_command_program_collect_scalars(
   return iree_ok_status();
 }
 
+static iree_status_t loom_testbench_case_command_program_mark_required(
+    loom_testbench_case_command_program_build_t* build,
+    loom_testbench_case_scalar_t* scalar) {
+  if (scalar->required) {
+    return iree_ok_status();
+  }
+  scalar->required = true;
+  const iree_host_size_t required_count = build->required_scalar_count + 1;
+  IREE_RETURN_IF_ERROR(iree_arena_grow_array(
+      build->scratch_arena, build->required_scalar_count, required_count,
+      sizeof(*build->required_scalar_value_ids),
+      &build->required_scalar_capacity,
+      (void**)&build->required_scalar_value_ids));
+  build->required_scalar_value_ids[build->required_scalar_count++] =
+      scalar->value_id;
+  return iree_ok_status();
+}
+
 static iree_status_t loom_testbench_case_command_program_require_scalar(
     loom_testbench_case_command_program_build_t* build,
     loom_value_id_t value_id, iree_host_size_t launch_index,
     iree_string_view_t group_name, iree_host_size_t operand_index) {
   for (iree_host_size_t i = 0; i < build->scalar_count; ++i) {
     if (build->scalars[i].value_id == value_id) {
-      build->scalars[i].required = true;
-      return iree_ok_status();
+      return loom_testbench_case_command_program_mark_required(
+          build, &build->scalars[i]);
     }
+  }
+  const loom_testbench_value_t* known_value = NULL;
+  if (build->known_values != NULL &&
+      loom_testbench_value_table_contains(build->known_values, value_id)) {
+    IREE_RETURN_IF_ERROR(loom_testbench_value_table_lookup_borrow(
+        build->known_values, value_id, &known_value));
+  }
+  if (known_value != NULL && loom_testbench_value_is_scalar(known_value)) {
+    const iree_host_size_t required_count = build->scalar_count + 1;
+    IREE_RETURN_IF_ERROR(iree_arena_grow_array(
+        build->scratch_arena, build->scalar_count, required_count,
+        sizeof(*build->scalars), &build->scalar_capacity,
+        (void**)&build->scalars));
+    loom_testbench_case_scalar_t* scalar =
+        &build->scalars[build->scalar_count++];
+    *scalar = (loom_testbench_case_scalar_t){
+        .value_id = value_id,
+        .known_value = known_value,
+        .location = build->case_plan->kernel_launches[launch_index]
+                        ->op->location,
+    };
+    return loom_testbench_case_command_program_mark_required(build, scalar);
   }
   return iree_make_status(
       IREE_STATUS_FAILED_PRECONDITION,
@@ -355,8 +581,17 @@ static iree_status_t loom_testbench_case_command_program_build_scalars(
     if (!scalar->required) {
       continue;
     }
-    IREE_RETURN_IF_ERROR(loom_testbench_case_command_program_build_constant(
-        build, scalar->value_id, scalar->value, scalar->location));
+    if (scalar->known_value == NULL) {
+      IREE_RETURN_IF_ERROR(loom_testbench_case_command_program_build_constant(
+          build, scalar->value_id, scalar->value, scalar->location));
+      continue;
+    }
+    loom_value_id_t constant = LOOM_VALUE_ID_INVALID;
+    IREE_RETURN_IF_ERROR(loom_testbench_scalar_constant_build(
+        &build->builder, loom_module_value_type(build->module, scalar->value_id),
+        scalar->known_value, scalar->location, &constant));
+    IREE_RETURN_IF_ERROR(
+        loom_ir_remap_map_value(&build->remap, scalar->value_id, constant));
   }
   return iree_ok_status();
 }
@@ -651,10 +886,21 @@ static iree_status_t loom_testbench_case_command_program_build_impl(
     memcpy(retained_binding_value_ids, build->binding_value_ids,
            build->binding_count * sizeof(*retained_binding_value_ids));
   }
+  loom_value_id_t* retained_scalar_value_ids = NULL;
+  if (build->required_scalar_count != 0) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        &build->module->arena, build->required_scalar_count,
+        sizeof(*retained_scalar_value_ids),
+        (void**)&retained_scalar_value_ids));
+    memcpy(retained_scalar_value_ids, build->required_scalar_value_ids,
+           build->required_scalar_count * sizeof(*retained_scalar_value_ids));
+  }
   *out_program = (loom_testbench_case_command_program_t){
       .root_ref = root_ref,
       .binding_value_ids = retained_binding_value_ids,
       .binding_count = build->binding_count,
+      .scalar_value_ids = retained_scalar_value_ids,
+      .scalar_count = build->required_scalar_count,
   };
   return iree_ok_status();
 }
@@ -662,7 +908,9 @@ static iree_status_t loom_testbench_case_command_program_build_impl(
 iree_status_t loom_testbench_case_command_program_build(
     loom_module_t* module, const loom_testbench_module_plan_t* module_plan,
     const loom_testbench_case_plan_t* case_plan,
-    loom_testbench_case_sample_t sample, uint64_t minimum_binding_alignment,
+    loom_testbench_case_sample_t sample,
+    const loom_testbench_value_table_t* known_values,
+    uint64_t minimum_binding_alignment,
     loom_testbench_case_command_program_t* out_program) {
   IREE_ASSERT_ARGUMENT(module);
   IREE_ASSERT(minimum_binding_alignment == 0 ||
@@ -681,6 +929,7 @@ iree_status_t loom_testbench_case_command_program_build(
       .module_plan = module_plan,
       .case_plan = case_plan,
       .sample = sample,
+      .known_values = known_values,
       .minimum_binding_alignment = minimum_binding_alignment,
       .scratch_arena = &scratch_arena,
   };

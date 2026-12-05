@@ -12,6 +12,7 @@
 
 #include "loom/tooling/execution/hal/benchmark.h"
 #include "loom/tooling/execution/hal/invocation.h"
+#include "loom/tooling/execution/hal/scenario_command_program.h"
 #include "loom/tooling/execution/hal/testbench_actual.h"
 #include "loom/tools/loom-benchmark/case_execution.h"
 #include "loom/tools/loom-benchmark/input_ring.h"
@@ -799,5 +800,199 @@ iree_status_t loom_benchmark_run_hal_sequence_benchmark_sample(
     out_result->passed = true;
   }
   loom_benchmark_hal_sequence_input_ring_deinitialize(&input_ring);
+  return status;
+}
+
+typedef struct loom_benchmark_case_product_ring_t {
+  // Host allocator owning |calls| and |call_views|.
+  iree_allocator_t host_allocator;
+  // Product shared by every slot.
+  const loom_benchmark_case_product_entry_t* entry;
+  // Independent physical calls, one per binding-ring slot.
+  loom_benchmark_case_product_call_t* calls;
+  // Product call views parallel to |calls|.
+  loom_testbench_product_call_t* call_views;
+  // Number of initialized entries in |calls|.
+  iree_host_size_t call_count;
+} loom_benchmark_case_product_ring_t;
+
+static void loom_benchmark_case_product_ring_deinitialize(
+    loom_benchmark_case_product_ring_t* ring) {
+  for (iree_host_size_t i = 0; i < ring->call_count; ++i) {
+    loom_benchmark_case_product_call_deinitialize(&ring->calls[i]);
+  }
+  iree_allocator_free(ring->host_allocator, ring->call_views);
+  iree_allocator_free(ring->host_allocator, ring->calls);
+  *ring = (loom_benchmark_case_product_ring_t){0};
+}
+
+// Materializes one slot and builds its product call. Every slot must resolve
+// the same product, so the ring times one compiled program.
+static iree_status_t loom_benchmark_case_product_ring_prepare_slot(
+    loom_benchmark_hal_case_sample_preparation_t* preparation,
+    loom_benchmark_case_products_t* products,
+    loom_testbench_case_sample_t sample, iree_host_size_t slot,
+    const loom_benchmark_case_product_entry_t** inout_entry,
+    loom_benchmark_case_product_call_t* out_call) {
+  IREE_RETURN_IF_ERROR(
+      loom_benchmark_hal_case_sample_prepare(preparation, sample, slot));
+  const loom_benchmark_case_product_entry_t* entry = NULL;
+  IREE_RETURN_IF_ERROR(loom_benchmark_case_products_resolve(
+      products, sample, &preparation->value_table, &entry));
+  if (*inout_entry != NULL && *inout_entry != entry) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "HAL benchmark input ring materialization changed frozen case scalars "
+        "for selected sweep sample %" PRIhsz,
+        sample.ordinal);
+  }
+  *inout_entry = entry;
+  return loom_benchmark_case_product_call_initialize(
+      products, entry, &preparation->value_table, out_call);
+}
+
+static iree_status_t loom_benchmark_case_product_ring_initialize(
+    const loom_benchmark_benchmark_policy_t* policy,
+    const loom_benchmark_options_t* options,
+    loom_benchmark_hal_case_sample_preparation_t* preparation,
+    loom_benchmark_case_products_t* products,
+    loom_testbench_case_sample_t sample, iree_allocator_t allocator,
+    loom_benchmark_case_product_ring_t* out_ring) {
+  *out_ring = (loom_benchmark_case_product_ring_t){.host_allocator = allocator};
+  loom_benchmark_case_product_call_t first_call = {0};
+  iree_status_t status = loom_benchmark_case_product_ring_prepare_slot(
+      preparation, products, sample, /*slot=*/0, &out_ring->entry,
+      &first_call);
+  iree_host_size_t ring_count = 1;
+  if (iree_status_is_ok(status)) {
+    ring_count = loom_benchmark_input_ring_select_count(
+        options->input_ring_count, (uint64_t)options->input_ring_min_bytes,
+        first_call.call.input_footprint.binding_range_byte_length,
+        policy->hal_options.timing.batch_size);
+    status = iree_allocator_malloc_array(allocator, ring_count,
+                                         sizeof(*out_ring->calls),
+                                         (void**)&out_ring->calls);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_allocator_malloc_array(allocator, ring_count,
+                                         sizeof(*out_ring->call_views),
+                                         (void**)&out_ring->call_views);
+  }
+  if (iree_status_is_ok(status)) {
+    out_ring->calls[0] = first_call;
+    first_call = (loom_benchmark_case_product_call_t){0};
+    out_ring->call_count = 1;
+  }
+  for (iree_host_size_t slot = 1;
+       iree_status_is_ok(status) && slot < ring_count; ++slot) {
+    status = loom_benchmark_case_product_ring_prepare_slot(
+        preparation, products, sample, slot, &out_ring->entry,
+        &out_ring->calls[slot]);
+    if (iree_status_is_ok(status)) {
+      ++out_ring->call_count;
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    for (iree_host_size_t i = 0; i < out_ring->call_count; ++i) {
+      out_ring->call_views[i] = out_ring->calls[i].call;
+    }
+  } else {
+    loom_benchmark_case_product_call_deinitialize(&first_call);
+    loom_benchmark_case_product_ring_deinitialize(out_ring);
+  }
+  return status;
+}
+
+iree_status_t loom_benchmark_run_hal_case_product_benchmark_sample(
+    const loom_benchmark_run_identity_t* run,
+    const loom_benchmark_candidate_identity_t* candidate,
+    const loom_testbench_module_plan_t* module_plan,
+    const loom_testbench_benchmark_plan_t* benchmark_plan,
+    const loom_benchmark_benchmark_policy_t* policy,
+    const loom_benchmark_options_t* options,
+    loom_benchmark_hal_context_t* hal_context,
+    loom_benchmark_case_products_t* products,
+    const loom_testbench_case_execution_options_t* execution_options,
+    iree_arena_allocator_t* execution_arena,
+    iree_host_size_t benchmark_sample_ordinal, iree_allocator_t allocator,
+    loom_benchmark_benchmark_result_t* out_result) {
+  const loom_testbench_case_sample_t sample =
+      loom_testbench_benchmark_case_sample(benchmark_plan,
+                                           benchmark_sample_ordinal);
+  memset(out_result, 0, sizeof(*out_result));
+  out_result->has_benchmark_sample_ordinal = true;
+  out_result->benchmark_sample_ordinal = benchmark_sample_ordinal;
+  out_result->samples_per_iteration = 1;
+
+  loom_benchmark_case_product_ring_t ring = {0};
+  loom_benchmark_hal_case_sample_preparation_t preparation = {0};
+  iree_status_t status = loom_benchmark_hal_case_sample_preparation_initialize(
+      module_plan, benchmark_plan, execution_options, execution_arena,
+      allocator, &preparation);
+  if (iree_status_is_ok(status)) {
+    status = loom_benchmark_case_product_ring_initialize(
+        policy, options, &preparation, products, sample, allocator, &ring);
+  }
+  loom_benchmark_hal_case_sample_preparation_deinitialize(&preparation);
+  iree_arena_reset(execution_arena);
+
+  loom_run_hal_benchmark_options_t hal_options = policy->hal_options;
+  iree_string_builder_t profile_artifact_path;
+  iree_string_builder_initialize(allocator, &profile_artifact_path);
+  loom_run_hal_testbench_scenario_benchmark_result_t result;
+  memset(&result, 0, sizeof(result));
+  if (iree_status_is_ok(status)) {
+    iree_string_builder_deinitialize(&profile_artifact_path);
+    status = loom_benchmark_prepare_profile_artifact(
+        run, candidate, hal_context,
+        (loom_benchmark_profile_replay_identity_t){
+            .benchmark_sample_ordinal = benchmark_sample_ordinal,
+        },
+        allocator, &hal_options, &profile_artifact_path);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_testbench_benchmark_command_scenario_product(
+        &ring.entry->product, ring.entry->subject, ring.call_count,
+        ring.call_views, &hal_options, allocator, &result);
+  }
+  iree_host_size_t dispatches_per_batch = 0;
+  if (iree_status_is_ok(status) &&
+      !iree_host_size_checked_mul(hal_options.timing.batch_size,
+                                  result.dispatch_count_per_call,
+                                  &dispatches_per_batch)) {
+    status = iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "case product dispatch count overflowed host size limits");
+  }
+  if (iree_status_is_ok(status)) {
+    out_result->executed = true;
+    out_result->passed = true;
+    out_result->has_hal_benchmark = true;
+    out_result->hal_benchmark = result.benchmark;
+    out_result->data_cache = (loom_benchmark_data_cache_summary_t){
+        .populated = true,
+        .correctness_materialization =
+            LOOM_BENCHMARK_BUFFER_MATERIALIZATION_HOST_VISIBLE,
+        .measurement_materialization =
+            LOOM_BENCHMARK_BUFFER_MATERIALIZATION_DEVICE_LOCAL,
+        .binding_count = result.binding_count_per_call,
+        .binding_ring_count = ring.call_count,
+        .command_buffer_ring_count = result.benchmark.command_buffer_ring_count,
+        .dispatches_per_batch = dispatches_per_batch,
+        .requested_min_ring_bytes = (uint64_t)options->input_ring_min_bytes,
+        .binding_set_bytes = result.binding_set_bytes,
+        .binding_ring_bytes = result.binding_ring_bytes,
+        .binding_range_count = result.binding_range_count_per_call,
+        .binding_range_set_bytes = result.binding_range_set_bytes,
+        .binding_range_ring_bytes = result.binding_range_ring_bytes,
+        .materialized_storage_count =
+            result.materialized_storage_count_per_call,
+        .materialized_storage_set_bytes = result.materialized_storage_set_bytes,
+        .materialized_storage_ring_bytes =
+            result.materialized_storage_ring_bytes,
+    };
+  }
+  iree_string_builder_deinitialize(&profile_artifact_path);
+  loom_benchmark_case_product_ring_deinitialize(&ring);
   return status;
 }

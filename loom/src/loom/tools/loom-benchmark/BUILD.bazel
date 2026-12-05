@@ -113,6 +113,7 @@ loom_cc_library(
     name = "main",
     srcs = [
         "case_execution.c",
+        "case_product.c",
         "case_request.c",
         "comparison_execution.c",
         "compile_requests.c",
@@ -144,6 +145,7 @@ loom_cc_library(
     ],
     hdrs = [
         "case_execution.h",
+        "case_product.h",
         "case_request.h",
         "comparison_execution.h",
         "compile_requests.h",

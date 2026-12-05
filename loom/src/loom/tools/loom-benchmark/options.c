@@ -99,6 +99,13 @@ IREE_FLAG_NAMED(
     "unchecked "
     "timing. Does not change check.case execution or its correctness "
     "preflight. Unavailable with --compile-only.");
+IREE_FLAG_NAMED(
+    string, case_product, "case-product", "specialized",
+    "Product executed for check.case kernel launches. 'specialized' builds "
+    "each sample's launches into one command program and compiles the "
+    "class-specialized kernel requests a served program runs. 'generic' "
+    "compiles each launch's kernel from its callee root and supplies its "
+    "workload at run time.");
 IREE_FLAG(bool, agents_md, false,
           "Prints a compact Markdown snippet suitable for AGENTS.md and "
           "exits.");
@@ -287,6 +294,8 @@ iree_status_t loom_benchmark_options_from_flags(
   out_options->dry_run = FLAG_dry_run;
   out_options->compile_only = FLAG_compile_only;
   out_options->scenario_correctness = FLAG_scenario_correctness;
+  IREE_RETURN_IF_ERROR(loom_benchmark_parse_case_product(
+      iree_make_cstring_view(FLAG_case_product), &out_options->case_product));
   out_options->measure =
       iree_string_view_trim(iree_make_cstring_view(FLAG_measure));
   out_options->compile_report = iree_make_cstring_view(FLAG_compile_report);
@@ -414,6 +423,36 @@ iree_string_view_t loom_benchmark_artifact_bundle_policy_name(
     default:
       return IREE_SV("unknown");
   }
+}
+
+iree_string_view_t loom_benchmark_case_product_name(
+    loom_benchmark_case_product_t case_product) {
+  switch (case_product) {
+    case LOOM_BENCHMARK_CASE_PRODUCT_SPECIALIZED:
+      return IREE_SV("specialized");
+    case LOOM_BENCHMARK_CASE_PRODUCT_GENERIC:
+      return IREE_SV("generic");
+    default:
+      return IREE_SV("unknown");
+  }
+}
+
+iree_status_t loom_benchmark_parse_case_product(
+    iree_string_view_t value, loom_benchmark_case_product_t* out_case_product) {
+  value = iree_string_view_trim(value);
+  if (iree_string_view_is_empty(value) ||
+      iree_string_view_equal(value, IREE_SV("specialized"))) {
+    *out_case_product = LOOM_BENCHMARK_CASE_PRODUCT_SPECIALIZED;
+    return iree_ok_status();
+  }
+  if (iree_string_view_equal(value, IREE_SV("generic"))) {
+    *out_case_product = LOOM_BENCHMARK_CASE_PRODUCT_GENERIC;
+    return iree_ok_status();
+  }
+  return iree_make_status(
+      IREE_STATUS_INVALID_ARGUMENT,
+      "--case-product must be one of specialized or generic; got '%.*s'",
+      (int)value.size, value.data);
 }
 
 iree_string_view_t loom_benchmark_output_format_name(
