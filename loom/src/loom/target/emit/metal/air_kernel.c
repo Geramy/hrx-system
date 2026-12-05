@@ -1302,34 +1302,68 @@ static iree_status_t loom_metal_air_bfloat_widen(
                                    float_type, out_value);
 }
 
-// Rounds a float value to bf16 with air.convert, as the Metal compiler spells
-// the conversion, and returns its i16 encoding.
+// Rounds a float value to bf16 (nearest, ties to even) and returns its i16
+// encoding. The rounding runs on the float encoding as integers:
+// air.convert.f.bf16.f.f32 flushes subnormal results to zero.
 static iree_status_t loom_metal_air_bfloat_narrow(
     loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
     loom_metal_air_value_t value, loom_metal_air_value_t* out_value) {
-  const loom_metal_air_type_t type =
-      loom_metal_air_value_type(state->air, value);
-  loom_metal_air_type_t bfloat_element = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
-      state->air, LOOM_METAL_AIR_TYPE_BFLOAT, &bfloat_element));
-  loom_metal_air_type_t bfloat_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_module_t* air = state->air;
+  const loom_metal_air_type_t type = loom_metal_air_value_type(air, value);
+  loom_metal_air_type_t word_type = LOOM_METAL_AIR_NONE;
   loom_metal_air_type_t bits_type = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
-      loom_metal_air_type_like(state, type, bfloat_element, &bfloat_type));
+      loom_metal_air_type_like(state, type, state->i32_type, &word_type));
   IREE_RETURN_IF_ERROR(
       loom_metal_air_type_like(state, type, state->i16_type, &bits_type));
-  char name[96] = "air.convert.f.";
-  loom_metal_air_append_type_suffix(state, bfloat_type, name, sizeof(name));
-  const size_t length = strlen(name);
-  snprintf(name + length, sizeof(name) - length, ".f.");
-  loom_metal_air_append_type_suffix(state, type, name, sizeof(name));
-  loom_metal_air_value_t narrow = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_call(state, block, name, bfloat_type,
-                                           &value, 1, LOOM_METAL_AIR_ATTRS_PURE,
-                                           &narrow));
-  return loom_metal_air_build_cast(state->air, block,
-                                   LOOM_METAL_AIR_CAST_BITCAST, narrow,
-                                   bits_type, out_value);
+  loom_metal_air_value_t magnitude_mask = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t infinity = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t quiet = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t half_shift = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t one = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t bias = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int_like(
+      state, word_type, 0x7FFFFFFFu, &magnitude_mask));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, word_type, 0x7F800000u, &infinity));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, word_type, 0x00400000u, &quiet));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, word_type, 16u, &half_shift));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, word_type, 1u, &one));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, word_type, 0x7FFFu, &bias));
+  loom_metal_air_value_t bits = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      air, block, LOOM_METAL_AIR_CAST_BITCAST, value, word_type, &bits));
+  loom_metal_air_value_t magnitude = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_binop(air, block, LOOM_METAL_AIR_BINOP_AND, 0, bits,
+                                 magnitude_mask, &magnitude));
+  loom_metal_air_value_t is_nan = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      air, block, LOOM_METAL_AIR_ICMP_UGT, 0, magnitude, infinity, &is_nan));
+  loom_metal_air_value_t lsb = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_LSHR, 0, bits, half_shift, &lsb));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_AND, 0, lsb, one, &lsb));
+  loom_metal_air_value_t rounded = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_ADD, 0, bits, bias, &rounded));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_ADD, 0, rounded, lsb, &rounded));
+  loom_metal_air_value_t quieted = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_OR, 0, bits, quiet, &quieted));
+  loom_metal_air_value_t chosen = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(air, block, 0, is_nan,
+                                                   quieted, rounded, &chosen));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_LSHR, 0, chosen, half_shift, &chosen));
+  return loom_metal_air_build_cast(air, block, LOOM_METAL_AIR_CAST_TRUNC,
+                                   chosen, bits_type, out_value);
 }
 
 // Number minimum or maximum of two i16-carried bf16 operands, computed on
@@ -1412,6 +1446,63 @@ static iree_status_t loom_metal_air_emit_overloaded(
   return loom_metal_air_finish(state, packet, value);
 }
 
+// Selects |result| with its quiet bit set over |*inout_value| when |result| is
+// a NaN. AIR minnum/maxnum forms can return a signaling NaN operand unchanged.
+static iree_status_t loom_metal_air_quiet_nan_result(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    loom_metal_air_value_t result, loom_metal_air_value_t* inout_value) {
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, result);
+  loom_metal_air_type_t integer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_integer(
+      state->air, loom_metal_air_scalar_bit_width(state, type), &integer_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_like(state, type, integer_type, &integer_type));
+  uint64_t quiet_bit = 0;
+  switch (loom_metal_air_type_kind(state->air,
+                                   loom_metal_air_scalar_of(state, type))) {
+    case LOOM_METAL_AIR_TYPE_HALF:
+      quiet_bit = UINT64_C(1) << 9;
+      break;
+    case LOOM_METAL_AIR_TYPE_BFLOAT:
+      quiet_bit = UINT64_C(1) << 6;
+      break;
+    case LOOM_METAL_AIR_TYPE_FLOAT:
+      quiet_bit = UINT64_C(1) << 22;
+      break;
+    case LOOM_METAL_AIR_TYPE_DOUBLE:
+      quiet_bit = UINT64_C(1) << 51;
+      break;
+    default:
+      return loom_metal_air_reject(state, packet->op,
+                                   "floating NaN-quieting operands");
+  }
+  loom_metal_air_value_t quiet = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
+      state->air, loom_metal_air_scalar_of(state, integer_type), quiet_bit,
+      &quiet));
+  if (integer_type != loom_metal_air_scalar_of(state, integer_type)) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_const_splat(state->air, integer_type, quiet, &quiet));
+  }
+  loom_metal_air_value_t quieted = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, packet->block, LOOM_METAL_AIR_CAST_BITCAST, result,
+      integer_type, &quieted));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(state->air, packet->block,
+                                                  LOOM_METAL_AIR_BINOP_OR, 0,
+                                                  quieted, quiet, &quieted));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, packet->block,
+                                                 LOOM_METAL_AIR_CAST_BITCAST,
+                                                 quieted, type, &quieted));
+  loom_metal_air_value_t unordered = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, packet->block,
+                                                LOOM_METAL_AIR_FCMP_UNO, 0,
+                                                result, result, &unordered));
+  return loom_metal_air_build_select(state->air, packet->block, 0, unordered,
+                                     quieted, *inout_value, inout_value);
+}
+
 // air.fmin/air.fmax with number-extremum semantics: equal operands take the
 // bitwise OR (minimum) or AND (maximum) of their encodings, which only differs
 // from either operand for opposite signed zeros, and a NaN result (both
@@ -1462,49 +1553,8 @@ static iree_status_t loom_metal_air_emit_ordered_extremum(
   IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
       state->air, packet->block, 0, equal, tie, extremum, &value));
 
-  uint64_t quiet_bit = 0;
-  switch (loom_metal_air_type_kind(state->air,
-                                   loom_metal_air_scalar_of(state, type))) {
-    case LOOM_METAL_AIR_TYPE_HALF:
-      quiet_bit = UINT64_C(1) << 9;
-      break;
-    case LOOM_METAL_AIR_TYPE_BFLOAT:
-      quiet_bit = UINT64_C(1) << 6;
-      break;
-    case LOOM_METAL_AIR_TYPE_FLOAT:
-      quiet_bit = UINT64_C(1) << 22;
-      break;
-    case LOOM_METAL_AIR_TYPE_DOUBLE:
-      quiet_bit = UINT64_C(1) << 51;
-      break;
-    default:
-      return loom_metal_air_reject(state, packet->op,
-                                   "floating number extrema operands");
-  }
-  loom_metal_air_value_t quiet = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
-      state->air, loom_metal_air_scalar_of(state, integer_type), quiet_bit,
-      &quiet));
-  if (integer_type != loom_metal_air_scalar_of(state, integer_type)) {
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_const_splat(state->air, integer_type, quiet, &quiet));
-  }
-  loom_metal_air_value_t quieted = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
-      state->air, packet->block, LOOM_METAL_AIR_CAST_BITCAST, extremum,
-      integer_type, &quieted));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(state->air, packet->block,
-                                                  LOOM_METAL_AIR_BINOP_OR, 0,
-                                                  quieted, quiet, &quieted));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, packet->block,
-                                                 LOOM_METAL_AIR_CAST_BITCAST,
-                                                 quieted, type, &quieted));
-  loom_metal_air_value_t unordered = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
-      state->air, packet->block, LOOM_METAL_AIR_FCMP_UNO, 0, extremum, extremum,
-      &unordered));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
-      state->air, packet->block, 0, unordered, quieted, value, &value));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_quiet_nan_result(state, packet, extremum, &value));
   return loom_metal_air_finish(state, packet, value);
 }
 
@@ -1795,6 +1845,33 @@ static iree_status_t loom_metal_air_emit_simd(
   snprintf(base, sizeof(base), "air.simd_%s", operation);
   return loom_metal_air_emit_signed_overloaded(
       state, packet, base, is_signed, 1, LOOM_METAL_AIR_ATTRS_CONVERGENT);
+}
+
+// air.simd_min/air.simd_max. A float result that is NaN (every participant
+// NaN) gets its quiet bit: the reduction can return a signaling NaN unchanged.
+static iree_status_t loom_metal_air_emit_simd_extremum(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  char name[64];
+  const bool is_maximum = packet->ref == METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_MAX;
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, packet->operands[0]);
+  const loom_metal_air_type_kind_t kind = loom_metal_air_type_kind(
+      state->air, loom_metal_air_scalar_of(state, type));
+  if (kind != LOOM_METAL_AIR_TYPE_HALF && kind != LOOM_METAL_AIR_TYPE_FLOAT) {
+    return loom_metal_air_emit_simd(state, packet, is_maximum ? "max" : "min",
+                                    true);
+  }
+  loom_metal_air_prefix(state, is_maximum ? "air.simd_max" : "air.simd_min",
+                        type, /*is_signed=*/true, name, sizeof(name));
+  loom_metal_air_value_t extremum = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+      state, packet->block, name, packet->operands, 1,
+      LOOM_METAL_AIR_ATTRS_CONVERGENT, &extremum));
+  loom_metal_air_value_t value = extremum;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_quiet_nan_result(state, packet, extremum, &value));
+  return loom_metal_air_finish(state, packet, value);
 }
 
 // Metal SIMD-group functions accept 8- to 32-bit integers, half and float
@@ -2817,9 +2894,8 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_PRODUCT:
       return loom_metal_air_emit_simd(state, packet, "product", true);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_MIN:
-      return loom_metal_air_emit_simd(state, packet, "min", true);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_MAX:
-      return loom_metal_air_emit_simd(state, packet, "max", true);
+      return loom_metal_air_emit_simd_extremum(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_UMIN:
       return loom_metal_air_emit_simd(state, packet, "min", false);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_UMAX:
