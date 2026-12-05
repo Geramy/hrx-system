@@ -439,14 +439,19 @@ _FLOAT_NUMBER_EXTREMA_NSZ = (
     ("maxnumf", "fmax"),
 )
 
+# bf16 and f16 negf and absf have no rule; shared legalization flips or clears
+# the sign bit with an integer mask. AIR has no air.fabs.bf16 (MSL has no
+# bfloat abs) and Apple's compiler service crashes on the call; air.fabs.f16
+# and fneg on half quiet signaling NaN payloads (numeric/float/sign.loom
+# @float16_sign_all_bits).
 _FLOAT_UNARY = (
-    ("negf", "fneg"),
-    ("absf", "fabs"),
-    ("floorf", "floor"),
-    ("ceilf", "ceil"),
-    ("truncf", "ftrunc"),
-    ("roundevenf", "rint"),
-    ("roundf", "round"),
+    ("negf", "fneg", ("f32",)),
+    ("absf", "fabs", ("f32",)),
+    ("floorf", "floor", _FLOAT_ELEMENTS),
+    ("ceilf", "ceil", _FLOAT_ELEMENTS),
+    ("truncf", "ftrunc", _FLOAT_ELEMENTS),
+    ("roundevenf", "rint", _FLOAT_ELEMENTS),
+    ("roundf", "round", _FLOAT_ELEMENTS),
 )
 
 
@@ -506,11 +511,11 @@ def _arithmetic_rules() -> tuple[DescriptorRule, ...]:
                     priority=1,
                 )
             )
-    for name, operation in _FLOAT_UNARY:
-        rules.append(_unary(_scalar_op(name), f"metal.{operation}", _FLOAT))
+    for name, operation, elements in _FLOAT_UNARY:
+        rules.append(_unary(_scalar_op(name), f"metal.{operation}", Scalar(elements)))
         source_op = _vector_op(name)
         if source_op is not None:
-            rules.append(_unary(source_op, f"metal.{operation}", _FLOAT_VECTOR))
+            rules.append(_unary(source_op, f"metal.{operation}", _vector(elements)))
     for source_op, pattern in (
         (scalar_math.scalar_fmaf, _FLOAT),
         (vector.vector_fmaf, _FLOAT_VECTOR),
@@ -2174,18 +2179,27 @@ def _barrier_rules() -> tuple[DescriptorRule, ...]:
 
 # AIR atomics are relaxed; ordered forms need fences and stay unsupported.
 _ATOMIC_KINDS = (
-    ("addi", "add", ("i32", "i64")),
+    ("addi", "add", ("i32",)),
     ("addf", "add", ("f32",)),
-    ("subi", "sub", ("i32", "i64")),
-    ("minsi", "min", ("i32", "i64")),
-    ("maxsi", "max", ("i32", "i64")),
-    ("minui", "umin", ("i32", "i64")),
-    ("maxui", "umax", ("i32", "i64")),
-    ("andi", "and", ("i32", "i64")),
-    ("ori", "or", ("i32", "i64")),
-    ("xori", "xor", ("i32", "i64")),
-    ("xchgi", "xchg", ("i32", "i64")),
+    ("subi", "sub", ("i32",)),
+    ("minsi", "min", ("i32",)),
+    ("maxsi", "max", ("i32",)),
+    ("minui", "umin", ("i32",)),
+    ("maxui", "umax", ("i32",)),
+    ("andi", "and", ("i32",)),
+    ("ori", "or", ("i32",)),
+    ("xori", "xor", ("i32",)),
+    ("xchgi", "xchg", ("i32",)),
     ("xchgf", "xchg", ("f32",)),
+)
+
+# The only 64-bit AIR atomics are device-memory air.atomic.global.{min,max}.u.i64,
+# which return void (MSL atomic_ulong offers only atomic_min/max_explicit).
+# Apple's compiler service crashes on any other i64 atomic, so every other
+# 64-bit atomic form is unsupported.
+_ATOMIC_I64_REDUCE_KINDS = (
+    ("minui", "umin"),
+    ("maxui", "umax"),
 )
 
 
@@ -2248,7 +2262,20 @@ def _atomic_rules() -> tuple[DescriptorRule, ...]:
                             source_op, operation_kind, space, spaces, kind, operation, element
                         )
                     )
-        for element in ("i32", "i64"):
+        if space == "device":
+            for kind, operation in _ATOMIC_I64_REDUCE_KINDS:
+                rules.append(
+                    _atomic_rmw_rule(
+                        view.view_atomic_reduce,
+                        SourceMemoryOperation.ATOMIC_REDUCE,
+                        space,
+                        spaces,
+                        kind,
+                        operation,
+                        "i64",
+                    )
+                )
+        for element in ("i32",):
             key = f"metal.atomic.cmpxchg.{space}"
             rules.append(
                 DescriptorRule(

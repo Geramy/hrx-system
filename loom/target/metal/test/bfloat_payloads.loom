@@ -1,0 +1,124 @@
+// Selects and vector lanes move every bf16 encoding unchanged, including
+// subnormals and NaN payloads that a bfloat register move would rewrite.
+func.def @bfloat_payload_moves(%input: buffer, %flags: buffer, %output: buffer) {
+  %base = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %end = index.constant 65536 : index
+  %step = index.constant 1 : index
+  %one = index.constant 1 : index
+  %source = buffer.view %input[%base] : buffer -> view<65536xi16>
+  %choices = buffer.view %flags[%base] : buffer -> view<65536xi8>
+  %results = buffer.view %output[%base] : buffer -> view<2x65536xi16>
+  %zero_flag = scalar.constant 0 : i8
+  scf.for %i = [%begin to %end step %step] {
+    %partner = index.xori %i, %one : index
+    %bits = view.load %source[%i] : view<65536xi16> -> i16
+    %partner_bits = view.load %source[%partner] : view<65536xi16> -> i16
+    %value = scalar.bitcast %bits : i16 to bf16
+    %partner_value = scalar.bitcast %partner_bits : i16 to bf16
+    %flag = view.load %choices[%i] : view<65536xi8> -> i8
+    %take_partner = scalar.cmpi ne, %flag, %zero_flag : i8
+    %selected = scf.select %take_partner, %partner_value, %value : bf16
+    %selected_bits = scalar.bitcast %selected : bf16 to i16
+    %lanes = vector.from_elements %value, %partner_value : vector<2xbf16>
+    %lane = view.load %choices[%partner] : view<65536xi8> -> i8
+    %lane_index = index.cast %lane : i8 to index
+    %moved = vector.extract %lanes[%lane_index] : vector<2xbf16> -> bf16
+    %moved_bits = scalar.bitcast %moved : bf16 to i16
+    view.store %selected_bits, %results[0, %i] : i16, view<2x65536xi16>
+    view.store %moved_bits, %results[1, %i] : i16, view<2x65536xi16>
+  }
+  func.return
+}
+
+check.scenario @bfloat_payload_move_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(-32768) step(1) : tensor<65536xi16>
+    %flags = check.generate.fill value(0) : tensor<65536xi8>
+    %output = check.generate.fill value(123) : tensor<2x65536xi16>
+    check.compare<@bfloat_payload_moves>(%input, %flags, %output) : (tensor<65536xi16>, tensor<65536xi8>, tensor<2x65536xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<2x65536xi16>
+    }
+  }
+  check.return
+}
+
+// AIR has no bfloat fmin/fmax and float extrema flush the subnormals bfloat
+// shares with float, so bfloat number extrema must order raw encodings
+// exactly: subnormals, signed zeros, infinities and NaN operands. NaN results
+// are compared by class and quiet bit only.
+func.def inline @normalize_bfloat_bits(%value: bf16) -> (i16) {
+  %bits = scalar.bitcast %value : bf16 to i16
+  %magnitude_mask = scalar.constant 32767 : i16
+  %infinity = scalar.constant 32640 : i16
+  %quiet_mask = scalar.constant 64 : i16
+  %magnitude = scalar.andi %bits, %magnitude_mask : i16
+  %nan = scalar.cmpi ugt, %magnitude, %infinity : i16
+  %quiet = scalar.andi %bits, %quiet_mask : i16
+  %nan_class = scalar.ori %infinity, %quiet : i16
+  %result = scf.select %nan, %nan_class, %bits : i16
+  func.return %result : i16
+}
+
+func.def @bfloat_number_extrema(%output: buffer) {
+  %base = index.constant 0 : offset
+  // +0, -0, smallest and largest subnormals of both signs, smallest normal,
+  // +-1, +-largest finite, +-infinity, a quiet and a signaling NaN, and a
+  // pattern that is infinity when read as half.
+  %p0 = scalar.constant 0 : i16
+  %p1 = scalar.constant -32768 : i16
+  %p2 = scalar.constant 1 : i16
+  %p3 = scalar.constant -32767 : i16
+  %p4 = scalar.constant 127 : i16
+  %p5 = scalar.constant -32641 : i16
+  %p6 = scalar.constant 128 : i16
+  %p7 = scalar.constant 16256 : i16
+  %p8 = scalar.constant -16512 : i16
+  %p9 = scalar.constant 32639 : i16
+  %p10 = scalar.constant -129 : i16
+  %p11 = scalar.constant 32640 : i16
+  %p12 = scalar.constant -128 : i16
+  %p13 = scalar.constant 32704 : i16
+  %p14 = scalar.constant 32641 : i16
+  %p15 = scalar.constant 31744 : i16
+  %patterns = vector.from_elements %p0, %p1, %p2, %p3, %p4, %p5, %p6, %p7, %p8, %p9, %p10, %p11, %p12, %p13, %p14, %p15 : vector<16xi16>
+  %begin = index.constant 0 : index
+  %count = index.constant 16 : index
+  %step = index.constant 1 : index
+  %results = buffer.view %output[%base] : buffer -> view<16x16x4xi16>
+  scf.for %i = [%begin to %count step %step] {
+    scf.for %j = [%begin to %count step %step] {
+      %lhs_bits = vector.extract %patterns[%i] : vector<16xi16> -> i16
+      %rhs_bits = vector.extract %patterns[%j] : vector<16xi16> -> i16
+      %lhs = scalar.bitcast %lhs_bits : i16 to bf16
+      %rhs = scalar.bitcast %rhs_bits : i16 to bf16
+      %minimum = scalar.minnumf %lhs, %rhs : bf16
+      %maximum = scalar.maxnumf %lhs, %rhs : bf16
+      %lhs_lanes = vector.splat %lhs : vector<4xbf16>
+      %rhs_lanes = vector.splat %rhs : vector<4xbf16>
+      %minimum_lanes = vector.minnumf %lhs_lanes, %rhs_lanes : vector<4xbf16>
+      %maximum_lanes = vector.maxnumf %lhs_lanes, %rhs_lanes : vector<4xbf16>
+      %minimum_lane = vector.extract %minimum_lanes[1] : vector<4xbf16> -> bf16
+      %maximum_lane = vector.extract %maximum_lanes[2] : vector<4xbf16> -> bf16
+      %minimum_out = func.call @normalize_bfloat_bits(%minimum) : (bf16) -> (i16)
+      %maximum_out = func.call @normalize_bfloat_bits(%maximum) : (bf16) -> (i16)
+      %minimum_lane_out = func.call @normalize_bfloat_bits(%minimum_lane) : (bf16) -> (i16)
+      %maximum_lane_out = func.call @normalize_bfloat_bits(%maximum_lane) : (bf16) -> (i16)
+      view.store %minimum_out, %results[%i, %j, 0] : i16, view<16x16x4xi16>
+      view.store %maximum_out, %results[%i, %j, 1] : i16, view<16x16x4xi16>
+      view.store %minimum_lane_out, %results[%i, %j, 2] : i16, view<16x16x4xi16>
+      view.store %maximum_lane_out, %results[%i, %j, 3] : i16, view<16x16x4xi16>
+    }
+  }
+  func.return
+}
+
+check.scenario @bfloat_number_extrema_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %output = check.generate.fill value(123) : tensor<16x16x4xi16>
+    check.compare<@bfloat_number_extrema>(%output) : (tensor<16x16x4xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<16x16x4xi16>
+    }
+  }
+  check.return
+}

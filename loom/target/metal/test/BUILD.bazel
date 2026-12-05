@@ -28,6 +28,13 @@ loom_test(
 )
 
 loom_test(
+    name = "bfloat_payloads_tests",
+    srcs = ["bfloat_payloads.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "rodata_tests",
     srcs = ["rodata.loom"],
     benchmark_smoke = False,
