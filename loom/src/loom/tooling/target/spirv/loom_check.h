@@ -18,9 +18,6 @@ extern "C" {
 // Emits target-low SPIR-V modules and compares external-tool disassembly.
 extern const loom_check_emit_provider_t loom_spirv_loom_check_emit_provider;
 
-// Emits Metal Shading Language source for `emit msl` fixtures.
-extern const loom_check_emit_provider_t loom_spirv_loom_check_msl_emit_provider;
-
 // Probes SPIR-V external-tool requirements.
 extern const loom_check_requirement_provider_t
     loom_spirv_loom_check_requirement_provider;

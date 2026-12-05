@@ -11,7 +11,6 @@
 static const loom_check_emit_provider_t* const kLoomSpirvCheckEmitProviders[] =
     {
         &loom_spirv_loom_check_emit_provider,
-        &loom_spirv_loom_check_msl_emit_provider,
 };
 
 static const loom_check_requirement_provider_t* const
