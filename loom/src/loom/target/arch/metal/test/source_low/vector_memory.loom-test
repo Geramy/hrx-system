@@ -69,7 +69,7 @@ kernel.def target(@target) @predicate_broadcast() {
 low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @predicate_broadcast() asm {
   %output = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
   %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
-  %lane_i32 = bitcast %lane : reg<metal.value : i32>
+  %lane_i32 = trunc %lane : reg<metal.value : i32>
   %22 = const 1 : reg<metal.value : i32>
   %parity = and %lane_i32, %22 : reg<metal.value : i32>
   %zero = const 0 : reg<metal.value : i32>

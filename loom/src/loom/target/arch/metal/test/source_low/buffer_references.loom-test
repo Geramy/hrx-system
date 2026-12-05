@@ -133,7 +133,7 @@ low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, 
   %42 = const 0 : reg<metal.value : offset>
   %43 = ptr.offset.device %control, %42
   %word = load.device %43 {alignment = 4} : reg<metal.value : i32>
-  %count = bitcast %word : reg<metal.value : index>
+  %count = sext %word : reg<metal.value : index>
   %zero = const 0 : reg<metal.value : i32>
   %use = icmp.ne %word, %zero : reg<metal.value : i1>
   %storage = storage_address %37 : low.storage<private> -> reg<metal.ptr.thread>

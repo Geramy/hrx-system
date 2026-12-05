@@ -31,7 +31,7 @@ low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, 
   %halves = load.device %14 {alignment = 2} : reg<metal.value : vector<4xi16>>
   %indices = sext %halves : reg<metal.value : vector<4xindex>>
   %offsets = zext %halves : reg<metal.value : vector<4xoffset>>
-  %signed = bitcast %indices : reg<metal.value : vector<4xi32>>
+  %signed = trunc %indices : reg<metal.value : vector<4xi32>>
   %unsigned = trunc %offsets : reg<metal.value : vector<4xi32>>
   %21 = ptr.offset.device %output, %13
   store.device %21, %signed {alignment = 4}
