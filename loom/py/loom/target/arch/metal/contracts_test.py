@@ -384,11 +384,17 @@ def test_wide_lane_rows_gate_on_the_tensor_operation_feature_first():
             vector.vector_extract,
             vector.vector_insert,
             vector.vector_splat,
+            vector.vector_splatf,
         )
         for rule in _rules(source_op)
         if any(guard.kind is GuardKind.DESCRIPTOR_AVAILABLE for guard in rule.guards)
     ]
-    assert wide_rules
+    assert {rule.source_op for rule in wide_rules} == {
+        vector.vector_extract,
+        vector.vector_insert,
+        vector.vector_splat,
+        vector.vector_splatf,
+    }
     for rule in wide_rules:
         assert rule.guards[0].kind is GuardKind.DESCRIPTOR_AVAILABLE
         assert rule.guards[0].field == "metal.tensor_ops_matmul2d"

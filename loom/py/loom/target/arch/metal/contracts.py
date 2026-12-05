@@ -341,12 +341,26 @@ def _splat_constant_rules() -> tuple[DescriptorRule, ...]:
             ValueProject.float_bits("result"),
         ),
     ):
-        for element in elements:
+        for element, result_type, guards in (
+            *(
+                (element, _vector((element,)), ())
+                for element in elements
+            ),
+            *(
+                (element, _wide_vector(element), (_tensor_ops_guard(),))
+                for element in elements
+                if source_op is vector.vector_splatf and element in _FLOAT_ELEMENTS
+            ),
+        ):
             rules.append(
                 DescriptorRule(
                     source_op=source_op,
                     descriptor=_descriptor("metal.splat"),
-                    guards=(Guard.value_type("result", _vector((element,))), exact_guard),
+                    guards=(
+                        *guards,
+                        Guard.value_type("result", result_type),
+                        exact_guard,
+                    ),
                     emit=(
                         _emit(
                             "metal.const",
@@ -1213,17 +1227,25 @@ def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
     return tuple(rules)
 
 
+def _tensor_ops_guard() -> Guard:
+    return Guard.descriptor_available(_descriptor("metal.tensor_ops_matmul2d"))
+
+
+def _wide_vector(element: str) -> Vector:
+    # Tensor-operation fragments past the general carrier (lower/registry.c).
+    return Vector(
+        element,
+        minimum_lanes=_MAXIMUM_VECTOR_LANES + 1,
+        maximum_lanes=_WIDE_VECTOR_LANES,
+    )
+
+
 def _wide_vector_lane_rules() -> tuple[DescriptorRule, ...]:
-    tensor_ops = Guard.descriptor_available(_descriptor("metal.tensor_ops_matmul2d"))
+    tensor_ops = _tensor_ops_guard()
     rules: list[DescriptorRule] = []
     for element in _FLOAT_ELEMENTS:
-        wide_type = Vector(
-            element,
-            minimum_lanes=_MAXIMUM_VECTOR_LANES + 1,
-            maximum_lanes=_WIDE_VECTOR_LANES,
-        )
         for rule in _vector_lane_element_rules(
-            element, vector_type=wide_type, from_elements=False
+            element, vector_type=_wide_vector(element), from_elements=False
         ):
             rules.append(replace(rule, guards=(tensor_ops, *rule.guards)))
     return tuple(rules)

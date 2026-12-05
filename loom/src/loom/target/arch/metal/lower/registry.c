@@ -8,6 +8,8 @@
 #include "loom/error/error_catalog.h"
 #include "loom/ir/context.h"
 #include "loom/ir/module.h"
+#include "loom/ops/vector/fragment.h"
+#include "loom/ops/vector/ops.h"
 #include "loom/ops/view/ops.h"
 #include "loom/target/arch/metal/contracts/air_core.h"
 #include "loom/target/arch/metal/contracts/air_core_lower_rules.h"
@@ -22,6 +24,7 @@
 #include "loom/target/arch/metal/lower/source_representation.h"
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/util/fact_extensions.h"
+#include "loom/util/fact_table.h"
 
 static bool loom_metal_scalar_type_is_value(loom_scalar_type_t scalar_type) {
   switch (scalar_type) {
@@ -94,14 +97,39 @@ static bool loom_metal_source_type_is_wide_value(loom_type_t source_type) {
   }
 }
 
+// A wide value is carried whole only as a tensor-operation matrix fragment or
+// the payload a vector.fragment interprets as one. Every other wide value keeps
+// the 16-lane vector banks its operations have rows for, as on targets without
+// neural accelerators.
+static bool loom_metal_value_is_matrix_fragment(
+    const loom_module_t* module, const loom_value_fact_table_t* fact_table,
+    loom_value_id_t value_id) {
+  if (module == NULL || value_id == LOOM_VALUE_ID_INVALID) {
+    return false;
+  }
+  loom_vector_fragment_fact_t fragment;
+  if (fact_table != NULL &&
+      loom_vector_fragment_fact_query_value_facts(
+          &fact_table->context,
+          loom_value_fact_table_lookup(fact_table, value_id), &fragment) &&
+      loom_vector_fragment_fact_has_matrix_shape(fragment)) {
+    return true;
+  }
+  const loom_value_t* value = loom_module_value(module, value_id);
+  const loom_use_t* use = NULL;
+  loom_value_for_each_use(value, use) {
+    if (loom_vector_fragment_isa(loom_use_user_op(*use))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool loom_metal_source_vector_carrier_supported(
     void* user_data, const loom_target_facts_t* target_facts,
     const loom_module_t* module, const loom_value_fact_table_t* fact_table,
     loom_value_id_t value_id, loom_type_t source_type) {
   (void)user_data;
-  (void)module;
-  (void)fact_table;
-  (void)value_id;
   if (loom_metal_source_type_is_value(source_type)) {
     return true;
   }
@@ -109,7 +137,8 @@ static bool loom_metal_source_vector_carrier_supported(
          iree_all_bits_set(
              loom_metal_target_matrix_features(target_facts->selector),
              LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS) &&
-         loom_metal_source_type_is_wide_value(source_type);
+         loom_metal_source_type_is_wide_value(source_type) &&
+         loom_metal_value_is_matrix_fragment(module, fact_table, value_id);
 }
 
 static iree_status_t loom_metal_map_type(void* user_data,

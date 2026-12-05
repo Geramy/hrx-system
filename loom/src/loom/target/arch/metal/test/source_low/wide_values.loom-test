@@ -110,3 +110,70 @@ func.def target(@target) @wide_accumulator(%lhs_data: vector<16xf16>, %rhs_data:
   %last = vector.extract %product[31] : vector<32xf32> -> f32
   func.return %last : f32
 }
+
+// ====
+// RUN: emit source-low output=low
+
+// A zero accumulator for a 32x32 tensor-operation tile is one scalar constant
+// splat across the lane's 32 elements.
+metal.target<apple10> @target
+
+func.def target(@target) @zero_accumulator(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %zero = vector.splatf 0.0 : vector<32xf32>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c32, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xf16>
+  %init = vector.fragment<init> %zero shape [%c32, %c32] : vector<32xf32>
+  %product = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<32xf32>
+  %last = vector.extract %product[31] : vector<32xf32> -> f32
+  func.return %last : f32
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @zero_accumulator(%lhs: reg<metal.value : vector<16xf16>>, %rhs: reg<metal.value : vector<16xf16>>) -> (reg<metal.value : f32>) asm {
+  %14 = const 0 : reg<metal.value : f32>
+  %init = splat %14 : reg<metal.value : vector<32xf32>>
+  %product = tensor_ops_matmul2d %lhs, %rhs, %init : reg<metal.value : vector<32xf32>>
+  %last = extractelement %product, 31 : reg<metal.value : f32>
+  return %last
+}
+
+// ====
+// RUN: emit source-low output=none
+
+// Only matrix fragments are carried past 16 lanes. A 32-lane value exchanged
+// across the subgroup keeps the 16-lane vector banks it has on every family.
+metal.target<apple10> @target
+
+kernel.def target(@target) @wide_exchange() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %in_view = buffer.view %input[%origin] : buffer -> view<32x32xi8>
+  %out_view = buffer.view %output[%origin] : buffer -> view<32x32xbf16>
+  %codes = vector.load %in_view[%lane, %c0] : view<32x32xi8> -> vector<32xi8>
+  %own = vector.sitofp %codes : vector<32xi8> to vector<32xbf16>
+  %offset = scalar.constant 16 : i32
+  %lanes = scalar.constant 32 : i32
+  %peer, %valid = kernel.subgroup.shuffle<xor> %own, %offset, %lanes : vector<32xbf16>, i32, i32
+  vector.store %peer, %out_view[%lane, %c0] : vector<32xbf16>, view<32x32xbf16>
+  kernel.return
+}
+
+// ====
+// RUN: emit source-low output=none
+
+// A uniform 32-element constant that is not a matrix fragment keeps its banks.
+metal.target<apple10> @target
+
+func.def target(@target) @wide_constant(%x: vector<4x8xf32>) -> (vector<4x8xf32>) {
+  %zero = vector.splatf 0.0 : vector<4x8xf32>
+  %y = vector.maxnumf %x, %zero : vector<4x8xf32>
+  func.return %y : vector<4x8xf32>
+}
