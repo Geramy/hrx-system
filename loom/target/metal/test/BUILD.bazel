@@ -82,3 +82,10 @@ loom_test(
     benchmark_smoke = False,
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
+
+loom_test(
+    name = "workgroup_storage_tests",
+    srcs = ["workgroup_storage.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)

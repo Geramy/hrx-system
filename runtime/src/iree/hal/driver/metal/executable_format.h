@@ -17,9 +17,25 @@ extern "C" {
 // Byte length of the hidden BDA dispatch root shared with the Vulkan BDA ABI.
 #define IREE_HAL_METAL_BDA_ROOT_BYTE_LENGTH 32u
 
-// Alignment of the dispatch-owned device memory that backs workgroup storage
-// requested by a workgroup_storage metadata record.
+// Alignment of the device memory pool that backs workgroup storage requested
+// by a workgroup_storage_pool metadata record.
 #define IREE_HAL_METAL_WORKGROUP_STORAGE_ALIGNMENT 256u
+
+// Pool descriptor written into buffer(0) at the offset named by a
+// workgroup_storage_pool record. The pool holds |slot_count| slots of the
+// record's byte length starting at |base_address|, followed by |slot_count|
+// uint32_t occupancy words that are zero while their slot is free. Each
+// workgroup claims a free slot when it starts and frees it when its last
+// work-item exits, so the pool is independent of the dispatch grid and serves
+// direct and indirect dispatches alike.
+typedef struct iree_hal_metal_workgroup_storage_pool_descriptor_t {
+  // GPU address of slot 0, aligned to
+  // IREE_HAL_METAL_WORKGROUP_STORAGE_ALIGNMENT.
+  uint64_t base_address;
+  // Number of slots and of occupancy words.
+  uint32_t slot_count;
+  uint32_t reserved;
+} iree_hal_metal_workgroup_storage_pool_descriptor_t;
 
 // Metal Shading Language version requested by the executable header.
 typedef enum iree_hal_metal_language_version_e {
@@ -83,12 +99,13 @@ typedef struct iree_hal_metal_export_metadata_t {
   // Byte length of HAL inline constants accepted by the export.
   uint32_t constant_byte_length;
 
-  // Byte offset in buffer(0) of the 64-bit device address of dispatch-owned
-  // workgroup storage; valid when |workgroup_storage_byte_length| is nonzero.
+  // Byte offset in buffer(0) of the
+  // iree_hal_metal_workgroup_storage_pool_descriptor_t; valid when
+  // |workgroup_storage_byte_length| is nonzero.
   uint32_t workgroup_storage_offset;
 
-  // Bytes of device memory each workgroup of a dispatch owns, or zero when
-  // the export keeps all workgroup storage in threadgroup memory.
+  // Bytes of one workgroup storage pool slot, or zero when the export keeps
+  // all workgroup storage in threadgroup memory.
   uint32_t workgroup_storage_byte_length;
 
   // Whether |binding_count| was explicitly declared.
@@ -151,7 +168,7 @@ typedef struct iree_hal_metal_executable_info_t {
 //   // iree.metal.bda.v1[<name>].constant_offset=<byte_offset>
 //   // iree.metal.bda.v1[<name>].constant_length=<byte_length>
 //   // iree.metal.bda.v1[<name>].bindings=<count>
-//   // iree.metal.bda.v1[<name>].workgroup_storage=<byte_offset>,<bytes>
+//   // iree.metal.bda.v1[<name>].workgroup_storage_pool=<byte_offset>,<bytes>
 //   // iree.metal.bda.v1[<name>].binding.<ordinal>=<alignment>,<min_length>
 //   // iree.metal.bda.parameters.v1[<name>]=<parameter>[;<parameter>...]
 //
@@ -171,6 +188,25 @@ iree_status_t iree_hal_metal_executable_info_parse(
 // Releases storage owned by |info|.
 void iree_hal_metal_executable_info_deinitialize(
     iree_hal_metal_executable_info_t* info, iree_allocator_t host_allocator);
+
+// Layout of the workgroup storage pool of an export with a
+// workgroup_storage_pool record.
+typedef struct iree_hal_metal_workgroup_storage_pool_layout_t {
+  // Number of slots: enough for every threadgroup of the export's workgroup
+  // size that the device can keep resident.
+  uint32_t slot_count;
+  // Byte offset of the occupancy words: slot_count * slot byte length.
+  uint64_t occupancy_offset;
+  // Total byte length: the slots followed by slot_count uint32_t words.
+  uint64_t byte_length;
+} iree_hal_metal_workgroup_storage_pool_layout_t;
+
+// Returns the pool layout for |metadata| on a device keeping at most
+// |resident_thread_capacity| work-items resident.
+iree_hal_metal_workgroup_storage_pool_layout_t
+iree_hal_metal_workgroup_storage_pool_layout(
+    const iree_hal_metal_export_metadata_t* metadata,
+    uint32_t resident_thread_capacity);
 
 #ifdef __cplusplus
 }  // extern "C"

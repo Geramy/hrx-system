@@ -39,8 +39,8 @@ extern "C" {
 // Byte length of the dispatch root at the start of buffer(0).
 #define LOOM_METAL_AIR_DISPATCH_ROOT_BYTE_LENGTH 32u
 
-// Alignment of the dispatch device memory holding workgroup storage that
-// exceeds threadgroup memory (see the workgroup_storage metadata record).
+// Alignment of the device memory pool holding workgroup storage that exceeds
+// threadgroup memory (see the workgroup_storage_pool metadata record).
 #define LOOM_METAL_AIR_WORKGROUP_STORAGE_ALIGNMENT 256u
 
 typedef struct loom_metal_air_kernel_options_t {

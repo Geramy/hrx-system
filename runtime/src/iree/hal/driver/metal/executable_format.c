@@ -228,7 +228,7 @@ typedef struct iree_hal_metal_export_parse_state_t {
   bool has_root_layout;
   bool has_constant_offset;
   bool has_constant_byte_length;
-  bool has_workgroup_storage;
+  bool has_workgroup_storage_pool;
   bool has_binding_count;
   bool has_binding_requirements;
 } iree_hal_metal_export_parse_state_t;
@@ -449,23 +449,25 @@ static iree_status_t iree_hal_metal_parse_bda_field(
   }
 
   if (iree_string_view_consume_prefix(&value,
-                                      IREE_SV("workgroup_storage="))) {
-    if (export_state->has_workgroup_storage) {
+                                      IREE_SV("workgroup_storage_pool="))) {
+    if (export_state->has_workgroup_storage_pool) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
-          "Metal BDA metadata workgroup storage is duplicated");
+          "Metal BDA metadata workgroup storage pool is duplicated");
     }
-    export_state->has_workgroup_storage = true;
+    export_state->has_workgroup_storage_pool = true;
     IREE_RETURN_IF_ERROR(iree_hal_metal_parse_metadata_pair_u32_u32(
-        value, "workgroup_storage", &metadata->workgroup_storage_offset,
+        value, "workgroup_storage_pool", &metadata->workgroup_storage_offset,
         &metadata->workgroup_storage_byte_length));
     if (metadata->workgroup_storage_byte_length == 0 ||
         (metadata->workgroup_storage_offset % sizeof(uint64_t)) != 0 ||
-        metadata->workgroup_storage_offset > UINT32_MAX - sizeof(uint64_t)) {
+        metadata->workgroup_storage_offset >
+            UINT32_MAX -
+                sizeof(iree_hal_metal_workgroup_storage_pool_descriptor_t)) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
-          "Metal BDA metadata workgroup storage needs a nonzero length and an "
-          "8-byte aligned address offset");
+          "Metal BDA metadata workgroup storage pool needs a nonzero slot "
+          "length and an 8-byte aligned descriptor offset");
     }
     return iree_ok_status();
   }
@@ -631,7 +633,9 @@ static iree_status_t iree_hal_metal_validate_export(
   }
   if (metadata->workgroup_storage_byte_length != 0) {
     const uint64_t address_begin = metadata->workgroup_storage_offset;
-    const uint64_t address_end = address_begin + sizeof(uint64_t);
+    const uint64_t address_end =
+        address_begin +
+        sizeof(iree_hal_metal_workgroup_storage_pool_descriptor_t);
     if ((metadata->root_offset < address_end && address_begin < root_end) ||
         (metadata->constant_byte_length != 0 &&
          metadata->constant_offset < address_end &&
@@ -940,4 +944,21 @@ iree_status_t iree_hal_metal_executable_info_parse(
     iree_hal_metal_executable_info_deinitialize(out_info, host_allocator);
   }
   return status;
+}
+
+iree_hal_metal_workgroup_storage_pool_layout_t
+iree_hal_metal_workgroup_storage_pool_layout(
+    const iree_hal_metal_export_metadata_t* metadata,
+    uint32_t resident_thread_capacity) {
+  const uint64_t threads = (uint64_t)metadata->workgroup_size[0] *
+                           metadata->workgroup_size[1] *
+                           metadata->workgroup_size[2];
+  const uint64_t slot_count =
+      iree_max(1, (resident_thread_capacity + threads - 1) / threads);
+  iree_hal_metal_workgroup_storage_pool_layout_t layout = {
+      .slot_count = (uint32_t)slot_count,
+      .occupancy_offset = slot_count * metadata->workgroup_storage_byte_length,
+  };
+  layout.byte_length = layout.occupancy_offset + slot_count * sizeof(uint32_t);
+  return layout;
 }

@@ -9,6 +9,8 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include "iree/hal/driver/metal/slab_provider.h"
+
 typedef struct iree_hal_metal_executable_t {
   iree_hal_executable_t base;
   iree_allocator_t host_allocator;
@@ -20,6 +22,8 @@ typedef struct iree_hal_metal_executable_t {
   iree_host_size_t pipeline_count;
   // Compiled exports in metadata order.
   iree_hal_metal_pipeline_t* pipelines;
+  // Retained; keeps workgroup storage pools resident until destruction.
+  iree_hal_slab_provider_t* slab_provider;
   // + trailing pipelines[] and source copy
 } iree_hal_metal_executable_t;
 
@@ -117,9 +121,53 @@ static iree_status_t iree_hal_metal_executable_compile_library(
   return iree_ok_status();
 }
 
+// Allocates the export's workgroup storage pool: enough slots for every
+// threadgroup of the export the device can keep resident, followed by their
+// zeroed occupancy words. A workgroup therefore never waits for a slot held by
+// a workgroup that is not resident, and the pool size is independent of the
+// dispatch grid.
+static iree_status_t iree_hal_metal_executable_create_workgroup_storage_pool(
+    const iree_hal_metal_executable_device_t* device,
+    const iree_hal_metal_export_metadata_t* metadata, iree_hal_metal_pipeline_t* pipeline) {
+  const iree_hal_metal_workgroup_storage_pool_layout_t layout =
+      iree_hal_metal_workgroup_storage_pool_layout(metadata, device->resident_thread_capacity);
+  if (layout.byte_length > device->device.maxBufferLength) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "Metal export '%.*s' workgroup storage pool of %u slots of %u bytes "
+                            "exceeds the maximum buffer length",
+                            (int)metadata->name.size, metadata->name.data, layout.slot_count,
+                            metadata->workgroup_storage_byte_length);
+  }
+  id<MTLBuffer> pool = [device->device
+      newBufferWithLength:(NSUInteger)layout.byte_length
+                  options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+  if (!pool) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "Metal failed to allocate %" PRIu64
+                            " bytes of workgroup storage for export '%.*s'",
+                            layout.byte_length, (int)metadata->name.size, metadata->name.data);
+  }
+  if ((pool.gpuAddress % IREE_HAL_METAL_WORKGROUP_STORAGE_ALIGNMENT) != 0) {
+    [pool release];
+    return iree_make_status(IREE_STATUS_INTERNAL, "Metal buffer address is not aligned to %u bytes",
+                            IREE_HAL_METAL_WORKGROUP_STORAGE_ALIGNMENT);
+  }
+  memset((uint8_t*)pool.contents + layout.occupancy_offset, 0,
+         (size_t)(layout.byte_length - layout.occupancy_offset));
+  iree_hal_metal_slab_provider_make_resident(device->slab_provider, pool);
+  pipeline->workgroup_storage_pool = pool;
+  pipeline->workgroup_storage_pool_descriptor =
+      (iree_hal_metal_workgroup_storage_pool_descriptor_t){
+          .base_address = pool.gpuAddress,
+          .slot_count = layout.slot_count,
+      };
+  return iree_ok_status();
+}
+
 static iree_status_t iree_hal_metal_executable_create_pipeline(
-    id<MTLDevice> device, id<MTLLibrary> library, const iree_hal_metal_export_metadata_t* metadata,
-    iree_hal_metal_pipeline_t* out_pipeline) {
+    const iree_hal_metal_executable_device_t* executable_device, id<MTLLibrary> library,
+    const iree_hal_metal_export_metadata_t* metadata, iree_hal_metal_pipeline_t* out_pipeline) {
+  id<MTLDevice> device = executable_device->device;
   NSString* name = [[[NSString alloc] initWithBytes:metadata->name.data
                                              length:metadata->name.size
                                            encoding:NSUTF8StringEncoding] autorelease];
@@ -174,12 +222,20 @@ static iree_status_t iree_hal_metal_executable_create_pipeline(
   if (metadata->workgroup_storage_byte_length != 0) {
     out_pipeline->push_block_length =
         iree_max(out_pipeline->push_block_length,
-                 metadata->workgroup_storage_offset + (uint32_t)sizeof(uint64_t));
+                 metadata->workgroup_storage_offset +
+                     (uint32_t)sizeof(iree_hal_metal_workgroup_storage_pool_descriptor_t));
+    iree_status_t status = iree_hal_metal_executable_create_workgroup_storage_pool(
+        executable_device, metadata, out_pipeline);
+    if (!iree_status_is_ok(status)) {
+      [out_pipeline->pipeline_state release];
+      out_pipeline->pipeline_state = nil;
+    }
+    return status;
   }
   return iree_ok_status();
 }
 
-iree_status_t iree_hal_metal_executable_create(id<MTLDevice> device,
+iree_status_t iree_hal_metal_executable_create(const iree_hal_metal_executable_device_t* device,
                                                const iree_hal_queue_family_t* queue_family,
                                                const iree_hal_executable_load_params_t* params,
                                                iree_allocator_t host_allocator,
@@ -208,6 +264,8 @@ iree_status_t iree_hal_metal_executable_create(id<MTLDevice> device,
   iree_hal_executable_initialize(queue_family, &iree_hal_metal_executable_vtable,
                                  &executable->base);
   executable->host_allocator = host_allocator;
+  executable->slab_provider = device->slab_provider;
+  iree_hal_slab_provider_retain(executable->slab_provider);
   uint8_t* source_copy = (uint8_t*)executable + sizeof(*executable);
   memcpy(source_copy, params->executable_data.data, source_length);
 
@@ -222,7 +280,7 @@ iree_status_t iree_hal_metal_executable_create(id<MTLDevice> device,
     if (iree_status_is_ok(status)) {
       memset(executable->pipelines, 0,
              executable->info.export_count * sizeof(executable->pipelines[0]));
-      status = iree_hal_metal_executable_compile_library(device, &executable->info,
+      status = iree_hal_metal_executable_compile_library(device->device, &executable->info,
                                                          &executable->library);
     }
     for (iree_host_size_t i = 0; iree_status_is_ok(status) && i < executable->info.export_count;
@@ -249,8 +307,15 @@ static void iree_hal_metal_executable_destroy(iree_hal_executable_t* base_execut
   iree_allocator_t host_allocator = executable->host_allocator;
   IREE_TRACE_ZONE_BEGIN(z0);
   for (iree_host_size_t i = 0; i < executable->pipeline_count; ++i) {
-    [executable->pipelines[i].pipeline_state release];
+    iree_hal_metal_pipeline_t* pipeline = &executable->pipelines[i];
+    if (pipeline->workgroup_storage_pool) {
+      iree_hal_metal_slab_provider_evict(executable->slab_provider,
+                                         pipeline->workgroup_storage_pool);
+      [pipeline->workgroup_storage_pool release];
+    }
+    [pipeline->pipeline_state release];
   }
+  iree_hal_slab_provider_release(executable->slab_provider);
   iree_allocator_free(host_allocator, executable->pipelines);
   [executable->library release];
   iree_hal_metal_executable_info_deinitialize(&executable->info, host_allocator);

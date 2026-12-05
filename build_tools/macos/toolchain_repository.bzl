@@ -7,7 +7,7 @@ load("//build_tools/bazel:elf_dynamic_library_closure.bzl", "elf_loader_environm
 
 # Frameworks with repository consumers. Each exposes its SDK-owned header and
 # link dependency closure without adding unrelated frameworks to build actions.
-_SDK_FRAMEWORKS = ["CoreFoundation", "CoreGraphics", "Foundation", "Metal"]
+_SDK_FRAMEWORKS = ["CoreFoundation", "CoreGraphics", "Foundation", "IOKit", "Metal"]
 
 _WRAPPER = """#!/bin/sh
 set -eu

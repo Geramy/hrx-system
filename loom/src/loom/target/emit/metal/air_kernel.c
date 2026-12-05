@@ -123,21 +123,29 @@ typedef struct loom_metal_air_kernel_state_t {
   // Phi of every low block argument, by value ordinal; NONE elsewhere. An i1
   // argument is carried by an i8 phi and redefined by a trunc in its block.
   loom_metal_air_value_t* phis;
-  // AIR block of every low block, by region index.
+  // AIR block of every low block, by region index. blocks[0] is the AIR entry.
   loom_metal_air_block_t* blocks;
+  // AIR block receiving the low entry block's operations: blocks[0], or the
+  // block where a prologue with control flow continues.
+  loom_metal_air_block_t body_entry;
   // True for blocks entered by a back edge.
   bool* loop_headers;
   // Number of threadgroup globals emitted, for unique names.
   uint32_t threadgroup_global_count;
-  // Bytes of each workgroup's slice of dispatch device memory when the
-  // kernel's workgroup storage exceeds threadgroup memory, or zero when its
-  // reservations are addrspace(3) globals.
+  // Bytes of each slot of the device memory pool backing workgroup storage
+  // when the kernel's workgroup storage exceeds threadgroup memory, or zero
+  // when its reservations are addrspace(3) globals.
   uint32_t workgroup_storage_bytes;
-  // Push block byte offset of the dispatch device memory base address; valid
-  // when |workgroup_storage_bytes| is nonzero.
+  // Push block byte offset of the pool descriptor (64-bit base address, then
+  // 32-bit slot count); valid when |workgroup_storage_bytes| is nonzero.
   uint32_t workgroup_storage_offset;
   // Largest reservation alignment in device-memory-backed workgroup storage.
   uint32_t workgroup_storage_alignment;
+  // Occupancy word (device i32) of the pool slot this workgroup holds, and the
+  // threadgroup i32 counting its work-items that have not yet exited; NONE
+  // unless |workgroup_storage_bytes| is nonzero.
+  loom_metal_air_value_t workgroup_slot_word;
+  loom_metal_air_value_t workgroup_live_count;
   const loom_region_t* body;
 
   loom_metal_air_value_t function;
@@ -603,9 +611,9 @@ static uint64_t loom_metal_air_workgroup_storage_length(
 }
 
 // Apple GPUs provide 32 KiB of threadgroup memory. A kernel needing more keeps
-// every reservation in a per-workgroup slice of device memory the dispatch
-// provides: workgroup pointers become device pointers and its barriers also
-// order device memory.
+// every reservation in a slot of a device memory pool the dispatch provides:
+// workgroup pointers become device pointers and its barriers also order device
+// memory.
 static void loom_metal_air_plan_workgroup_storage(
     loom_metal_air_kernel_state_t* state) {
   uint64_t max_alignment = 1;
@@ -615,7 +623,7 @@ static void loom_metal_air_plan_workgroup_storage(
       byte_length > UINT32_MAX / 2) {
     return;
   }
-  // Slices start at multiples of the stride from a base the dispatch aligns
+  // Slots start at multiples of the stride from a base the dispatch aligns
   // to LOOM_METAL_AIR_WORKGROUP_STORAGE_ALIGNMENT.
   state->workgroup_storage_alignment = (uint32_t)iree_max(16, max_alignment);
   state->workgroup_storage_bytes = (uint32_t)iree_host_align(
@@ -623,10 +631,73 @@ static void loom_metal_air_plan_workgroup_storage(
   state->threadgroup_pointer_type = state->device_pointer_type;
 }
 
-// Defines every workgroup reservation as an offset into this workgroup's
-// slice: base + linear_workgroup_id * workgroup_storage_bytes.
+// Adds an internal addrspace(3) i32 named <export>.<suffix>.
+static iree_status_t loom_metal_air_add_threadgroup_word(
+    loom_metal_air_kernel_state_t* state, const char* suffix,
+    loom_metal_air_value_t* out_global) {
+  loom_metal_air_value_t initializer = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_undef(state->air, state->i32_type, &initializer));
+  char name[160];
+  snprintf(name, sizeof(name), "%.*s.%s", (int)state->options->export_name.size,
+           state->options->export_name.data, suffix);
+  const loom_metal_air_global_options_t options = {
+      .name = iree_make_cstring_view(name),
+      .value_type = state->i32_type,
+      .address_space = LOOM_METAL_AIR_ADDRESS_SPACE_THREADGROUP,
+      .initializer = initializer,
+      .alignment = 4,
+      .is_constant = false,
+      .linkage = LOOM_METAL_AIR_LINKAGE_INTERNAL,
+  };
+  return loom_metal_air_module_add_global(state->air, &options, out_global);
+}
+
+// air.atomic.fence ordering device memory with sequential consistency at
+// |scope| (1 threadgroup, 2 device).
+static iree_status_t loom_metal_air_fence_device_memory(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    uint32_t scope) {
+  loom_metal_air_value_t args[3];
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 1, &args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 5, &args[1]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, scope, &args[2]));
+  return loom_metal_air_call(state, block, "air.atomic.fence",
+                             LOOM_METAL_AIR_NONE, args, 3,
+                             LOOM_METAL_AIR_ATTRS_ATOMIC, NULL);
+}
+
+// Returns |base| + |index| * |stride| (i64 values) as |pointer_type|.
+static iree_status_t loom_metal_air_scaled_address(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t base, loom_metal_air_value_t index, uint64_t stride,
+    loom_metal_air_type_t pointer_type, loom_metal_air_value_t* out_pointer) {
+  loom_metal_air_value_t scale = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, stride, &scale));
+  loom_metal_air_value_t address = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_MUL, 0, index, scale, &address));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_ADD, 0, base, address, &address));
+  return loom_metal_air_build_cast(state->air, block,
+                                   LOOM_METAL_AIR_CAST_INTTOPTR, address,
+                                   pointer_type, out_pointer);
+}
+
+// Acquires a slot of the dispatch's workgroup storage pool and defines every
+// workgroup reservation as an offset into it. The pool descriptor in the push
+// block holds the base address and the slot count N; the pool is N slots of
+// workgroup_storage_bytes followed by N i32 occupancy words, zero when free.
+// The first work-item claims a free slot by exchanging 1 into occupancy words
+// from linear_workgroup_id % N onward and publishes it through threadgroup
+// memory; the last work-item to exit frees it
+// (loom_metal_air_emit_workgroup_storage_exit). The runtime sizes N to at
+// least the resident threadgroup capacity, so the scan only passes slots held
+// by other resident workgroups and never waits for one that is not resident.
+// The prologue continues in |*inout_block|.
 static iree_status_t loom_metal_air_define_workgroup_storage(
-    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t entry) {
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t* inout_block) {
   if (state->workgroup_storage_alignment >
       LOOM_METAL_AIR_WORKGROUP_STORAGE_ALIGNMENT) {
     return loom_metal_air_reject(
@@ -634,20 +705,52 @@ static iree_status_t loom_metal_air_define_workgroup_storage(
         "workgroup storage beyond threadgroup memory aligned to at most 256 "
         "bytes");
   }
+  const loom_metal_air_block_t entry = *inout_block;
   loom_metal_air_value_t base = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_load_push(state, entry,
                                                 state->workgroup_storage_offset,
                                                 state->i64_type, 8, &base));
+  loom_metal_air_value_t slot_count = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_load_push(
+      state, entry, state->workgroup_storage_offset + 8, state->i32_type, 8,
+      &slot_count));
   const loom_metal_air_value_t position = loom_metal_air_function_parameter(
       state->air, state->function,
       LOOM_METAL_AIR_PARAM_THREADGROUP_POSITION_IN_GRID);
   const loom_metal_air_value_t count = loom_metal_air_function_parameter(
       state->air, state->function, LOOM_METAL_AIR_PARAM_THREADGROUPS_PER_GRID);
-  // linear = x + count.x * (y + count.y * z), in 64 bits.
+  const loom_metal_air_value_t local_position =
+      loom_metal_air_function_parameter(
+          state->air, state->function,
+          LOOM_METAL_AIR_PARAM_THREAD_POSITION_IN_THREADGROUP);
+  const loom_metal_air_value_t size = loom_metal_air_function_parameter(
+      state->air, state->function,
+      LOOM_METAL_AIR_PARAM_THREADS_PER_THREADGROUP);
+  // linear = x + count.x * (y + count.y * z), in 64 bits; the first work-item
+  // has local position (0, 0, 0); |threads| = size.x * size.y * size.z.
   loom_metal_air_value_t linear = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t local_bits = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t threads = LOOM_METAL_AIR_NONE;
   for (int dim = 2; dim >= 0; --dim) {
     loom_metal_air_value_t lane = LOOM_METAL_AIR_NONE;
     IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, (uint32_t)dim, &lane));
+    loom_metal_air_value_t local = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
+        state->air, entry, local_position, lane, &local));
+    loom_metal_air_value_t extent = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
+        state->air, entry, size, lane, &extent));
+    if (local_bits == LOOM_METAL_AIR_NONE) {
+      local_bits = local;
+      threads = extent;
+    } else {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_air_build_binop(state->air, entry, LOOM_METAL_AIR_BINOP_OR,
+                                     0, local_bits, local, &local_bits));
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+          state->air, entry, LOOM_METAL_AIR_BINOP_MUL, 0, threads, extent,
+          &threads));
+    }
     loom_metal_air_value_t component = LOOM_METAL_AIR_NONE;
     IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
         state->air, entry, position, lane, &component));
@@ -658,32 +761,138 @@ static iree_status_t loom_metal_air_define_workgroup_storage(
       linear = component;
       continue;
     }
-    loom_metal_air_value_t extent = LOOM_METAL_AIR_NONE;
+    loom_metal_air_value_t grid_extent = LOOM_METAL_AIR_NONE;
     IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
-        state->air, entry, count, lane, &extent));
+        state->air, entry, count, lane, &grid_extent));
     IREE_RETURN_IF_ERROR(
         loom_metal_air_build_cast(state->air, entry, LOOM_METAL_AIR_CAST_ZEXT,
-                                  extent, state->i64_type, &extent));
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(state->air, entry,
-                                                    LOOM_METAL_AIR_BINOP_MUL, 0,
-                                                    linear, extent, &linear));
+                                  grid_extent, state->i64_type, &grid_extent));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_build_binop(state->air, entry, LOOM_METAL_AIR_BINOP_MUL,
+                                   0, linear, grid_extent, &linear));
     IREE_RETURN_IF_ERROR(
         loom_metal_air_build_binop(state->air, entry, LOOM_METAL_AIR_BINOP_ADD,
                                    0, linear, component, &linear));
   }
+  loom_metal_air_value_t slot_count64 = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, entry, LOOM_METAL_AIR_CAST_ZEXT,
+                                slot_count, state->i64_type, &slot_count64));
+  loom_metal_air_value_t start = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_binop(state->air, entry, LOOM_METAL_AIR_BINOP_UREM,
+                                 0, linear, slot_count64, &start));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, entry, LOOM_METAL_AIR_CAST_TRUNC,
+                                start, state->i32_type, &start));
+  // The occupancy words follow the N slots.
   loom_metal_air_value_t stride = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
       state->air, state->i64_type, state->workgroup_storage_bytes, &stride));
-  loom_metal_air_value_t address = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(state->air, entry,
-                                                  LOOM_METAL_AIR_BINOP_MUL, 0,
-                                                  linear, stride, &address));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
-      state->air, entry, LOOM_METAL_AIR_BINOP_ADD, 0, base, address, &address));
-  loom_metal_air_value_t slice = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t table = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
-      loom_metal_air_build_cast(state->air, entry, LOOM_METAL_AIR_CAST_INTTOPTR,
-                                address, state->device_pointer_type, &slice));
+      loom_metal_air_build_binop(state->air, entry, LOOM_METAL_AIR_BINOP_MUL, 0,
+                                 slot_count64, stride, &table));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, entry, LOOM_METAL_AIR_BINOP_ADD, 0, base, table, &table));
+  loom_metal_air_type_t word_pointer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      state->air, state->i32_type, LOOM_METAL_AIR_ADDRESS_SPACE_DEVICE,
+      &word_pointer_type));
+  loom_metal_air_value_t zero = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0, &zero));
+  loom_metal_air_value_t one = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 1, &one));
+  loom_metal_air_value_t is_first = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, entry,
+                                                LOOM_METAL_AIR_ICMP_EQ, 0,
+                                                local_bits, zero, &is_first));
+  loom_metal_air_value_t published_slot = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_add_threadgroup_word(
+      state, "workgroup_slot", &published_slot));
+  IREE_RETURN_IF_ERROR(loom_metal_air_add_threadgroup_word(
+      state, "workgroup_live", &state->workgroup_live_count));
+
+  loom_metal_air_block_t scan = LOOM_METAL_AIR_NONE;
+  loom_metal_air_block_t claimed = LOOM_METAL_AIR_NONE;
+  loom_metal_air_block_t join = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_function_append_block(state->air, state->function, &scan));
+  IREE_RETURN_IF_ERROR(loom_metal_air_function_append_block(
+      state->air, state->function, &claimed));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_function_append_block(state->air, state->function, &join));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cond_br(state->air, entry, is_first, scan, join));
+
+  // scan: slot = phi [start, next]; claim the slot whose word was zero.
+  loom_metal_air_value_t slot = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_phi(state->air, scan, state->i32_type, &slot));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_phi_add_incoming(state->air, slot, start, entry));
+  loom_metal_air_value_t slot64 = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, scan,
+                                                 LOOM_METAL_AIR_CAST_ZEXT, slot,
+                                                 state->i64_type, &slot64));
+  loom_metal_air_value_t exchange_args[5] = {LOOM_METAL_AIR_NONE, one};
+  IREE_RETURN_IF_ERROR(loom_metal_air_scaled_address(
+      state, scan, table, slot64, 4, word_pointer_type, &exchange_args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0, &exchange_args[2]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 2, &exchange_args[3]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(state->air, state->i1_type, 1,
+                                                &exchange_args[4]));
+  loom_metal_air_value_t previous = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(
+      state, scan, "air.atomic.global.xchg.i32", state->i32_type, exchange_args,
+      5, LOOM_METAL_AIR_ATTRS_ATOMIC, &previous));
+  loom_metal_air_value_t following = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, scan, LOOM_METAL_AIR_BINOP_ADD, 0, slot, one, &following));
+  loom_metal_air_value_t wraps = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(state->air, scan,
+                                                LOOM_METAL_AIR_ICMP_EQ, 0,
+                                                following, slot_count, &wraps));
+  loom_metal_air_value_t next = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_select(state->air, scan, 0, wraps,
+                                                   zero, following, &next));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_phi_add_incoming(state->air, slot, next, scan));
+  loom_metal_air_value_t was_free = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      state->air, scan, LOOM_METAL_AIR_ICMP_EQ, 0, previous, zero, &was_free));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cond_br(state->air, scan, was_free, claimed, scan));
+
+  // claimed: order the previous holder's accesses before this workgroup's,
+  // then publish the slot and the number of work-items that will exit.
+  IREE_RETURN_IF_ERROR(loom_metal_air_fence_device_memory(state, claimed, 2));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_store(state->air, claimed, slot, published_slot, 4));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_store(
+      state->air, claimed, threads, state->workgroup_live_count, 4));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_br(state->air, claimed, join));
+
+  // join: every work-item reads the slot after the barrier.
+  loom_metal_air_value_t barrier_args[2];
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 2, &barrier_args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 1, &barrier_args[1]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(state, join, "air.wg.barrier",
+                                           LOOM_METAL_AIR_NONE, barrier_args, 2,
+                                           LOOM_METAL_AIR_ATTRS_BARRIER, NULL));
+  loom_metal_air_value_t held = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_load(state->air, join, published_slot, 4, &held));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, join,
+                                                 LOOM_METAL_AIR_CAST_ZEXT, held,
+                                                 state->i64_type, &held));
+  IREE_RETURN_IF_ERROR(loom_metal_air_scaled_address(
+      state, join, table, held, 4, word_pointer_type,
+      &state->workgroup_slot_word));
+  loom_metal_air_value_t slice = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_scaled_address(
+      state, join, base, held, state->workgroup_storage_bytes,
+      state->device_pointer_type, &slice));
 
   uint64_t offset = 0;
   for (uint16_t i = 0; i < state->body->block_count; ++i) {
@@ -706,12 +915,62 @@ static iree_status_t loom_metal_air_define_workgroup_storage(
         IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
             state->air, state->i64_type, offset, &index));
         IREE_RETURN_IF_ERROR(loom_metal_air_build_gep(
-            state->air, entry, /*inbounds=*/true, slice, &index, 1, &pointer));
+            state->air, join, /*inbounds=*/true, slice, &index, 1, &pointer));
       }
       loom_metal_air_define(state, storage_id, pointer);
       offset += (uint64_t)iree_max(1, loom_low_storage_reserve_byte_length(op));
     }
   }
+  *inout_block = join;
+  return iree_ok_status();
+}
+
+// Frees the pool slot when the last work-item of the workgroup exits. Each
+// work-item orders its accesses to the slot before decrementing the live
+// count, and the one that observes 1 stores zero to the occupancy word after a
+// device-scope fence. Counting rather than a barrier keeps exits from
+// divergent control flow correct. The return continues in |*inout_block|.
+static iree_status_t loom_metal_air_emit_workgroup_storage_exit(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t* inout_block) {
+  const loom_metal_air_block_t block = *inout_block;
+  IREE_RETURN_IF_ERROR(loom_metal_air_fence_device_memory(state, block, 1));
+  loom_metal_air_value_t zero = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 0, &zero));
+  loom_metal_air_value_t one = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 1, &one));
+  loom_metal_air_value_t device_scope = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, 2, &device_scope));
+  loom_metal_air_value_t is_volatile = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i1_type, 1, &is_volatile));
+  // Relaxed threadgroup-scope decrement; the fences carry the ordering.
+  const loom_metal_air_value_t decrement_args[5] = {
+      state->workgroup_live_count, one, zero, one, is_volatile,
+  };
+  loom_metal_air_value_t remaining = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(
+      state, block, "air.atomic.local.sub.u.i32", state->i32_type,
+      decrement_args, 5, LOOM_METAL_AIR_ATTRS_ATOMIC, &remaining));
+  loom_metal_air_value_t is_last = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      state->air, block, LOOM_METAL_AIR_ICMP_EQ, 0, remaining, one, &is_last));
+  loom_metal_air_block_t release = LOOM_METAL_AIR_NONE;
+  loom_metal_air_block_t done = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_function_append_block(
+      state->air, state->function, &release));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_function_append_block(state->air, state->function, &done));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cond_br(state->air, block, is_last, release, done));
+  IREE_RETURN_IF_ERROR(loom_metal_air_fence_device_memory(state, release, 2));
+  const loom_metal_air_value_t store_args[5] = {
+      state->workgroup_slot_word, zero, zero, device_scope, is_volatile,
+  };
+  IREE_RETURN_IF_ERROR(loom_metal_air_call(
+      state, release, "air.atomic.global.store.i32", LOOM_METAL_AIR_NONE,
+      store_args, 5, LOOM_METAL_AIR_ATTRS_ATOMIC, NULL));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_br(state->air, release, done));
+  *inout_block = done;
   return iree_ok_status();
 }
 
@@ -748,7 +1007,7 @@ static uint8_t loom_metal_air_direct_byte_length(loom_type_t logical_type,
 }
 
 // Defines the direct kernel arguments, the binding table and the dispatch
-// metadata records.
+// metadata records, starting in |entry| and continuing in state->body_entry.
 static iree_status_t loom_metal_air_emit_prologue(
     loom_metal_air_kernel_state_t* state, loom_metal_air_block_t entry,
     iree_string_builder_t* metadata) {
@@ -796,7 +1055,9 @@ static iree_status_t loom_metal_air_emit_prologue(
   if (state->workgroup_storage_bytes != 0) {
     state->workgroup_storage_offset = (uint32_t)iree_host_align(
         LOOM_METAL_AIR_DISPATCH_ROOT_BYTE_LENGTH + word_count * 4u, 8);
-    IREE_RETURN_IF_ERROR(loom_metal_air_define_workgroup_storage(state, entry));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_define_workgroup_storage(state, &entry));
+    state->body_entry = entry;
   }
 
   const loom_func_type_data_t* signature =
@@ -861,8 +1122,8 @@ static iree_status_t loom_metal_air_emit_prologue(
       (unsigned)binding_count));
   if (state->workgroup_storage_bytes != 0) {
     IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
-        metadata, "%s[%.*s].workgroup_storage=%u,%u\n", prefix, (int)name.size,
-        name.data, state->workgroup_storage_offset,
+        metadata, "%s[%.*s].workgroup_storage_pool=%u,%u\n", prefix,
+        (int)name.size, name.data, state->workgroup_storage_offset,
         state->workgroup_storage_bytes));
   }
   if (signature == NULL) {
@@ -2558,6 +2819,10 @@ static iree_status_t loom_metal_air_emit_op(
     if (op->operand_count != 0) {
       return loom_metal_air_reject(state, op, "kernels without results");
     }
+    if (state->workgroup_storage_bytes != 0) {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_air_emit_workgroup_storage_exit(state, &block));
+    }
     return loom_metal_air_build_ret(state->air, block, LOOM_METAL_AIR_NONE);
   }
   if (loom_low_unreachable_isa(op)) {
@@ -2727,11 +2992,13 @@ static iree_status_t loom_metal_air_emit_body(
       }
     }
   }
+  state->body_entry = state->blocks[0];
   IREE_RETURN_IF_ERROR(
       loom_metal_air_emit_prologue(state, state->blocks[0], metadata));
   for (uint16_t i = 0; i < block_count && state->accepted; ++i) {
     const loom_block_t* block = loom_region_const_block(state->body, i);
-    const loom_metal_air_block_t air_block = state->blocks[i];
+    const loom_metal_air_block_t air_block =
+        i == 0 ? state->body_entry : state->blocks[i];
     if (i != 0) {
       // Typed block arguments get their phi before the body uses them;
       // untyped arguments take the type of their first incoming value.

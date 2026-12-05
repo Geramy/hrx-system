@@ -6,6 +6,7 @@
 
 #include "iree/hal/driver/metal/device.h"
 
+#import <IOKit/IOKitLib.h>
 #include <string.h>
 
 #include "iree/async/frontier_tracker.h"
@@ -35,6 +36,10 @@ typedef struct iree_hal_metal_device_t {
   id<MTLDevice> device;
   id<MTLResidencySet> residency_set;
 
+  // Upper bound on simultaneously resident work-items; see
+  // iree_hal_metal_executable_device_t.
+  uint32_t resident_thread_capacity;
+
   // Native resources exposed to explicit slab-pool construction.
   iree_hal_host_memory_backend_t memory_backend;
 
@@ -56,6 +61,36 @@ typedef struct iree_hal_metal_device_t {
 } iree_hal_metal_device_t;
 
 static const iree_hal_device_vtable_t iree_hal_metal_device_vtable;
+
+// GPU cores assumed when the registry does not report a count: the largest
+// Apple GPU (M-series Ultra) has 80.
+#define IREE_HAL_METAL_FALLBACK_GPU_CORE_COUNT 80u
+
+// Returns the GPU core count the IORegistry reports for |device|
+// ("gpu-core-count" on its accelerator service), or zero when unavailable.
+static uint32_t iree_hal_metal_query_gpu_core_count(id<MTLDevice> device) {
+  uint32_t core_count = 0;
+  io_registry_entry_t entry =
+      IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(device.registryID));
+  if (entry == IO_OBJECT_NULL) {
+    return 0;
+  }
+  CFTypeRef value = IORegistryEntrySearchCFProperty(
+      entry, kIOServicePlane, CFSTR("gpu-core-count"), kCFAllocatorDefault,
+      kIORegistryIterateRecursively | kIORegistryIterateParents);
+  if (value) {
+    if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+      int32_t count = 0;
+      if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &count) && count > 0) {
+        core_count = (uint32_t)count;
+      }
+    }
+    CFRelease(value);
+  }
+  IOObjectRelease(entry);
+  return core_count;
+}
+
 static void iree_hal_metal_device_clear_topology_info(iree_hal_metal_device_t* device);
 
 static iree_hal_metal_device_t* iree_hal_metal_device_cast(iree_hal_device_t* base_value) {
@@ -230,6 +265,11 @@ iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTL
                                     (char*)device + total_size - identifier.size);
   device->host_allocator = host_allocator;
   device->device = [mtl_device retain];
+  uint32_t gpu_core_count = iree_hal_metal_query_gpu_core_count(mtl_device);
+  if (gpu_core_count == 0) {
+    gpu_core_count = IREE_HAL_METAL_FALLBACK_GPU_CORE_COUNT;
+  }
+  device->resident_thread_capacity = gpu_core_count * IREE_HAL_METAL_MAX_RESIDENT_THREADS_PER_CORE;
   device->proactor_pool = create_params->proactor_pool;
   device->event_sink = create_params->event_sink;
   iree_async_proactor_pool_retain(device->proactor_pool);
@@ -467,7 +507,12 @@ static iree_status_t iree_hal_metal_device_load_executable(
                             IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY,
                             IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_METALLIB);
   }
-  return iree_hal_metal_executable_create(device->device, queue_family, load_params,
+  const iree_hal_metal_executable_device_t executable_device = {
+      .device = device->device,
+      .slab_provider = device->memory_backend.slab_provider,
+      .resident_thread_capacity = device->resident_thread_capacity,
+  };
+  return iree_hal_metal_executable_create(&executable_device, queue_family, load_params,
                                           device->host_allocator, out_executable);
 }
 

@@ -175,13 +175,13 @@ TEST_F(MetalExecutableFormatTest, RejectsBadRoot) {
                               "// iree.metal.bda.v1[k].root=0,16\n"));
 }
 
-TEST_F(MetalExecutableFormatTest, ParsesWorkgroupStorage) {
+TEST_F(MetalExecutableFormatTest, ParsesWorkgroupStoragePool) {
   IREE_ASSERT_OK(
       Parse("// iree.metal.bda.v1[k].workgroup_size=256,1,1\n"
             "// iree.metal.bda.v1[k].root=0,32\n"
             "// iree.metal.bda.v1[k].constant_offset=32\n"
             "// iree.metal.bda.v1[k].constant_length=4\n"
-            "// iree.metal.bda.v1[k].workgroup_storage=40,41008\n"));
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=40,41008\n"));
   ASSERT_EQ(info_.export_count, 1u);
   EXPECT_EQ(info_.exports[0].workgroup_storage_offset, 40u);
   EXPECT_EQ(info_.exports[0].workgroup_storage_byte_length, 41008u);
@@ -193,30 +193,70 @@ TEST_F(MetalExecutableFormatTest, DefaultsToThreadgroupWorkgroupStorage) {
   EXPECT_EQ(info_.exports[0].workgroup_storage_byte_length, 0u);
 }
 
-TEST_F(MetalExecutableFormatTest, RejectsBadWorkgroupStorage) {
+TEST_F(MetalExecutableFormatTest, RejectsBadWorkgroupStoragePool) {
   // The device address must be 8-byte aligned in the push block.
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
       Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
-            "// iree.metal.bda.v1[k].workgroup_storage=36,1024\n"));
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=36,1024\n"));
   // A record without bytes is malformed rather than a no-op.
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
       Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
-            "// iree.metal.bda.v1[k].workgroup_storage=40,0\n"));
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=40,0\n"));
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
       Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
-            "// iree.metal.bda.v1[k].workgroup_storage=40,64\n"
-            "// iree.metal.bda.v1[k].workgroup_storage=48,64\n"));
-  // The address slot must not alias inline constants.
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=40,64\n"
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=48,64\n"));
+  // The descriptor must not alias inline constants, including its slot count
+  // after the base address.
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
       Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
             "// iree.metal.bda.v1[k].root=0,32\n"
             "// iree.metal.bda.v1[k].constant_offset=32\n"
             "// iree.metal.bda.v1[k].constant_length=8\n"
-            "// iree.metal.bda.v1[k].workgroup_storage=32,64\n"));
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=32,64\n"));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+            "// iree.metal.bda.v1[k].root=0,32\n"
+            "// iree.metal.bda.v1[k].constant_offset=48\n"
+            "// iree.metal.bda.v1[k].constant_length=4\n"
+            "// iree.metal.bda.v1[k].workgroup_storage_pool=40,64\n"));
+  // The per-dispatch record replaced by the pool is no longer accepted, so
+  // kernels expecting a grid-sized allocation fail to load.
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse("// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
+            "// iree.metal.bda.v1[k].workgroup_storage=40,64\n"));
+}
+
+TEST(MetalWorkgroupStoragePoolLayoutTest, CoversResidentThreadgroups) {
+  iree_hal_metal_export_metadata_t metadata = {};
+  metadata.workgroup_size[0] = 64;
+  metadata.workgroup_size[1] = 1;
+  metadata.workgroup_size[2] = 1;
+  metadata.workgroup_storage_byte_length = 36864;
+  // 40 cores of 3072 resident work-items hold 1920 threadgroups of 64.
+  iree_hal_metal_workgroup_storage_pool_layout_t layout =
+      iree_hal_metal_workgroup_storage_pool_layout(&metadata, 40 * 3072);
+  EXPECT_EQ(layout.slot_count, 1920u);
+  EXPECT_EQ(layout.occupancy_offset, 1920ull * 36864);
+  EXPECT_EQ(layout.byte_length, 1920ull * 36864 + 1920ull * 4);
+
+  // A partial threadgroup of capacity still gets a slot.
+  metadata.workgroup_size[0] = 16;
+  metadata.workgroup_size[1] = 4;
+  metadata.workgroup_size[2] = 6;
+  layout = iree_hal_metal_workgroup_storage_pool_layout(&metadata, 1000);
+  EXPECT_EQ(layout.slot_count, 3u);
+
+  // Every pool has at least one slot.
+  layout = iree_hal_metal_workgroup_storage_pool_layout(&metadata, 0);
+  EXPECT_EQ(layout.slot_count, 1u);
+  EXPECT_EQ(layout.byte_length, 36864ull + 4);
 }
 
 TEST_F(MetalExecutableFormatTest, AcceptsTrailingNul) {
