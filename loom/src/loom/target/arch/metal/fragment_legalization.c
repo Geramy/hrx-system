@@ -174,6 +174,72 @@ static iree_status_t loom_metal_wave32_result_row(
   return loom_metal_index_add(builder, row, lane->half, location, out_row);
 }
 
+// Loads lane |lane|'s row of a 16x16 lhs tile from a row-major view: row
+// origin + lane % 16, reduction origin through origin + 15.
+static iree_status_t loom_metal_wave32_lhs_row_load(
+    loom_builder_t* builder, const loom_metal_fragment_access_t* access,
+    const loom_metal_wave32_lane_t* lane, loom_type_t result_type,
+    loom_location_id_t location, loom_value_id_t* out_value) {
+  loom_value_id_t indices[2] = {LOOM_VALUE_ID_INVALID, access->origin[1]};
+  IREE_RETURN_IF_ERROR(loom_metal_index_add(builder, access->origin[0],
+                                            lane->column, location,
+                                            &indices[0]));
+  const int64_t dynamic[2] = {INT64_MIN, INT64_MIN};
+  loom_op_t* load = NULL;
+  IREE_RETURN_IF_ERROR(loom_vector_load_build(builder, 0, 0, access->view,
+                                              indices, 2, dynamic, 2, 0, 0,
+                                              result_type, location, &load));
+  *out_value = loom_vector_load_result(load);
+  return iree_ok_status();
+}
+
+// Loads the lane's |element_count| fragment elements one by one and gathers
+// them into the wave32 payload.
+static iree_status_t loom_metal_wave32_element_loads(
+    loom_builder_t* builder, loom_vector_role_t role,
+    const loom_metal_fragment_access_t* access,
+    const loom_metal_wave32_lane_t* lane, uint64_t element_count,
+    loom_scalar_type_t element_type, loom_type_t result_type,
+    loom_location_id_t location, loom_value_id_t* out_value) {
+  loom_value_id_t elements[LOOM_METAL_WAVE32_SOURCE_ELEMENTS];
+  for (uint64_t e = 0; e < element_count; ++e) {
+    loom_value_id_t indices[2];
+    if (role == LOOM_VECTOR_ROLE_LHS) {
+      // lhs[m, k]: row origin + lane % 16, reduction origin + e.
+      IREE_RETURN_IF_ERROR(loom_metal_index_add(
+          builder, access->origin[0], lane->column, location, &indices[0]));
+      loom_value_id_t k = LOOM_VALUE_ID_INVALID;
+      IREE_RETURN_IF_ERROR(
+          loom_metal_index_constant(builder, (int64_t)e, location, &k));
+      IREE_RETURN_IF_ERROR(loom_metal_index_add(builder, access->origin[1], k,
+                                                location, &indices[1]));
+    } else if (role == LOOM_VECTOR_ROLE_RHS) {
+      // rhs[k, n]: reduction origin + e, column origin + lane % 16.
+      loom_value_id_t k = LOOM_VALUE_ID_INVALID;
+      IREE_RETURN_IF_ERROR(
+          loom_metal_index_constant(builder, (int64_t)e, location, &k));
+      IREE_RETURN_IF_ERROR(loom_metal_index_add(builder, access->origin[0], k,
+                                                location, &indices[0]));
+      IREE_RETURN_IF_ERROR(loom_metal_index_add(
+          builder, access->origin[1], lane->column, location, &indices[1]));
+    } else {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_wave32_result_row(builder, access->origin[0], lane,
+                                       (int64_t)e, location, &indices[0]));
+      IREE_RETURN_IF_ERROR(loom_metal_index_add(
+          builder, access->origin[1], lane->column, location, &indices[1]));
+    }
+    IREE_RETURN_IF_ERROR(loom_metal_view_load(builder, access->view, indices,
+                                              loom_type_scalar(element_type),
+                                              location, &elements[e]));
+  }
+  loom_op_t* payload = NULL;
+  IREE_RETURN_IF_ERROR(loom_vector_from_elements_build(
+      builder, elements, element_count, result_type, location, &payload));
+  *out_value = loom_vector_from_elements_result(payload);
+  return iree_ok_status();
+}
+
 static iree_status_t loom_metal_rewrite_fragment_load(loom_rewriter_t* rewriter,
                                                       loom_op_t* op,
                                                       bool* out_rewritten) {
@@ -216,46 +282,22 @@ static iree_status_t loom_metal_rewrite_fragment_load(loom_rewriter_t* rewriter,
   loom_metal_wave32_lane_t lane = {0};
   IREE_RETURN_IF_ERROR(loom_metal_wave32_lane(builder, location, &lane));
 
-  loom_value_id_t elements[LOOM_METAL_WAVE32_SOURCE_ELEMENTS];
-  for (uint64_t e = 0; e < element_count; ++e) {
-    loom_value_id_t indices[2];
-    if (role == LOOM_VECTOR_ROLE_LHS) {
-      // lhs[m, k]: row origin + lane % 16, reduction origin + e.
-      IREE_RETURN_IF_ERROR(loom_metal_index_add(
-          builder, access.origin[0], lane.column, location, &indices[0]));
-      loom_value_id_t k = LOOM_VALUE_ID_INVALID;
-      IREE_RETURN_IF_ERROR(
-          loom_metal_index_constant(builder, (int64_t)e, location, &k));
-      IREE_RETURN_IF_ERROR(loom_metal_index_add(builder, access.origin[1], k,
-                                                location, &indices[1]));
-    } else if (role == LOOM_VECTOR_ROLE_RHS) {
-      // rhs[k, n]: reduction origin + e, column origin + lane % 16.
-      loom_value_id_t k = LOOM_VALUE_ID_INVALID;
-      IREE_RETURN_IF_ERROR(
-          loom_metal_index_constant(builder, (int64_t)e, location, &k));
-      IREE_RETURN_IF_ERROR(loom_metal_index_add(builder, access.origin[0], k,
-                                                location, &indices[0]));
-      IREE_RETURN_IF_ERROR(loom_metal_index_add(
-          builder, access.origin[1], lane.column, location, &indices[1]));
-    } else {
-      IREE_RETURN_IF_ERROR(loom_metal_wave32_result_row(
-          builder, access.origin[0], &lane, (int64_t)e, location, &indices[0]));
-      IREE_RETURN_IF_ERROR(loom_metal_index_add(
-          builder, access.origin[1], lane.column, location, &indices[1]));
-    }
-    IREE_RETURN_IF_ERROR(loom_metal_view_load(builder, access.view, indices,
-                                              loom_type_scalar(element_type),
-                                              location, &elements[e]));
+  loom_value_id_t payload_value = LOOM_VALUE_ID_INVALID;
+  if (role == LOOM_VECTOR_ROLE_LHS &&
+      !loom_type_has_encoding(loom_module_value_type(module, view))) {
+    // The lane's lhs row is contiguous in a row-major view: one vector load.
+    IREE_RETURN_IF_ERROR(loom_metal_wave32_lhs_row_load(
+        builder, &access, &lane, result_type, location, &payload_value));
+  } else {
+    IREE_RETURN_IF_ERROR(loom_metal_wave32_element_loads(
+        builder, role, &access, &lane, element_count, element_type,
+        result_type, location, &payload_value));
   }
-  loom_op_t* payload = NULL;
-  IREE_RETURN_IF_ERROR(loom_vector_from_elements_build(
-      builder, elements, element_count, result_type, location, &payload));
   loom_op_t* fragment = NULL;
   IREE_RETURN_IF_ERROR(loom_vector_fragment_build(
-      builder, 0, role, loom_vector_from_elements_result(payload),
-      LOOM_VALUE_ID_INVALID, loom_vector_fragment_load_rows(op),
-      loom_vector_fragment_load_columns(op), NULL, 0, NULL, 0, result_type,
-      location, &fragment));
+      builder, 0, role, payload_value, LOOM_VALUE_ID_INVALID,
+      loom_vector_fragment_load_rows(op), loom_vector_fragment_load_columns(op),
+      NULL, 0, NULL, 0, result_type, location, &fragment));
   const loom_value_id_t replacement = loom_vector_fragment_result(fragment);
   IREE_RETURN_IF_ERROR(
       loom_rewriter_replace_all_uses_and_erase(rewriter, op, &replacement, 1));
