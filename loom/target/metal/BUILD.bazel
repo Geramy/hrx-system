@@ -4,6 +4,31 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+load("//loom/build_tools/bazel:build_defs.bzl", "loom_config_compatible_with")
+load(
+    "//loom/build_tools/bazel:defs.bzl",
+    "loom_target_profile",
+    "loom_target_set",
+)
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["execution_profiles.bzl"])
+
+loom_target_profile(
+    name = "apple9",
+    family = "metal",
+    selector = "apple9",
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/emit:metal_metallib",
+    ]),
+)
+
+loom_target_set(
+    name = "all",
+    allow_empty = True,
+    targets = select({
+        "//loom/config/emit:metal_metallib": [":apple9"],
+        "//conditions:default": [],
+    }),
+)
