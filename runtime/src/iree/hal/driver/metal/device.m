@@ -107,6 +107,7 @@ static bool iree_hal_metal_device_query_pool_epoch(void* user_data, iree_async_a
 
 static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identifier,
                                                        id<MTLDevice> mtl_device,
+                                                       uint32_t gpu_core_count,
                                                        iree_allocator_t host_allocator,
                                                        iree_hal_device_spec_t** out_device_spec) {
   const char* name = [mtl_device.name UTF8String];
@@ -135,11 +136,27 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
   const iree_hal_queue_priority_t queue_priorities[] = {
       IREE_HAL_QUEUE_PRIORITY_NORMAL,
   };
+  // The single queue dispatches across every GPU core as one indivisible
+  // resource. An unreported core count leaves the family without execution
+  // capacity, so compilers keep capacity-derived values unresolved.
+  const iree_hal_queue_execution_resource_group_spec_t resource_group = {
+      .minimum_selected_resource_count = 1,
+  };
+  const iree_hal_queue_execution_resource_spec_t execution_resource = {
+      .group_ordinal = 0,
+      .first_execution_unit_ordinal = 0,
+      .execution_unit_count = gpu_core_count,
+  };
   iree_hal_queue_family_spec_t queue_family = {
       .name = IREE_SV("default"),
       .provisioned_queue_count = 1,
       .priority_count = IREE_ARRAYSIZE(queue_priorities),
       .priorities = queue_priorities,
+      .execution_unit_count = gpu_core_count,
+      .execution_resource_group_count = gpu_core_count ? 1 : 0,
+      .execution_resource_groups = gpu_core_count ? &resource_group : NULL,
+      .execution_resource_count = gpu_core_count ? 1 : 0,
+      .execution_resources = gpu_core_count ? &execution_resource : NULL,
       .physical_device_affinity = 1ull,
       .role_flags = IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH |
                     IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_TRANSFER |
@@ -192,7 +209,7 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
       .subgroup.minimum_size = 32,
       .subgroup.maximum_size = 32,
       .subgroup.supported_size_mask = 32,
-      .execution.unit_count = 1,
+      .execution.unit_count = gpu_core_count ? gpu_core_count : 1,
       .execution.group_count = 1,
       .execution.maximum_workgroup_local_memory_size =
           (uint32_t)mtl_device.maxThreadgroupMemoryLength,
@@ -259,10 +276,9 @@ iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTL
                                     (char*)device + total_size - identifier.size);
   device->host_allocator = host_allocator;
   device->device = [mtl_device retain];
-  uint32_t gpu_core_count = iree_hal_metal_query_gpu_core_count(mtl_device);
-  if (gpu_core_count == 0) {
-    gpu_core_count = IREE_HAL_METAL_FALLBACK_GPU_CORE_COUNT;
-  }
+  const uint32_t reported_gpu_core_count = iree_hal_metal_query_gpu_core_count(mtl_device);
+  const uint32_t gpu_core_count =
+      reported_gpu_core_count ? reported_gpu_core_count : IREE_HAL_METAL_FALLBACK_GPU_CORE_COUNT;
   device->resident_thread_capacity = gpu_core_count * IREE_HAL_METAL_MAX_RESIDENT_THREADS_PER_CORE;
   device->proactor_pool = create_params->proactor_pool;
   device->event_sink = create_params->event_sink;
@@ -288,8 +304,8 @@ iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTL
                                             &device->memory_backend.notification);
   }
   if (iree_status_is_ok(status)) {
-    status = iree_hal_metal_device_spec_create(identifier, mtl_device, host_allocator,
-                                               &device->device_spec);
+    status = iree_hal_metal_device_spec_create(identifier, mtl_device, reported_gpu_core_count,
+                                               host_allocator, &device->device_spec);
   }
   if (iree_status_is_ok(status)) {
     const iree_hal_device_queue_spec_t* queue_spec =

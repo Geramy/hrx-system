@@ -115,6 +115,18 @@ TEST_P(MetalMetallibDispatchTest, ReflectsExportMetadata) {
   EXPECT_EQ(1u, iree_hal_executable_function_count(executable_));
 }
 
+// Apple GPUs report their core count in the IORegistry; the dispatch family
+// exposes those cores as one indivisible execution resource so compilers can
+// size persistent grids from the queue's capacity.
+TEST_P(MetalMetallibDispatchTest, ReportsGpuCoresAsExecutionUnits) {
+  const iree_hal_queue_family_spec_t* family =
+      iree_hal_queue_family_spec(iree_hal_queue_family(queue_));
+  ASSERT_GT(family->execution_unit_count, 0u);
+  ASSERT_EQ(1u, family->execution_resource_count);
+  EXPECT_EQ(family->execution_unit_count,
+            family->execution_resources[0].execution_unit_count);
+}
+
 TEST_P(MetalMetallibDispatchTest, QueueDispatch) {
   SemaphoreList signal(device_, {0}, {1});
   IREE_ASSERT_OK(iree_hal_queue_dispatch(
