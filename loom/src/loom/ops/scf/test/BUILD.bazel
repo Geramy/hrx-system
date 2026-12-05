@@ -23,6 +23,7 @@ loom_check_test_suite(
         "canonicalize_select.loom-test",
         "canonicalize_select_extensions.loom-test",
         "canonicalize_speculation.loom-test",
+        "canonicalize_value_alias.loom-test",
         "combine_extrema.loom-test",
         "condition_induction.loom-test",
         "convergence_facts.loom-test",

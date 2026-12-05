@@ -723,6 +723,43 @@ static bool loom_scf_region_branch_tail_op_can_factor(
          !loom_op_requires_source_context(module, op);
 }
 
+// True when |lhs| and |rhs| are results of value-alias ops (ops that attach
+// facts to operand 0 from their remaining operands and attributes) whose
+// interpretations differ. Selecting between such results through a new region
+// result keeps only the facts both branches agree on, so a branch-local
+// interpretation (for example a matrix fragment shape named by a constant
+// defined inside the branch) would be lost even when the values agree.
+static bool loom_scf_value_alias_interpretations_differ(
+    const loom_module_t* module, loom_value_id_t lhs, loom_value_id_t rhs) {
+  const loom_value_t* lhs_value = loom_module_value(module, lhs);
+  const loom_value_t* rhs_value = loom_module_value(module, rhs);
+  if (loom_value_is_block_arg(lhs_value) || loom_value_is_block_arg(rhs_value)) {
+    return false;
+  }
+  const loom_op_t* lhs_def = loom_value_def_op(lhs_value);
+  const loom_op_t* rhs_def = loom_value_def_op(rhs_value);
+  const bool lhs_alias =
+      lhs_def && iree_any_bit_set(lhs_def->traits, LOOM_TRAIT_VALUE_ALIAS);
+  const bool rhs_alias =
+      rhs_def && iree_any_bit_set(rhs_def->traits, LOOM_TRAIT_VALUE_ALIAS);
+  if (!lhs_alias && !rhs_alias) {
+    return false;
+  }
+  if (!lhs_alias || !rhs_alias || lhs_def->kind != rhs_def->kind ||
+      lhs_def->operand_count != rhs_def->operand_count ||
+      !loom_scf_region_branch_tail_attrs_match(lhs_def, rhs_def)) {
+    return true;
+  }
+  const loom_value_id_t* lhs_operands = loom_op_const_operands(lhs_def);
+  const loom_value_id_t* rhs_operands = loom_op_const_operands(rhs_def);
+  for (uint16_t i = 1; i < lhs_def->operand_count; ++i) {
+    if (lhs_operands[i] != rhs_operands[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool loom_scf_type_is_storage_root_or_projection(loom_type_t type) {
   switch (loom_type_kind(type)) {
     case LOOM_TYPE_VIEW:
@@ -822,7 +859,9 @@ static bool loom_scf_region_branch_tail_ops_match(
         (loom_scf_type_is_storage_root_or_projection(reference_type) ||
          (has_access_path &&
           loom_op_operand_role_at(tail_vtable, reference_tail, i) ==
-              LOOM_OPERAND_ROLE_ACCESS_PATH))) {
+              LOOM_OPERAND_ROLE_ACCESS_PATH) ||
+         loom_scf_value_alias_interpretations_differ(
+             rewriter->module, reference_operands[i], candidate_operands[i]))) {
       return false;
     }
   }

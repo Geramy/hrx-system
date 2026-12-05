@@ -1,0 +1,83 @@
+// RUN: pass canonicalize
+
+// Each branch names its own fragment shape. Factoring the common mma would
+// select between the fragments through region results, and the joined facts
+// keep only what both branches share, so the matrix shape would be lost.
+func.def @if_preserves_branch_local_fragment_tails(%cond: i1, %a: vector<16xf16>, %b: vector<16xf16>, %w: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %result = scf.if %cond -> (vector<8xf32>) {
+    %c16 = index.constant 16 : index
+    %lhs = vector.fragment<lhs> %a shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %then = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %then : vector<8xf32>
+  } else {
+    %c16 = index.constant 16 : index
+    %lhs = vector.fragment<lhs> %b shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %else = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %else : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+// ----
+func.def @if_preserves_branch_local_fragment_tails(%cond: i1, %a: vector<16xf16>, %b: vector<16xf16>, %w: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %result = scf.if %cond -> (vector<8xf32>) {
+    %c16 = index.constant 16 : index
+    %lhs = vector.fragment<lhs> %a shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %then = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %then : vector<8xf32>
+  } else {
+    %c16 = index.constant 16 : index
+    %lhs = vector.fragment<lhs> %b shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %else = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %else : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+// ====
+
+// With one dominating shape the fragments differ only in payload, so the
+// joined facts are exact and the common mma still factors.
+func.def @if_factors_fragment_tails_with_shared_shape(%cond: i1, %a: vector<16xf16>, %b: vector<16xf16>, %w: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %c16 = index.constant 16 : index
+  %result = scf.if %cond -> (vector<8xf32>) {
+    %lhs = vector.fragment<lhs> %a shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %then = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %then : vector<8xf32>
+  } else {
+    %lhs = vector.fragment<lhs> %b shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    %else = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %else : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+// ----
+func.def @if_factors_fragment_tails_with_shared_shape(%cond: i1, %a: vector<16xf16>, %b: vector<16xf16>, %w: vector<16xf16>, %acc: vector<8xf32>) -> (vector<8xf32>) {
+  %c16 = index.constant 16 : index
+  %16, %17, %18 = scf.if %cond -> (vector<16xf16>, vector<16xf16>, vector<8xf32>) {
+    %lhs = vector.fragment<lhs> %a shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    scf.yield %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  } else {
+    %lhs = vector.fragment<lhs> %b shape [%c16, %c16] : vector<16xf16>
+    %rhs = vector.fragment<rhs> %w shape [%c16, %c16] : vector<16xf16>
+    %init = vector.fragment<init> %acc shape [%c16, %c16] : vector<8xf32>
+    scf.yield %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  }
+  %result = vector.mma %16, %17, %18 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  func.return %result : vector<8xf32>
+}
