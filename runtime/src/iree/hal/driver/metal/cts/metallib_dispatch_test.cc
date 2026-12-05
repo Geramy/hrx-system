@@ -251,6 +251,31 @@ TEST_P(MetalMetallibDispatchTest, QueueDispatch) {
   ExpectOutput(output_buffer_);
 }
 
+// copy_i32 states 4-byte alignment for both bindings, which the compiler
+// publishes as binding records. A binding address that breaks the stated
+// alignment is rejected before the kernel runs, leaving the output untouched.
+TEST_P(MetalMetallibDispatchTest, RejectsBindingBelowStatedAlignment) {
+  Ref<iree_hal_buffer_t> input;
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength + 2, input.out()));
+  Ref<iree_hal_command_buffer_t> command_buffer;
+  IREE_ASSERT_OK(CreateCommandBuffer(
+      IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT, IREE_HAL_COMMAND_CATEGORY_DISPATCH,
+      /*binding_capacity=*/0, command_buffer.out()));
+  const iree_hal_buffer_ref_t refs[2] = {
+      iree_hal_make_buffer_ref(input, 2, kByteLength),
+      iree_hal_make_buffer_ref(output_buffer_, 0, kByteLength),
+  };
+  IREE_ASSERT_OK(iree_hal_command_buffer_begin(command_buffer));
+  IREE_ASSERT_OK(iree_hal_command_buffer_dispatch(
+      command_buffer, executable_, iree_hal_executable_function_from_index(0),
+      iree_hal_make_static_dispatch_config(1, 1, 1),
+      iree_const_byte_span_empty(), {2, refs}, IREE_HAL_DISPATCH_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_command_buffer_end(command_buffer));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        SubmitCommandBufferAndWait(command_buffer));
+  ExpectOutput(output_buffer_, {0, 0, 0, 0});
+}
+
 TEST_P(MetalMetallibDispatchTest, RecordedCommandBufferDispatch) {
   Ref<iree_hal_command_buffer_t> command_buffer;
   IREE_ASSERT_OK(CreateCommandBuffer(
