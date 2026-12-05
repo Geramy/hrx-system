@@ -98,7 +98,6 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/conversion/float_narrowing_matrix.loom:@f64_narrowing_matrix_values": "TARGET/002",
     "numeric/conversion/integer_floating.loom:@loop_carried_floating_values": "TARGET/031",
     "numeric/conversion/integer_floating.loom:@wide_floating_integer_values": "TARGET/002",
-    "numeric/conversion/integer_floating.loom:@wide_integer_floating_values": "EXPECT/002",
     "numeric/conversion/narrow_arithmetic.loom:@arithmetic_bf16_values": "EXPECT/006",
     "numeric/conversion/narrow_integer_float.loom:@f64_to_subword_integer_values": "TARGET/002",
     "numeric/conversion/narrow_widening.loom:@bfloat_to_f64_all_bits": "TARGET/002",

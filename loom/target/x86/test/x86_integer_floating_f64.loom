@@ -65,7 +65,7 @@ check.scenario @double_integer_floating_values {
     %signed = check.generate.iota offset(9007199254740991) step(1) : tensor<8xi64>
     %unsigned = check.generate.iota offset(-9223372036854775808) step(2049) : tensor<8xi64>
     %storage = check.generate.fill value(-123.0) : tensor<36xf64>
-    %output = check.tensor.view %storage offset(2) : tensor<36xf64> -> tensor<32xf64>
+    %output = check.tensor.view %storage offset(16) : tensor<36xf64> -> tensor<32xf64>
     check.compare<@double_integer_floating_shapes, @double_integer_floating_shapes_oracle>(%signed, %unsigned, %output) : (tensor<8xi64>, tensor<8xi64>, tensor<32xf64>) -> () {
       check.expect.bitwise actual(%storage) expected(%storage) : tensor<36xf64>
     }
@@ -77,7 +77,7 @@ check.scenario @double_integer_floating_values {
     %signed = check.generate.random.uniform seed(%signed_seed) range(-9223372036854775808 to 9223372036854775807) : tensor<8xi64>
     %unsigned = check.generate.random.uniform seed(%unsigned_seed) range(-9223372036854775808 to 9223372036854775807) : tensor<8xi64>
     %storage = check.generate.fill value(-123.0) : tensor<36xf64>
-    %output = check.tensor.view %storage offset(2) : tensor<36xf64> -> tensor<32xf64>
+    %output = check.tensor.view %storage offset(16) : tensor<36xf64> -> tensor<32xf64>
     check.compare<@double_integer_floating_shapes, @double_integer_floating_shapes_oracle>(%signed, %unsigned, %output) : (tensor<8xi64>, tensor<8xi64>, tensor<32xf64>) -> () {
       check.expect.bitwise actual(%storage) expected(%storage) : tensor<36xf64>
     }
