@@ -9,9 +9,9 @@
 #include <string.h>
 
 #include "loom/analysis/symbol_facts.h"
+#include "loom/codegen/low/diagnostics.h"
 #include "loom/codegen/low/function.h"
 #include "loom/codegen/low/target_binding.h"
-#include "loom/codegen/low/diagnostics.h"
 #include "loom/error/emitter.h"
 #include "loom/ir/module.h"
 #include "loom/ops/low/ops.h"
@@ -23,6 +23,7 @@
 #include "loom/target/emit/metal/metallib.h"
 #include "loom/target/function_version.h"
 #include "loom/target/reporting/artifact_manifest_collect.h"
+#include "loom/target/types.h"
 
 // One kernel emitted into the executable.
 typedef struct loom_metal_metallib_kernel_t {
@@ -37,8 +38,50 @@ typedef struct loom_metal_metallib_program_t {
   const loom_target_bundle_t* target_bundle;
 } loom_metal_metallib_program_t;
 
-// Emits every kernel of |request->module| into |air_module| and their dispatch
-// records into |metadata|. Leaves |*out_accepted| false after a diagnostic.
+// Returns true for a non-kernel Low function without an entry ABI: a callee
+// emitted as an AIR function that kernels and other callees call.
+static bool loom_metal_metallib_is_callee(const loom_op_t* function_op) {
+  return loom_low_func_def_isa(function_op) &&
+         loom_low_func_def_abi(function_op) == LOOM_TARGET_ABI_UNKNOWN;
+}
+
+// Per-symbol emission context shared by callees and kernels.
+typedef struct loom_metal_metallib_function_context_t {
+  loom_diagnostic_export_scope_t diagnostic_scope;
+  iree_diagnostic_emitter_t emitter;
+  loom_low_resolved_target_t target;
+} loom_metal_metallib_function_context_t;
+
+// Resolves the Low target of |function_op|. Leaves |out_context->target|
+// without a descriptor set after a diagnostic.
+static iree_status_t loom_metal_metallib_resolve_function(
+    const loom_target_emit_request_t* request,
+    const loom_target_function_version_snapshot_t* function_versions,
+    loom_symbol_fact_table_t* symbol_facts, iree_host_size_t symbol_index,
+    loom_op_t* function_op,
+    loom_metal_metallib_function_context_t* out_context) {
+  const loom_target_function_version_t* function_version =
+      loom_target_function_version_snapshot_at(function_versions,
+                                               (loom_symbol_id_t)symbol_index);
+  const loom_target_facts_t* function_facts =
+      function_version ? function_version->function_target_facts : NULL;
+  out_context->diagnostic_scope = (loom_diagnostic_export_scope_t){
+      .export_name = loom_target_facts_export_name(function_facts),
+      .target = request->diagnostic_emitter,
+  };
+  out_context->emitter =
+      loom_diagnostic_export_scope_emitter(&out_context->diagnostic_scope);
+  out_context->target = (loom_low_resolved_target_t){0};
+  return loom_low_resolve_function_target(
+      request->module, symbol_facts, function_op, function_facts,
+      request->low_descriptor_registry, out_context->emitter,
+      &out_context->target);
+}
+
+// Emits every callee and kernel of |request->module| into |air_module| and
+// the kernels' dispatch records into |metadata|. Callee functions are defined
+// before any body is emitted so calls may reach callees in any order. Leaves
+// |*out_accepted| false after a diagnostic.
 static iree_status_t loom_metal_metallib_emit_kernels(
     const loom_target_emit_request_t* request,
     loom_metal_air_module_t* air_module, iree_string_builder_t* metadata,
@@ -52,44 +95,105 @@ static iree_status_t loom_metal_metallib_emit_kernels(
   loom_symbol_fact_table_t symbol_facts;
   loom_symbol_fact_table_initialize(&symbol_facts, arena);
 
+  const iree_host_size_t symbol_count = module->symbols.count;
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-      arena, iree_max(1, module->symbols.count), sizeof(*out_program->kernels),
+      arena, iree_max(1, symbol_count), sizeof(*out_program->kernels),
       (void**)&out_program->kernels));
-  for (iree_host_size_t symbol_index = 0; symbol_index < module->symbols.count;
+  loom_metal_air_value_t* functions = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_arena_allocate_array(arena, iree_max(1, symbol_count),
+                                sizeof(*functions), (void**)&functions));
+  memset(functions, 0, iree_max(1, symbol_count) * sizeof(*functions));
+  const loom_low_descriptor_set_t** callee_descriptor_sets = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+      arena, iree_max(1, symbol_count), sizeof(*callee_descriptor_sets),
+      (void**)&callee_descriptor_sets));
+
+  // Define every callee's AIR function.
+  for (iree_host_size_t symbol_index = 0; symbol_index < symbol_count;
        ++symbol_index) {
     loom_op_t* function_op = module->symbols.entries[symbol_index].defining_op;
     if (function_op == NULL) continue;
     const bool is_kernel = loom_low_kernel_def_isa(function_op);
-    if (!is_kernel && !loom_low_func_def_isa(function_op) &&
-        !loom_low_func_decl_isa(function_op)) {
+    if (is_kernel || (!loom_low_func_def_isa(function_op) &&
+                      !loom_low_func_decl_isa(function_op))) {
       continue;
     }
-    const loom_target_function_version_t* function_version =
-        loom_target_function_version_snapshot_at(
-            &function_versions, (loom_symbol_id_t)symbol_index);
-    const loom_target_facts_t* function_facts =
-        function_version ? function_version->function_target_facts : NULL;
+    loom_metal_metallib_function_context_t context;
+    IREE_RETURN_IF_ERROR(loom_metal_metallib_resolve_function(
+        request, &function_versions, &symbol_facts, symbol_index, function_op,
+        &context));
+    if (!loom_metal_metallib_is_callee(function_op)) {
+      return loom_target_artifact_emit_requirement(
+          context.emitter, function_op, IREE_SV("Metal"),
+          IREE_SV("kernel entry points and callee functions defined in the "
+                  "module"));
+    }
+    if (context.target.descriptor_set == NULL) {
+      return iree_ok_status();
+    }
+    const loom_metal_air_kernel_options_t options = {
+        .export_name = loom_string_table_get(
+            &module->strings, module->symbols.entries[symbol_index].name_id),
+        .descriptor_set = context.target.descriptor_set,
+        .diagnostic_emitter = context.emitter,
+    };
+    bool accepted = false;
+    IREE_RETURN_IF_ERROR(loom_metal_air_declare_function(
+        module, function_op, &options, arena, air_module,
+        &functions[symbol_index], &accepted));
+    if (!accepted) {
+      return iree_ok_status();
+    }
+    callee_descriptor_sets[symbol_index] = context.target.descriptor_set;
+  }
+
+  // Emit callee bodies.
+  for (iree_host_size_t symbol_index = 0; symbol_index < symbol_count;
+       ++symbol_index) {
+    if (functions[symbol_index] == LOOM_METAL_AIR_NONE) {
+      continue;
+    }
+    loom_op_t* function_op = module->symbols.entries[symbol_index].defining_op;
+    const iree_string_view_t name = loom_string_table_get(
+        &module->strings, module->symbols.entries[symbol_index].name_id);
     loom_diagnostic_export_scope_t diagnostic_scope = {
-        .export_name = loom_target_facts_export_name(function_facts),
+        .export_name = name,
         .target = request->diagnostic_emitter,
     };
-    const iree_diagnostic_emitter_t emitter =
-        loom_diagnostic_export_scope_emitter(&diagnostic_scope);
-    if (!is_kernel) {
-      return loom_target_artifact_emit_requirement(
-          emitter, function_op, IREE_SV("Metal"),
-          IREE_SV("kernel entry points with callees inlined"));
+    const loom_metal_air_kernel_options_t options = {
+        .export_name = name,
+        .descriptor_set = callee_descriptor_sets[symbol_index],
+        .diagnostic_emitter =
+            loom_diagnostic_export_scope_emitter(&diagnostic_scope),
+        .functions = functions,
+    };
+    bool accepted = false;
+    IREE_RETURN_IF_ERROR(loom_metal_air_emit_function(
+        module, function_op, &options, arena, air_module,
+        functions[symbol_index], &accepted));
+    if (!accepted) {
+      return iree_ok_status();
     }
-    loom_low_resolved_target_t target = {0};
-    IREE_RETURN_IF_ERROR(loom_low_resolve_function_target(
-        module, &symbol_facts, function_op, function_facts,
-        request->low_descriptor_registry, emitter, &target));
+  }
+
+  for (iree_host_size_t symbol_index = 0; symbol_index < symbol_count;
+       ++symbol_index) {
+    loom_op_t* function_op = module->symbols.entries[symbol_index].defining_op;
+    if (function_op == NULL || !loom_low_kernel_def_isa(function_op)) {
+      continue;
+    }
+    loom_metal_metallib_function_context_t context;
+    IREE_RETURN_IF_ERROR(loom_metal_metallib_resolve_function(
+        request, &function_versions, &symbol_facts, symbol_index, function_op,
+        &context));
+    const loom_low_resolved_target_t target = context.target;
     if (target.descriptor_set == NULL) return iree_ok_status();
     const loom_target_bundle_t* bundle = loom_low_resolved_target_bundle(&target);
     if (bundle == NULL || bundle->snapshot->artifact_format !=
                               LOOM_TARGET_ARTIFACT_FORMAT_METALLIB) {
       return loom_target_artifact_emit_requirement(
-          emitter, function_op, IREE_SV("Metal"),
+          context.emitter, function_op, IREE_SV("Metal"),
           IREE_SV("a kernel resolved to a Metal metallib target"));
     }
     iree_string_view_t export_name = loom_target_facts_export_name(target.target_facts);
@@ -97,12 +201,13 @@ static iree_status_t loom_metal_metallib_emit_kernels(
       export_name = loom_string_table_get(
           &module->strings, module->symbols.entries[symbol_index].name_id);
     }
-    diagnostic_scope.export_name = export_name;
+    context.diagnostic_scope.export_name = export_name;
 
     const loom_metal_air_kernel_options_t options = {
         .export_name = export_name,
         .descriptor_set = target.descriptor_set,
-        .diagnostic_emitter = emitter,
+        .diagnostic_emitter = context.emitter,
+        .functions = functions,
     };
     bool kernel_accepted = false;
     IREE_RETURN_IF_ERROR(loom_metal_air_emit_kernel(module, function_op,

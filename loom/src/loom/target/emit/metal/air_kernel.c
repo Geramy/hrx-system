@@ -149,6 +149,9 @@ typedef struct loom_metal_air_kernel_state_t {
   const loom_region_t* body;
 
   loom_metal_air_value_t function;
+  // True for a low.kernel.def; false for a callee low.func.def, whose Low
+  // arguments are its parameters and which has no kernel parameters.
+  bool is_kernel;
   // Device-addressed binding table, or NONE when the kernel has no bindings.
   loom_metal_air_value_t binding_table;
 
@@ -1787,6 +1790,12 @@ static iree_status_t loom_metal_air_emit_splat(
 static iree_status_t loom_metal_air_emit_builtin(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     uint32_t param, uint32_t component) {
+  if (!state->is_kernel) {
+    return loom_metal_air_reject(
+        state, packet->op,
+        "thread-position builtins in kernels; callees receive them as "
+        "arguments");
+  }
   loom_metal_air_value_t value =
       loom_metal_air_function_parameter(state->air, state->function, param);
   if (loom_metal_air_param_is_vector(param)) {
@@ -3824,6 +3833,185 @@ static iree_status_t loom_metal_air_widen_bfloat_operands(
   return iree_ok_status();
 }
 
+//===----------------------------------------------------------------------===//
+// Calls
+//===----------------------------------------------------------------------===//
+
+// Returns the AIR function type of a callee taking |arg_ids| and returning
+// |result_ids|: void, the single result, or a literal structure of several
+// results as Apple's compiler returns aggregates. Apple's zeroext marks i1
+// parameters and a single i1 result in |out_attributes|. Leaves |*out_type|
+// NONE when a value has no AIR parameter type.
+static iree_status_t loom_metal_air_callee_signature(
+    loom_metal_air_kernel_state_t* state, const loom_value_id_t* arg_ids,
+    uint16_t arg_count, const loom_value_id_t* result_ids,
+    uint16_t result_count, loom_metal_air_attribute_set_t function_attributes,
+    loom_metal_air_type_t* out_type,
+    loom_metal_air_attribute_list_t* out_attributes) {
+  *out_type = LOOM_METAL_AIR_NONE;
+  *out_attributes = LOOM_METAL_AIR_NONE;
+  const loom_metal_air_attribute_t zeroext =
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_ZERO_EXT);
+  loom_metal_air_attribute_set_t zeroext_set = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_attribute_set(state->air, &zeroext, 1, &zeroext_set));
+  loom_metal_air_type_t* param_types = NULL;
+  loom_metal_air_attribute_set_t* param_sets = NULL;
+  if (arg_count != 0) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        state->arena, arg_count, sizeof(*param_types), (void**)&param_types));
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        state->arena, arg_count, sizeof(*param_sets), (void**)&param_sets));
+  }
+  for (uint16_t i = 0; i < arg_count; ++i) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_low_value_type(state, arg_ids[i], &param_types[i]));
+    if (param_types[i] == LOOM_METAL_AIR_NONE) {
+      return iree_ok_status();
+    }
+    param_sets[i] =
+        param_types[i] == state->i1_type ? zeroext_set : LOOM_METAL_AIR_NONE;
+  }
+  loom_metal_air_type_t result_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_attribute_set_t result_set = LOOM_METAL_AIR_NONE;
+  if (result_count == 1) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_low_value_type(state, result_ids[0], &result_type));
+    if (result_type == LOOM_METAL_AIR_NONE) {
+      return iree_ok_status();
+    }
+    if (result_type == state->i1_type) {
+      result_set = zeroext_set;
+    }
+  } else if (result_count > 1) {
+    loom_metal_air_type_t* member_types = NULL;
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(state->arena, result_count,
+                                                   sizeof(*member_types),
+                                                   (void**)&member_types));
+    for (uint16_t i = 0; i < result_count; ++i) {
+      IREE_RETURN_IF_ERROR(loom_metal_air_low_value_type(state, result_ids[i],
+                                                         &member_types[i]));
+      if (member_types[i] == LOOM_METAL_AIR_NONE) {
+        return iree_ok_status();
+      }
+    }
+    IREE_RETURN_IF_ERROR(loom_metal_air_type_struct(
+        state->air, member_types, result_count, &result_type));
+  } else {
+    IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+        state->air, LOOM_METAL_AIR_TYPE_VOID, &result_type));
+  }
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_function(
+      state->air, result_type, param_types, arg_count, out_type));
+  return loom_metal_air_attribute_list(state->air, function_attributes,
+                                       result_set, param_sets, arg_count,
+                                       out_attributes);
+}
+
+// Emits a direct call to a callee low.func.def as an AIR call. Calls are not
+// marked `tail`: a callee may receive a pointer into the caller's private
+// storage.
+static iree_status_t loom_metal_air_emit_function_call(
+    loom_metal_air_kernel_state_t* state, const loom_op_t* op,
+    loom_metal_air_block_t block) {
+  const loom_symbol_ref_t callee = loom_low_func_call_callee(op);
+  const loom_metal_air_value_t function =
+      state->options->functions && loom_symbol_ref_is_valid(callee) &&
+              callee.module_id == 0 &&
+              callee.symbol_id < state->module->symbols.count
+          ? state->options->functions[callee.symbol_id]
+          : LOOM_METAL_AIR_NONE;
+  if (function == LOOM_METAL_AIR_NONE || op->tied_result_count != 0) {
+    return loom_metal_air_reject(
+        state, op,
+        "calls to callee functions of this module without tied results");
+  }
+  const loom_value_slice_t operands = loom_low_func_call_operands(op);
+  loom_metal_air_value_t* args = NULL;
+  if (operands.count != 0) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        state->arena, operands.count, sizeof(*args), (void**)&args));
+  }
+  for (uint16_t i = 0; i < operands.count; ++i) {
+    args[i] = loom_metal_air_lookup(state, operands.values[i]);
+    if (args[i] == LOOM_METAL_AIR_NONE) {
+      return loom_metal_air_reject(
+          state, op, "operands defined before their uses in block order");
+    }
+  }
+  // The call site repeats the callee's zeroext marking so caller and callee
+  // agree on how i1 values cross the boundary.
+  loom_metal_air_attribute_set_t function_set = LOOM_METAL_AIR_NONE;
+  if (loom_low_func_call_inline_policy(op) == LOOM_INLINE_POLICY_NOINLINE) {
+    const loom_metal_air_attribute_t noinline =
+        loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_NO_INLINE);
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_attribute_set(state->air, &noinline, 1, &function_set));
+  }
+  loom_metal_air_type_t call_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_attribute_list_t attributes = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_callee_signature(
+      state, operands.values, operands.count, loom_op_const_results(op),
+      op->result_count, function_set, &call_type, &attributes));
+  if (call_type == LOOM_METAL_AIR_NONE ||
+      call_type !=
+          loom_metal_air_type_element(
+              state->air, loom_metal_air_value_type(state->air, function))) {
+    return loom_metal_air_reject(state, op,
+                                 "calls matching the callee's signature");
+  }
+  const loom_metal_air_call_options_t options = {
+      .attributes = attributes,
+      .fast_math_flags = 0,
+      .tail = false,
+  };
+  loom_metal_air_value_t result = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_call(
+      state->air, block, function, args, operands.count, &options, &result));
+  const loom_value_id_t* results = loom_op_const_results(op);
+  if (op->result_count == 1) {
+    loom_metal_air_define(state, results[0], result);
+  }
+  for (uint16_t i = 0; op->result_count > 1 && i < op->result_count; ++i) {
+    loom_metal_air_value_t member = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, result, i, &member));
+    loom_metal_air_define(state, results[i], member);
+  }
+  return iree_ok_status();
+}
+
+// Returns from a callee function: void, its single result, or a structure of
+// its results.
+static iree_status_t loom_metal_air_emit_return(
+    loom_metal_air_kernel_state_t* state, const loom_op_t* op,
+    loom_metal_air_block_t block) {
+  const loom_value_id_t* operands = loom_op_const_operands(op);
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  if (op->operand_count > 1) {
+    const loom_metal_air_type_t function_type = loom_metal_air_type_element(
+        state->air, loom_metal_air_value_type(state->air, state->function));
+    IREE_RETURN_IF_ERROR(loom_metal_air_const_undef(
+        state->air, loom_metal_air_type_element(state->air, function_type),
+        &value));
+  }
+  for (uint16_t i = 0; i < op->operand_count; ++i) {
+    const loom_metal_air_value_t operand =
+        loom_metal_air_lookup(state, operands[i]);
+    if (operand == LOOM_METAL_AIR_NONE) {
+      return loom_metal_air_reject(
+          state, op, "operands defined before their uses in block order");
+    }
+    if (op->operand_count == 1) {
+      value = operand;
+    } else {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_insert_value(
+          state->air, block, value, operand, i, &value));
+    }
+  }
+  return loom_metal_air_build_ret(state->air, block, value);
+}
+
 // Emits |op| at the end of |*inout_block|. A packet expanding into control
 // flow leaves the block it continues in |*inout_block|.
 static iree_status_t loom_metal_air_emit_op(
@@ -3888,6 +4076,9 @@ static iree_status_t loom_metal_air_emit_op(
         state->blocks[false_dest->region_index]);
   }
   if (loom_low_return_isa(op)) {
+    if (!state->is_kernel) {
+      return loom_metal_air_emit_return(state, op, block);
+    }
     if (op->operand_count != 0) {
       return loom_metal_air_reject(state, op, "kernels without results");
     }
@@ -3899,6 +4090,9 @@ static iree_status_t loom_metal_air_emit_op(
   }
   if (loom_low_unreachable_isa(op)) {
     return loom_metal_air_build_unreachable(state->air, block);
+  }
+  if (loom_low_func_call_isa(op)) {
+    return loom_metal_air_emit_function_call(state, op, block);
   }
   if (loom_low_copy_isa(op) || loom_low_move_isa(op)) {
     const loom_metal_air_value_t value =
@@ -4071,8 +4265,19 @@ static iree_status_t loom_metal_air_emit_body(
     }
   }
   state->body_entry = state->blocks[0];
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_emit_prologue(state, state->blocks[0], metadata));
+  if (state->is_kernel) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_emit_prologue(state, state->blocks[0], metadata));
+  } else {
+    // A callee's Low arguments are its parameters, in order.
+    const loom_block_t* entry_block =
+        loom_region_const_entry_block(state->body);
+    for (uint16_t i = 0; i < entry_block->arg_count; ++i) {
+      loom_metal_air_define(
+          state, loom_block_arg_id(entry_block, i),
+          loom_metal_air_function_parameter(state->air, state->function, i));
+    }
+  }
   for (uint16_t i = 0; i < block_count && state->accepted; ++i) {
     const loom_block_t* block = loom_region_const_block(state->body, i);
     loom_metal_air_block_t air_block =
@@ -4126,6 +4331,22 @@ static iree_status_t loom_metal_air_emit_body(
   return iree_ok_status();
 }
 
+// Acquires the value tables of |state|'s function body.
+static iree_status_t loom_metal_air_acquire_values(
+    loom_metal_air_kernel_state_t* state) {
+  IREE_RETURN_IF_ERROR(loom_local_value_domain_acquire_for_region_tree(
+      state->module, state->body, state->arena, &state->value_domain));
+  const iree_host_size_t value_count = state->value_domain.value_count;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(state->arena, value_count,
+                                                 sizeof(*state->values),
+                                                 (void**)&state->values));
+  memset(state->values, 0, value_count * sizeof(*state->values));
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+      state->arena, value_count, sizeof(*state->phis), (void**)&state->phis));
+  memset(state->phis, 0, value_count * sizeof(*state->phis));
+  return iree_ok_status();
+}
+
 iree_status_t loom_metal_air_emit_kernel(
     loom_module_t* module, const loom_op_t* function_op,
     const loom_metal_air_kernel_options_t* options,
@@ -4139,6 +4360,7 @@ iree_status_t loom_metal_air_emit_kernel(
       .arena = arena,
       .air = air_module,
       .accepted = true,
+      .is_kernel = true,
       .body = loom_low_function_const_body(function_op),
   };
   if (!loom_low_kernel_def_isa(function_op)) {
@@ -4158,22 +4380,8 @@ iree_status_t loom_metal_air_emit_kernel(
 
   IREE_RETURN_IF_ERROR(loom_metal_air_initialize_types(&state));
   loom_metal_air_plan_workgroup_storage(&state);
-  iree_status_t status = loom_local_value_domain_acquire_for_region_tree(
-      module, state.body, arena, &state.value_domain);
+  iree_status_t status = loom_metal_air_acquire_values(&state);
   if (iree_status_is_ok(status)) {
-    status =
-        iree_arena_allocate_array(arena, state.value_domain.value_count,
-                                  sizeof(*state.values), (void**)&state.values);
-  }
-  if (iree_status_is_ok(status)) {
-    memset(state.values, 0,
-           state.value_domain.value_count * sizeof(*state.values));
-    status =
-        iree_arena_allocate_array(arena, state.value_domain.value_count,
-                                  sizeof(*state.phis), (void**)&state.phis);
-  }
-  if (iree_status_is_ok(status)) {
-    memset(state.phis, 0, state.value_domain.value_count * sizeof(*state.phis));
     status = loom_metal_air_define_kernel(&state, max_threads);
   }
   if (iree_status_is_ok(status)) {
@@ -4181,6 +4389,98 @@ iree_status_t loom_metal_air_emit_kernel(
   }
   if (iree_status_is_ok(status) && state.accepted) {
     status = loom_metal_air_add_kernel_metadata(&state, max_threads);
+  }
+  if (loom_local_value_domain_is_acquired(&state.value_domain)) {
+    loom_local_value_domain_release(&state.value_domain);
+  }
+  *out_accepted = iree_status_is_ok(status) && state.accepted;
+  return status;
+}
+
+iree_status_t loom_metal_air_declare_function(
+    loom_module_t* module, const loom_op_t* function_op,
+    const loom_metal_air_kernel_options_t* options,
+    iree_arena_allocator_t* arena, loom_metal_air_module_t* air_module,
+    loom_metal_air_value_t* out_function, bool* out_accepted) {
+  *out_function = LOOM_METAL_AIR_NONE;
+  *out_accepted = false;
+  loom_metal_air_kernel_state_t state = {
+      .module = module,
+      .function_op = function_op,
+      .options = options,
+      .arena = arena,
+      .air = air_module,
+      .accepted = true,
+      .body = loom_low_function_const_body(function_op),
+  };
+  IREE_RETURN_IF_ERROR(loom_metal_air_initialize_types(&state));
+  const loom_block_t* entry_block = loom_region_const_entry_block(state.body);
+  const uint16_t arg_count = entry_block->arg_count;
+  loom_value_id_t* arg_ids = NULL;
+  if (arg_count != 0) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        arena, arg_count, sizeof(*arg_ids), (void**)&arg_ids));
+  }
+  for (uint16_t i = 0; i < arg_count; ++i) {
+    arg_ids[i] = loom_block_arg_id(entry_block, i);
+  }
+
+  // Callees are convergent, as Apple's compiler marks every function before
+  // optimization: a call may reach SIMD-group operations or barriers.
+  loom_metal_air_attribute_t function_attributes[3];
+  iree_host_size_t function_attribute_count = 0;
+  function_attributes[function_attribute_count++] =
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_CONVERGENT);
+  function_attributes[function_attribute_count++] =
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_NO_UNWIND);
+  if (loom_low_func_def_inline_policy(function_op) ==
+      LOOM_INLINE_POLICY_NOINLINE) {
+    function_attributes[function_attribute_count++] =
+        loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_NO_INLINE);
+  }
+  loom_metal_air_attribute_set_t function_set = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_attribute_set(air_module, function_attributes,
+                                   function_attribute_count, &function_set));
+  loom_metal_air_type_t function_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_attribute_list_t attributes = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_callee_signature(
+      &state, arg_ids, arg_count, loom_op_const_results(function_op),
+      function_op->result_count, function_set, &function_type, &attributes));
+  if (function_type == LOOM_METAL_AIR_NONE) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_reject(
+        &state, function_op,
+        "callee functions with typed scalar, vector or pointer arguments and "
+        "results"));
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(loom_metal_air_module_define_function(
+      air_module, options->export_name, function_type, attributes,
+      out_function));
+  *out_accepted = true;
+  return iree_ok_status();
+}
+
+iree_status_t loom_metal_air_emit_function(
+    loom_module_t* module, const loom_op_t* function_op,
+    const loom_metal_air_kernel_options_t* options,
+    iree_arena_allocator_t* arena, loom_metal_air_module_t* air_module,
+    loom_metal_air_value_t function, bool* out_accepted) {
+  *out_accepted = false;
+  loom_metal_air_kernel_state_t state = {
+      .module = module,
+      .function_op = function_op,
+      .options = options,
+      .arena = arena,
+      .air = air_module,
+      .accepted = true,
+      .body = loom_low_function_const_body(function_op),
+      .function = function,
+  };
+  IREE_RETURN_IF_ERROR(loom_metal_air_initialize_types(&state));
+  iree_status_t status = loom_metal_air_acquire_values(&state);
+  if (iree_status_is_ok(status)) {
+    status = loom_metal_air_emit_body(&state, /*metadata=*/NULL);
   }
   if (loom_local_value_domain_is_acquired(&state.value_domain)) {
     loom_local_value_domain_release(&state.value_domain);

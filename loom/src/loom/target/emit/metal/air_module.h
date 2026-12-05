@@ -103,6 +103,8 @@ typedef enum loom_metal_air_type_kind_e {
   LOOM_METAL_AIR_TYPE_ARRAY,
   LOOM_METAL_AIR_TYPE_POINTER,
   LOOM_METAL_AIR_TYPE_FUNCTION,
+  // Literal (unnamed, unpacked) structure.
+  LOOM_METAL_AIR_TYPE_STRUCT,
 } loom_metal_air_type_kind_t;
 
 // Metal address spaces as AIR numbers them.
@@ -227,6 +229,7 @@ typedef enum loom_metal_air_attribute_kind_e {
   LOOM_METAL_AIR_ATTRIBUTE_NO_UNWIND = 18,
   LOOM_METAL_AIR_ATTRIBUTE_READ_NONE = 20,
   LOOM_METAL_AIR_ATTRIBUTE_READ_ONLY = 21,
+  LOOM_METAL_AIR_ATTRIBUTE_ZERO_EXT = 34,
   LOOM_METAL_AIR_ATTRIBUTE_DEREFERENCEABLE = 41,  // integer: byte count
   LOOM_METAL_AIR_ATTRIBUTE_CONVERGENT = 43,
   LOOM_METAL_AIR_ATTRIBUTE_ARGMEMONLY = 45,
@@ -416,13 +419,25 @@ iree_status_t loom_metal_air_type_function(
     const loom_metal_air_type_t* params, iree_host_size_t param_count,
     loom_metal_air_type_t* out_type);
 
+// Returns the literal structure type { |members|... }, as Apple's compiler
+// spells multi-value function returns.
+iree_status_t loom_metal_air_type_struct(loom_metal_air_module_t* module,
+                                         const loom_metal_air_type_t* members,
+                                         iree_host_size_t member_count,
+                                         loom_metal_air_type_t* out_type);
+
+// Returns member |index| of structure type |type|.
+loom_metal_air_type_t loom_metal_air_type_struct_member(
+    const loom_metal_air_module_t* module, loom_metal_air_type_t type,
+    uint32_t index);
+
 // Returns the kind of |type|.
 loom_metal_air_type_kind_t loom_metal_air_type_kind(
     const loom_metal_air_module_t* module, loom_metal_air_type_t type);
 
 // Returns the bit width of an integer type, the element count of a vector or
 // array type, the address space of a pointer type, the parameter count of a
-// function type, and zero otherwise.
+// function type, the member count of a structure type, and zero otherwise.
 uint64_t loom_metal_air_type_count(const loom_metal_air_module_t* module,
                                    loom_metal_air_type_t type);
 
@@ -627,6 +642,18 @@ iree_status_t loom_metal_air_build_insert_element(
     loom_metal_air_module_t* module, loom_metal_air_block_t block,
     loom_metal_air_value_t vector, loom_metal_air_value_t element,
     loom_metal_air_value_t index, loom_metal_air_value_t* out_value);
+
+// extractvalue of member |index| of the structure |aggregate|.
+iree_status_t loom_metal_air_build_extract_value(
+    loom_metal_air_module_t* module, loom_metal_air_block_t block,
+    loom_metal_air_value_t aggregate, uint32_t index,
+    loom_metal_air_value_t* out_value);
+
+// insertvalue of |element| as member |index| of the structure |aggregate|.
+iree_status_t loom_metal_air_build_insert_value(
+    loom_metal_air_module_t* module, loom_metal_air_block_t block,
+    loom_metal_air_value_t aggregate, loom_metal_air_value_t element,
+    uint32_t index, loom_metal_air_value_t* out_value);
 
 // shufflevector of two vectors of one type. |mask| holds lane indices into
 // the concatenation of |lhs| and |rhs|, or -1 for a poison lane.

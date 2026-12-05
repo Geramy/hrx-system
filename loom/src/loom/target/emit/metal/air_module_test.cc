@@ -482,6 +482,69 @@ TEST(AirModuleLoopTest, PhisPrecedeTheirBlockRegardlessOfCreationOrder) {
   EXPECT_EQ(phis_first, phis_last);
 }
 
+TEST_F(AirModuleTest, StructReturnsCrossCalls) {
+  const loom_metal_air_type_t i32 = Int(32);
+  const loom_metal_air_type_t f32 = Get(LOOM_METAL_AIR_TYPE_FLOAT);
+  const loom_metal_air_type_t members[2] = {i32, f32};
+  const loom_metal_air_type_t swapped[2] = {f32, i32};
+  loom_metal_air_type_t pair = 0, pair_again = 0, other = 0;
+  IREE_ASSERT_OK(loom_metal_air_type_struct(&module_, members, 2, &pair));
+  IREE_ASSERT_OK(loom_metal_air_type_struct(&module_, members, 2, &pair_again));
+  IREE_ASSERT_OK(loom_metal_air_type_struct(&module_, swapped, 2, &other));
+  EXPECT_EQ(pair, pair_again);
+  EXPECT_NE(pair, other);
+  EXPECT_EQ(loom_metal_air_type_kind(&module_, pair),
+            LOOM_METAL_AIR_TYPE_STRUCT);
+  EXPECT_EQ(loom_metal_air_type_count(&module_, pair), 2u);
+  EXPECT_EQ(loom_metal_air_type_struct_member(&module_, pair, 1), f32);
+
+  // make_pair(i32, f32) -> {i32, f32} built with insertvalue.
+  loom_metal_air_type_t make_type = 0;
+  IREE_ASSERT_OK(
+      loom_metal_air_type_function(&module_, pair, members, 2, &make_type));
+  loom_metal_air_value_t make = 0;
+  IREE_ASSERT_OK(loom_metal_air_module_define_function(
+      &module_, iree_make_cstring_view("make_pair"), make_type,
+      LOOM_METAL_AIR_NONE, &make));
+  loom_metal_air_block_t make_entry = 0;
+  IREE_ASSERT_OK(
+      loom_metal_air_function_append_block(&module_, make, &make_entry));
+  loom_metal_air_value_t aggregate = 0;
+  IREE_ASSERT_OK(loom_metal_air_const_undef(&module_, pair, &aggregate));
+  for (uint32_t i = 0; i < 2; ++i) {
+    IREE_ASSERT_OK(loom_metal_air_build_insert_value(
+        &module_, make_entry, aggregate,
+        loom_metal_air_function_parameter(&module_, make, i), i, &aggregate));
+    EXPECT_EQ(loom_metal_air_value_type(&module_, aggregate), pair);
+  }
+  IREE_ASSERT_OK(loom_metal_air_build_ret(&module_, make_entry, aggregate));
+
+  // second_member(i32, f32) -> f32 calls make_pair and extracts member 1.
+  loom_metal_air_type_t second_type = 0;
+  IREE_ASSERT_OK(
+      loom_metal_air_type_function(&module_, f32, members, 2, &second_type));
+  loom_metal_air_value_t second = 0;
+  IREE_ASSERT_OK(loom_metal_air_module_define_function(
+      &module_, iree_make_cstring_view("second_member"), second_type,
+      LOOM_METAL_AIR_NONE, &second));
+  loom_metal_air_block_t entry = 0;
+  IREE_ASSERT_OK(
+      loom_metal_air_function_append_block(&module_, second, &entry));
+  const loom_metal_air_value_t args[2] = {
+      loom_metal_air_function_parameter(&module_, second, 0),
+      loom_metal_air_function_parameter(&module_, second, 1),
+  };
+  loom_metal_air_value_t returned = 0, member = 0;
+  IREE_ASSERT_OK(loom_metal_air_build_call(&module_, entry, make, args, 2, NULL,
+                                           &returned));
+  EXPECT_EQ(loom_metal_air_value_type(&module_, returned), pair);
+  IREE_ASSERT_OK(loom_metal_air_build_extract_value(&module_, entry, returned,
+                                                    1, &member));
+  EXPECT_EQ(loom_metal_air_value_type(&module_, member), f32);
+  IREE_ASSERT_OK(loom_metal_air_build_ret(&module_, entry, member));
+  EXPECT_FALSE(Serialize().empty());
+}
+
 TEST_F(AirModuleTest, SerializationIsWrappedPaddedAndRepeatable) {
   IREE_ASSERT_OK(loom_metal_air_module_add_air_metadata(&module_, NULL));
   BuildLoop(&module_, false);

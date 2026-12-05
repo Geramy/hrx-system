@@ -57,6 +57,7 @@ enum {
   LOOM_METAL_AIR_TYPE_CODE_ARRAY = 11,
   LOOM_METAL_AIR_TYPE_CODE_VECTOR = 12,
   LOOM_METAL_AIR_TYPE_CODE_METADATA = 16,
+  LOOM_METAL_AIR_TYPE_CODE_STRUCT_ANON = 18,
   LOOM_METAL_AIR_TYPE_CODE_FUNCTION = 21,
   LOOM_METAL_AIR_TYPE_CODE_BFLOAT = 23,
 };
@@ -102,6 +103,8 @@ enum {
   LOOM_METAL_AIR_FUNC_PHI = 16,
   LOOM_METAL_AIR_FUNC_ALLOCA = 19,
   LOOM_METAL_AIR_FUNC_LOAD = 20,
+  LOOM_METAL_AIR_FUNC_EXTRACTVAL = 26,
+  LOOM_METAL_AIR_FUNC_INSERTVAL = 27,
   LOOM_METAL_AIR_FUNC_CMP2 = 28,
   LOOM_METAL_AIR_FUNC_VSELECT = 29,
   LOOM_METAL_AIR_FUNC_CALL = 34,
@@ -193,9 +196,9 @@ typedef struct loom_metal_air_type_record_t {
   loom_metal_air_type_kind_t kind;
   // Element, pointee or result type.
   loom_metal_air_type_t element;
-  // Bit width, element count, address space or parameter count.
+  // Bit width, element count, address space, parameter or member count.
   uint64_t count;
-  // Offset of function parameter types in |operands|.
+  // Offset of function parameter or structure member types in |operands|.
   uint32_t param_offset;
 } loom_metal_air_type_record_t;
 
@@ -274,6 +277,8 @@ typedef enum loom_metal_air_opcode_e {
   LOOM_METAL_AIR_OP_EXTRACT_ELEMENT,
   LOOM_METAL_AIR_OP_INSERT_ELEMENT,
   LOOM_METAL_AIR_OP_SHUFFLE_VECTOR,
+  LOOM_METAL_AIR_OP_EXTRACT_VALUE,
+  LOOM_METAL_AIR_OP_INSERT_VALUE,
   LOOM_METAL_AIR_OP_GEP,
   LOOM_METAL_AIR_OP_LOAD,
   LOOM_METAL_AIR_OP_STORE,
@@ -291,6 +296,8 @@ typedef enum loom_metal_air_opcode_e {
 //   BINOP [lhs, rhs]; FNEG/CAST/FREEZE [x]; CMP [lhs, rhs];
 //   SELECT [cond, true, false]; EXTRACT_ELEMENT [vector, index];
 //   INSERT_ELEMENT [vector, element, index]; SHUFFLE_VECTOR [lhs, rhs, mask];
+//   EXTRACT_VALUE [aggregate]; INSERT_VALUE [aggregate, element], member
+//   index in |sub|;
 //   GEP [pointer, indices...]; LOAD [pointer]; STORE [value, pointer];
 //   ALLOCA [element count];
 //   CALL [callee, args...]; BR [target]; COND_BR [cond, true, false];
@@ -570,7 +577,8 @@ static uint64_t loom_metal_air_type_key_hash(
     const loom_metal_air_type_key_t* key) {
   uint64_t hash = loom_metal_air_hash_mix(key->kind, key->element);
   hash = loom_metal_air_hash_mix(hash, key->count);
-  if (key->kind == LOOM_METAL_AIR_TYPE_FUNCTION) {
+  if (key->kind == LOOM_METAL_AIR_TYPE_FUNCTION ||
+      key->kind == LOOM_METAL_AIR_TYPE_STRUCT) {
     hash = loom_metal_air_hash_u32s(hash, key->params,
                                     (iree_host_size_t)key->count);
   }
@@ -586,7 +594,9 @@ static bool loom_metal_air_type_equal(const loom_metal_air_module_t* module,
       record->count != key->count) {
     return false;
   }
-  if (key->kind == LOOM_METAL_AIR_TYPE_FUNCTION && key->count) {
+  if ((key->kind == LOOM_METAL_AIR_TYPE_FUNCTION ||
+       key->kind == LOOM_METAL_AIR_TYPE_STRUCT) &&
+      key->count) {
     return memcmp(&LOOM_METAL_AIR_AT(&module->operands, uint32_t,
                                      record->param_offset),
                   key->params, (iree_host_size_t)key->count *
@@ -606,7 +616,8 @@ static iree_status_t loom_metal_air_type_intern(
     return iree_ok_status();
   }
   uint32_t param_offset = 0;
-  if (key->kind == LOOM_METAL_AIR_TYPE_FUNCTION) {
+  if (key->kind == LOOM_METAL_AIR_TYPE_FUNCTION ||
+      key->kind == LOOM_METAL_AIR_TYPE_STRUCT) {
     IREE_RETURN_IF_ERROR(loom_metal_air_append_operands(
         module, &module->operands, key->params, (iree_host_size_t)key->count,
         &param_offset));
@@ -633,7 +644,8 @@ iree_status_t loom_metal_air_type_get(loom_metal_air_module_t* module,
               kind != LOOM_METAL_AIR_TYPE_VECTOR &&
               kind != LOOM_METAL_AIR_TYPE_ARRAY &&
               kind != LOOM_METAL_AIR_TYPE_POINTER &&
-              kind != LOOM_METAL_AIR_TYPE_FUNCTION);
+              kind != LOOM_METAL_AIR_TYPE_FUNCTION &&
+              kind != LOOM_METAL_AIR_TYPE_STRUCT);
   loom_metal_air_type_key_t key = {kind, LOOM_METAL_AIR_NONE, 0, NULL};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
@@ -682,6 +694,26 @@ iree_status_t loom_metal_air_type_function(
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_FUNCTION, result,
                                    param_count, params};
   return loom_metal_air_type_intern(module, &key, out_type);
+}
+
+iree_status_t loom_metal_air_type_struct(loom_metal_air_module_t* module,
+                                         const loom_metal_air_type_t* members,
+                                         iree_host_size_t member_count,
+                                         loom_metal_air_type_t* out_type) {
+  loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_STRUCT,
+                                   LOOM_METAL_AIR_NONE, member_count, members};
+  return loom_metal_air_type_intern(module, &key, out_type);
+}
+
+loom_metal_air_type_t loom_metal_air_type_struct_member(
+    const loom_metal_air_module_t* module, loom_metal_air_type_t type,
+    uint32_t index) {
+  const loom_metal_air_type_record_t* record =
+      loom_metal_air_type_at(module, type);
+  IREE_ASSERT(record->kind == LOOM_METAL_AIR_TYPE_STRUCT);
+  IREE_ASSERT_LT((uint64_t)index, record->count);
+  return LOOM_METAL_AIR_AT(&module->operands, uint32_t,
+                           record->param_offset + index);
 }
 
 loom_metal_air_type_kind_t loom_metal_air_type_kind(
@@ -1555,6 +1587,39 @@ iree_status_t loom_metal_air_build_extract_element(
       module, block, LOOM_METAL_AIR_OP_EXTRACT_ELEMENT,
       loom_metal_air_type_element(module, vector_type), operands, 2, NULL,
       out_value);
+}
+
+iree_status_t loom_metal_air_build_extract_value(
+    loom_metal_air_module_t* module, loom_metal_air_block_t block,
+    loom_metal_air_value_t aggregate, uint32_t index,
+    loom_metal_air_value_t* out_value) {
+  const loom_metal_air_type_t member_type = loom_metal_air_type_struct_member(
+      module, loom_metal_air_value_type(module, aggregate), index);
+  const uint32_t operands[1] = {aggregate};
+  uint32_t instruction = 0;
+  IREE_RETURN_IF_ERROR(loom_metal_air_instruction_append(
+      module, block, LOOM_METAL_AIR_OP_EXTRACT_VALUE, member_type, operands, 1,
+      &instruction, out_value));
+  loom_metal_air_instruction_at(module, instruction)->sub = index;
+  return iree_ok_status();
+}
+
+iree_status_t loom_metal_air_build_insert_value(
+    loom_metal_air_module_t* module, loom_metal_air_block_t block,
+    loom_metal_air_value_t aggregate, loom_metal_air_value_t element,
+    uint32_t index, loom_metal_air_value_t* out_value) {
+  const loom_metal_air_type_t aggregate_type =
+      loom_metal_air_value_type(module, aggregate);
+  IREE_ASSERT_EQ(
+      loom_metal_air_type_struct_member(module, aggregate_type, index),
+      loom_metal_air_value_type(module, element));
+  const uint32_t operands[2] = {aggregate, element};
+  uint32_t instruction = 0;
+  IREE_RETURN_IF_ERROR(loom_metal_air_instruction_append(
+      module, block, LOOM_METAL_AIR_OP_INSERT_VALUE, aggregate_type, operands,
+      2, &instruction, out_value));
+  loom_metal_air_instruction_at(module, instruction)->sub = index;
+  return iree_ok_status();
 }
 
 iree_status_t loom_metal_air_build_insert_element(
@@ -2466,8 +2531,10 @@ static iree_status_t loom_metal_air_emit_types(loom_metal_air_serializer_t* s) {
     const loom_metal_air_type_record_t* type = &LOOM_METAL_AIR_AT(
         &module->types, loom_metal_air_type_record_t, i);
     IREE_RETURN_IF_ERROR(loom_metal_air_record_begin(
-        &s->record,
-        type->kind == LOOM_METAL_AIR_TYPE_FUNCTION ? 2 + type->count : 2));
+        &s->record, type->kind == LOOM_METAL_AIR_TYPE_FUNCTION ||
+                            type->kind == LOOM_METAL_AIR_TYPE_STRUCT
+                        ? 2 + type->count
+                        : 2));
     uint32_t code = 0;
     switch (type->kind) {
       case LOOM_METAL_AIR_TYPE_VOID:
@@ -2510,6 +2577,17 @@ static iree_status_t loom_metal_air_emit_types(loom_metal_air_serializer_t* s) {
         loom_metal_air_record_push(&s->record, type->element - 1);
         loom_metal_air_record_push(&s->record, type->count);
         break;
+      case LOOM_METAL_AIR_TYPE_STRUCT: {
+        code = LOOM_METAL_AIR_TYPE_CODE_STRUCT_ANON;
+        loom_metal_air_record_push(&s->record, 0);  // packed
+        for (uint64_t m = 0; m < type->count; ++m) {
+          loom_metal_air_record_push(
+              &s->record, LOOM_METAL_AIR_AT(&module->operands, uint32_t,
+                                            type->param_offset + m) -
+                              1);
+        }
+        break;
+      }
       case LOOM_METAL_AIR_TYPE_FUNCTION: {
         code = LOOM_METAL_AIR_TYPE_CODE_FUNCTION;
         loom_metal_air_record_push(&s->record, 0);  // vararg
@@ -3065,6 +3143,17 @@ static iree_status_t loom_metal_air_emit_instruction(
       loom_metal_air_push_value_and_type(s, inst_id, operands[0]);
       loom_metal_air_push_value(s, inst_id, operands[1]);
       loom_metal_air_push_value(s, inst_id, operands[2]);
+      break;
+    case LOOM_METAL_AIR_OP_EXTRACT_VALUE:
+      code = LOOM_METAL_AIR_FUNC_EXTRACTVAL;
+      loom_metal_air_push_value_and_type(s, inst_id, operands[0]);
+      loom_metal_air_record_push(&s->record, instruction->sub);
+      break;
+    case LOOM_METAL_AIR_OP_INSERT_VALUE:
+      code = LOOM_METAL_AIR_FUNC_INSERTVAL;
+      loom_metal_air_push_value_and_type(s, inst_id, operands[0]);
+      loom_metal_air_push_value_and_type(s, inst_id, operands[1]);
+      loom_metal_air_record_push(&s->record, instruction->sub);
       break;
     case LOOM_METAL_AIR_OP_GEP:
       code = LOOM_METAL_AIR_FUNC_GEP;

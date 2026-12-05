@@ -4,7 +4,8 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Translation of one Metal target-low kernel into an AIR kernel function.
+// Translation of Metal target-low kernels and their callees into AIR
+// functions.
 //
 // Kernel ABI (the IREE HAL Metal raw-address dispatch contract):
 //   - buffer(0) is a `constant uchar*` push block. Its first 32 bytes are the
@@ -22,6 +23,13 @@
 // access. Low block arguments become phis; low.br and low.cond_br become
 // branches. Each kernel's dispatch reflection is appended to the executable's
 // metadata comment block in the iree.metal.bda.v1 record grammar.
+//
+// Callee ABI: a non-kernel low.func.def is an AIR function with external
+// linkage and the default calling convention, as Apple's compiler emits
+// non-kernel functions. Its Low arguments are its parameters and its single
+// result, if any, is its return value; i1 values are zeroext. low.func.call
+// is an AIR call. Callees declare no bindings, workgroup storage or
+// thread-position builtins: the caller passes what they use as arguments.
 
 #ifndef LOOM_TARGET_EMIT_METAL_AIR_KERNEL_H_
 #define LOOM_TARGET_EMIT_METAL_AIR_KERNEL_H_
@@ -50,6 +58,9 @@ typedef struct loom_metal_air_kernel_options_t {
   const loom_low_descriptor_set_t* descriptor_set;
   // Diagnostic emitter scoped to the kernel's export.
   iree_diagnostic_emitter_t diagnostic_emitter;
+  // AIR function of each callee low.func.def, indexed by symbol, and NONE for
+  // other symbols; NULL when the module has no callees.
+  const loom_metal_air_value_t* functions;
 } loom_metal_air_kernel_options_t;
 
 // Emits the low.kernel.def |function_op| of |module| into |air_module| as an
@@ -64,6 +75,27 @@ iree_status_t loom_metal_air_emit_kernel(
     const loom_metal_air_kernel_options_t* options,
     iree_arena_allocator_t* arena, loom_metal_air_module_t* air_module,
     iree_string_builder_t* metadata, bool* out_accepted);
+
+// Defines the AIR function of the callee low.func.def |function_op|, named
+// |options->export_name|, without its body. Calls in any function emitted
+// afterwards may reach it through |options->functions|.
+//
+// A signature AIR cannot carry is reported through the options' diagnostic
+// emitter and leaves |*out_accepted| false.
+iree_status_t loom_metal_air_declare_function(
+    loom_module_t* module, const loom_op_t* function_op,
+    const loom_metal_air_kernel_options_t* options,
+    iree_arena_allocator_t* arena, loom_metal_air_module_t* air_module,
+    loom_metal_air_value_t* out_function, bool* out_accepted);
+
+// Emits the body of the callee |function_op| into |function|, which
+// loom_metal_air_declare_function defined. Diagnostics follow
+// loom_metal_air_emit_kernel.
+iree_status_t loom_metal_air_emit_function(
+    loom_module_t* module, const loom_op_t* function_op,
+    const loom_metal_air_kernel_options_t* options,
+    iree_arena_allocator_t* arena, loom_metal_air_module_t* air_module,
+    loom_metal_air_value_t function, bool* out_accepted);
 
 #ifdef __cplusplus
 }  // extern "C"
