@@ -520,6 +520,22 @@ TEST_P(MetalMetallibDispatchTest, DispatchProfilingTimesBarrierWaves) {
   EXPECT_THAT(barrier_indices, ContainerEq(std::vector<uint32_t>{2, 4}));
   EXPECT_FALSE(sink.write_after_end);
   ExpectDispatchEventsHaveClockMetadata(sink);
+
+  // The spec advertises what the session just produced, and the device record
+  // carries the tick rate the spec established.
+  const iree_hal_device_timing_spec_t* timing =
+      iree_hal_device_spec_timing(iree_hal_device_spec(device_));
+  EXPECT_TRUE(iree_all_bits_set(
+      timing->flags, IREE_HAL_DEVICE_TIMING_SPEC_FLAG_DISPATCH_EVENTS |
+                         IREE_HAL_DEVICE_TIMING_SPEC_FLAG_HOST_CORRELATION));
+  ASSERT_EQ(1u, sink.devices.size());
+  if (iree_all_bits_set(timing->flags,
+                        IREE_HAL_DEVICE_TIMING_SPEC_FLAG_DEVICE_TIMESTAMPS)) {
+    EXPECT_TRUE(iree_all_bits_set(
+        sink.devices[0].flags, IREE_HAL_PROFILE_DEVICE_FLAG_TIMESTAMP_FREQUENCY));
+    EXPECT_EQ(timing->timestamp_frequency_hz,
+              sink.devices[0].timestamp_frequency_hz);
+  }
 }
 
 // LOOM_METAL_PROFILE_STAGE=command times every command in its own stage.

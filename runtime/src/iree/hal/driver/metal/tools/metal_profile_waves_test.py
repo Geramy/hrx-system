@@ -110,6 +110,47 @@ class MetalProfileWavesTest(unittest.TestCase):
         self.assertIn("median 0.220", result.stdout)
         self.assertIn("FAIL", result.stdout)
 
+    def small_command_buffer(self, submission):
+        # Command buffer 8 holds one dispatch and no barriers.
+        return [
+            {**operation_row(0, "dispatch", "sample"), "command_buffer_id": 8},
+            {**dispatch_row(submission, 0, 9000, 9030, "sample"),
+             "command_buffer_id": 8},
+        ]
+
+    def test_filters_by_dispatch_count(self):
+        rows = (OPERATIONS + submission_rows(10, 1000) + submission_rows(11, 5000)
+                + self.small_command_buffer(20) + self.small_command_buffer(21))
+        listed = self.run_script(rows, "--list")
+        self.assertEqual(0, listed.returncode, listed.stderr)
+        shapes = [l.split() for l in listed.stdout.splitlines()[1:]]
+        self.assertEqual([["4", "3", "2"], ["1", "1", "2"]],
+                         [shape[:3] for shape in shapes])
+
+        result = self.run_script(rows, "--dispatches", "1")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("2 profiled command buffer submissions", result.stdout)
+        self.assertIn("1 waves, 1 dispatches", result.stdout)
+        self.assertNotIn("attention", result.stdout)
+
+        result = self.run_script(rows, "--dispatches", "2-6")
+        self.assertIn("3 waves, 4 dispatches", result.stdout)
+        self.assertNotIn("sample", result.stdout)
+
+        result = self.run_script(rows, "--dispatches", "839")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("see --list", result.stderr)
+
+    def test_by_kernel_table(self):
+        rows = OPERATIONS + submission_rows(10, 1000) + submission_rows(11, 5000)
+        result = self.run_script(rows)
+        lines = result.stdout.splitlines()
+        start = next(i for i, l in enumerate(lines) if "by kernel" in l)
+        first = lines[start + 2].split()
+        # One attention stage per submission at 0.80 us, 72.7% of stage time.
+        self.assertEqual(["1.0", "0.80", "72.7%", "attention"], first)
+        self.assertIn("rms_norm, qkv_matmul", lines[start + 3])
+
     def test_missing_rows_is_an_error(self):
         result = self.run_script(OPERATIONS)
         self.assertNotEqual(0, result.returncode)

@@ -27,6 +27,8 @@ much of each submission's GPU span the timed waves cover.
 Usage:
   metal_profile_waves.py decode.irpf --iree-profile build/tools/iree-profile
   metal_profile_waves.py rows.jsonl --top 30 --min-submissions 8
+  metal_profile_waves.py decode.irpf --iree-profile ... --list
+  metal_profile_waves.py decode.irpf --iree-profile ... --dispatches 839
   metal_profile_waves.py decode.irpf --iree-profile ... --check-coverage 0.9
   metal_profile_waves.py decode.irpf --iree-profile ... \\
       --journal journal.*.log --check-journal 0.10
@@ -158,17 +160,62 @@ def build_submissions(dispatch_rows, operation_rows):
                     if row["command_index"] == wave.command_index
                 )
                 wave.kernels.append(fallback)
+        dispatch_count = (
+            sum(1 for op in ops.values() if op["op"] == "dispatch")
+            if ops
+            else sum(len(wave.kernels) for wave in waves)
+        )
         submissions.append(
             {
                 "session_id": session_id,
                 "submission_id": submission_id,
                 "command_buffer_id": command_buffer_id,
                 "has_operations": bool(ops),
+                "dispatch_count": dispatch_count,
                 "waves": waves,
             }
         )
     submissions.sort(key=lambda s: (s["session_id"], s["submission_id"]))
     return submissions
+
+
+def parse_count_ranges(text):
+    """Parses "839", "800-900" or comma-separated lists of either."""
+    ranges = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        low, _, high = part.partition("-")
+        try:
+            ranges.append((int(low), int(high) if high else int(low)))
+        except ValueError:
+            raise SystemExit(f"--dispatches: cannot parse {part!r}")
+    return ranges
+
+
+def filter_dispatch_count(submissions, ranges):
+    return [
+        s for s in submissions
+        if any(low <= s["dispatch_count"] <= high for low, high in ranges)
+    ]
+
+
+def list_shapes(submissions, scale):
+    unit = "us" if scale else "ticks"
+    factor = scale / 1000.0 if scale else 1.0
+    shapes = defaultdict(list)
+    for submission in submissions:
+        shapes[(submission["dispatch_count"], len(submission["waves"]))].append(
+            coverage(submission)[1] * factor
+        )
+    print(f"{'dispatches':>10} {'waves':>6} {'submissions':>11} "
+          f"{'span p50':>10} {'span total':>11}  ({unit})")
+    for (dispatches, waves), spans in sorted(
+        shapes.items(), key=lambda item: -sum(item[1])
+    ):
+        print(f"{dispatches:>10} {waves:>6} {len(spans):>11} "
+              f"{statistics.median(spans):>10.1f} {sum(spans):>11.1f}")
 
 
 def signature(submission):
@@ -192,6 +239,31 @@ def describe_kernels(kernels, width):
     parts = [k if counts[k] == 1 else f"{k} x{counts[k]}" for k in order]
     text = ", ".join(parts)
     return text if len(text) <= width else text[: width - 3] + "..."
+
+
+def print_by_kernel(args, members, factor, unit):
+    """Aggregates stage time by the kernels a stage holds.
+
+    A stage holding one kernel is that kernel's time; with the default
+    barrier stages, concurrent kernels share a stage and are listed together.
+    LOOM_METAL_PROFILE_STAGE=command makes every stage a single kernel.
+    """
+    totals = defaultdict(float)
+    counts = defaultdict(int)
+    for submission in members:
+        for wave in submission["waves"]:
+            name = describe_kernels(wave.kernels, args.width)
+            totals[name] += (wave.end - wave.start) * factor
+            counts[name] += 1
+    grand = sum(totals.values())
+    per_submission = len(members)
+    print(f"   by kernel: per-submission {unit} (stages holding several "
+          f"kernels are shared)")
+    print(f"   {'stages':>7} {'time':>9} {'share':>6}  kernels")
+    for name, total in sorted(totals.items(), key=lambda i: -i[1])[: args.top]:
+        print(f"   {counts[name] / per_submission:>7.1f} "
+              f"{total / per_submission:>9.2f} "
+              f"{100 * total / grand if grand else 0:>5.1f}%  {name}")
 
 
 def report(args, submissions, scale):
@@ -229,7 +301,7 @@ def report(args, submissions, scale):
         print()
         print(
             f"== signature {shown}: {len(members)} submissions, "
-            f"{len(sig)} waves, {sum(len(w) for w in sig)} dispatches, "
+            f"{len(sig)} waves, {members[0]['dispatch_count']} dispatches, "
             f"command buffer ids {sorted({s['command_buffer_id'] for s in members})[:4]}"
         )
         print(
@@ -259,6 +331,7 @@ def report(args, submissions, scale):
                 f"{max(times):>9.2f} {100 * share:>5.1f}% {100 * cumulative:>5.1f}%  "
                 f"{describe_kernels(sig[position], args.width)}"
             )
+        print_by_kernel(args, members, factor, unit)
     if shown == 0:
         print(
             f"no signature has at least {args.min_submissions} submissions; "
@@ -360,6 +433,15 @@ def main():
         "shown signature's GPU span",
     )
     parser.add_argument(
+        "--dispatches",
+        help="only command buffers whose dispatch count is in these ranges, "
+        "for example 839 or 800-900 or 839,281",
+    )
+    parser.add_argument(
+        "--list", action="store_true",
+        help="list command buffer shapes (dispatch and wave counts) and exit",
+    )
+    parser.add_argument(
         "--journal", nargs="+", default=None,
         help="LOOM_METAL_JOURNAL logs of the same run, for the GPU time join",
     )
@@ -382,6 +464,15 @@ def main():
     if not submissions:
         raise SystemExit("no command buffer dispatch events")
     scale = ns_per_tick(dispatch_rows)
+    if args.list:
+        list_shapes(submissions, scale)
+        return 0
+    if args.dispatches:
+        submissions = filter_dispatch_count(
+            submissions, parse_count_ranges(args.dispatches))
+        if not submissions:
+            raise SystemExit(f"no command buffer has {args.dispatches} "
+                             f"dispatches; see --list")
     worst = report(args, submissions, scale)
     status = 0
     if args.journal:

@@ -498,6 +498,18 @@ static id<MTLCounterSampleBuffer> iree_hal_metal_queue_profile_new_sample_buffer
   return buffer;
 }
 
+id<MTLCounterSet> iree_hal_metal_stage_timestamp_counter_set(id<MTLDevice> device) {
+  if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+    return nil;
+  }
+  for (id<MTLCounterSet> candidate in device.counterSets) {
+    if ([candidate.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+      return candidate;
+    }
+  }
+  return nil;
+}
+
 iree_status_t iree_hal_metal_queue_profiling_begin(iree_hal_metal_queue_t* queue,
                                                    iree_hal_metal_profile_recorder_t* recorder,
                                                    iree_hal_metal_profile_stage_mode_t stage_mode) {
@@ -507,19 +519,10 @@ iree_status_t iree_hal_metal_queue_profiling_begin(iree_hal_metal_queue_t* queue
   }
   id<MTLCounterSet> counter_set = nil;
   if (iree_hal_metal_profile_recorder_captures_dispatches(recorder)) {
-    if (![queue->device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
-      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                              "Metal device cannot sample counters at encoder boundaries");
-    }
-    for (id<MTLCounterSet> candidate in queue->device.counterSets) {
-      if ([candidate.name isEqualToString:MTLCommonCounterSetTimestamp]) {
-        counter_set = candidate;
-        break;
-      }
-    }
+    counter_set = iree_hal_metal_stage_timestamp_counter_set(queue->device);
     if (!counter_set) {
       return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                              "Metal device exposes no timestamp counter set");
+                              "Metal device cannot sample timestamps at encoder boundaries");
     }
   }
   iree_hal_metal_queue_profile_t* profile = NULL;

@@ -266,6 +266,15 @@ static iree_status_t iree_hal_metal_device_spec_create(iree_string_view_t identi
     timing.timestamp_valid_bits = queue_family.timestamp_valid_bits;
     timing.flags = IREE_HAL_DEVICE_TIMING_SPEC_FLAG_DEVICE_TIMESTAMPS;
   }
+  // Profiling sessions correlate clocks with sampleTimestamps:gpuTimestamp:.
+  // Dispatch events time encoder stages, which needs stage-boundary timestamp
+  // sampling; splitting a command buffer into one encoder per stage, ordered
+  // by fences, changes how it executes.
+  timing.flags |= IREE_HAL_DEVICE_TIMING_SPEC_FLAG_HOST_CORRELATION;
+  if (iree_hal_metal_stage_timestamp_counter_set(mtl_device)) {
+    timing.flags |= IREE_HAL_DEVICE_TIMING_SPEC_FLAG_DISPATCH_EVENTS |
+                    IREE_HAL_DEVICE_TIMING_SPEC_FLAG_PROFILING_PERTURBS_EXECUTION;
+  }
   iree_hal_device_queue_spec_t queues = {
       .family_count = 1,
       .families = &queue_family,
@@ -773,8 +782,15 @@ static iree_status_t iree_hal_metal_device_profiling_begin(
   recorder_options.device_record = iree_hal_profile_device_record_default();
   recorder_options.device_record.physical_device_ordinal = 0;
   recorder_options.device_record.queue_count = (uint32_t)device->queue_count;
-  // Metal reports no GPU timestamp frequency; tools scale ticks by fitting
-  // the clock correlations written at begin, flush, and end.
+  // Stage timestamps are in the GPU domain of sampleTimestamps:gpuTimestamp:.
+  // Its rate is published only when the spec established it; otherwise tools
+  // scale ticks by fitting the clock correlations written at begin, flush, and
+  // end.
+  const iree_hal_device_timing_spec_t* timing = iree_hal_device_spec_timing(device->device_spec);
+  if (iree_any_bit_set(timing->flags, IREE_HAL_DEVICE_TIMING_SPEC_FLAG_DEVICE_TIMESTAMPS)) {
+    recorder_options.device_record.flags |= IREE_HAL_PROFILE_DEVICE_FLAG_TIMESTAMP_FREQUENCY;
+    recorder_options.device_record.timestamp_frequency_hz = timing->timestamp_frequency_hz;
+  }
   recorder_options.queue_record = iree_hal_profile_queue_record_default();
   recorder_options.queue_record.physical_device_ordinal = 0;
   recorder_options.queue_record.queue_ordinal = 0;

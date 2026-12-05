@@ -81,6 +81,10 @@ iree_status_t iree_hal_metal_queue_initialize(
 
 void iree_hal_metal_queue_deinitialize(iree_hal_metal_queue_t* queue);
 
+// Returns the timestamp counter set |device| samples at encoder boundaries, or
+// nil when dispatch profiling is unavailable on it.
+id<MTLCounterSet> iree_hal_metal_stage_timestamp_counter_set(id<MTLDevice> device);
+
 // Starts timing submissions for |recorder|, which the device owns and keeps
 // alive until iree_hal_metal_queue_profiling_end. Fails with UNIMPLEMENTED when
 // the device cannot sample timestamps at encoder boundaries.
