@@ -216,7 +216,6 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/float/trigonometry_narrow.loom:@trigonometry_f16_cardinals": "LOWERING/036",
     "numeric/float/trigonometry_narrow.loom:@trigonometry_f16_special": "LOWERING/036",
     "numeric/float/trigonometry_narrow.loom:@trigonometry_f16_values": "LOWERING/036",
-    "numeric/float/turns.loom:@turn_approximate_values": "LOWERING/036",
     "numeric/float/turns.loom:@turn_values": "LOWERING/036",
     "numeric/integer/index_carriers.loom:@native_index_entry_values": "LOWERING/044",
     "numeric/integer/index_carriers.loom:@signed_index_values": "LOWERING/044",

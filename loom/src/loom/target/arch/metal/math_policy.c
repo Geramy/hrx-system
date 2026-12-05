@@ -33,7 +33,12 @@
     "math.recipe.softplus_exp2_f32")                                         \
   _(RECIPE_GELU_TANH_F32, recipe_gelu_tanh_f32, "math.recipe.gelu_tanh_f32") \
   _(RECIPE_GELU_LOGISTIC_F32, recipe_gelu_logistic_f32,                      \
-    "math.recipe.gelu_logistic_f32")
+    "math.recipe.gelu_logistic_f32")                                         \
+  _(RECIPE_APPROXIMATE_SIN_TURNS_F32, recipe_approximate_sin_turns_f32,      \
+    "math.recipe.approximate_sin_turns_f32")                                 \
+  _(RECIPE_APPROXIMATE_COS_TURNS_F32, recipe_approximate_cos_turns_f32,      \
+    "math.recipe.approximate_cos_turns_f32")                                 \
+  _(TURNS_TRIG_EXACT_F32, turns_trig_exact_f32, "math.turns_trig.exact_f32")
 
 enum loom_metal_math_constraint_e {
   LOOM_METAL_MATH_CONSTRAINT_NONE = 0,
@@ -130,8 +135,22 @@ static const loom_target_math_evaluation_t kMetalMathEvaluations[] = {
       LOOM_METAL_MATH_CONSTRAINT_RECIPE_##recipe_,                          \
       LOOM_METAL_MATH_CONSTRAINT_NONE)
 
+// AIR has no trigonometric function over turns. With afn, sine and cosine of
+// 2*pi*x expand through the shared full-domain f32 approximation; strict
+// forms are rejected.
+#define LOOM_METAL_MATH_TURNS_RULE(op_, recipe_)                             \
+  [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(          \
+      LOOM_SCALAR_TYPE_SET_F32, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL,         \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN, LOOM_TARGET_MATH_RECIPE_##recipe_,  \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,                                    \
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE, LOOM_METAL_MATH_EVALUATION_NONE,   \
+      LOOM_METAL_MATH_CONSTRAINT_RECIPE_##recipe_,                            \
+      LOOM_METAL_MATH_CONSTRAINT_TURNS_TRIG_EXACT_F32)
+
 static const loom_target_math_policy_direct_rule_t
     kMetalMathDirectRules[LOOM_TARGET_MATH_OP_COUNT] = {
+        LOOM_METAL_MATH_TURNS_RULE(SINTURNSF, APPROXIMATE_SIN_TURNS_F32),
+        LOOM_METAL_MATH_TURNS_RULE(COSTURNSF, APPROXIMATE_COS_TURNS_F32),
         LOOM_METAL_MATH_ACTIVATION_RULE(LOGISTICF, LOGISTIC_EXP2_F32),
         LOOM_METAL_MATH_ACTIVATION_RULE(SILUF, SILU_LOGISTIC_F32),
         LOOM_METAL_MATH_ACTIVATION_RULE(SOFTPLUSF, SOFTPLUS_EXP2_F32),
@@ -179,6 +198,7 @@ static const loom_target_math_policy_direct_rule_t
 };
 
 #undef LOOM_METAL_MATH_ACTIVATION_RULE
+#undef LOOM_METAL_MATH_TURNS_RULE
 #undef LOOM_METAL_MATH_FAST_RULE
 #undef LOOM_METAL_MATH_FAST_OR_STRICT_RULE
 #undef LOOM_METAL_MATH_NATIVE_RULE

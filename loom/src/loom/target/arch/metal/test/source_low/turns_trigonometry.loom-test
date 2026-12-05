@@ -1,0 +1,43 @@
+// RUN: with-checks pass legalize-math
+
+// AIR has no trigonometric function over turns. With afn, cosine of 2*pi*x
+// expands through the shared full-domain f32 polynomial.
+metal.target<apple9> @target
+
+func.def target(@target) @approximate_cosine_turns(%input: f32) -> (f32) {
+  %result = scalar.costurnsf<afn> %input : f32
+  func.return %result : f32
+}
+
+// ----
+CHECK: * = scalar.fmaf<afn> *, *, * : f32
+CHECK: * = scf.select *, *, * : f32
+CHECK-NOT: scalar.costurnsf*
+
+// ====
+// RUN: with-checks pass legalize-math
+
+// Sine turns shares the polynomial basis in vector lanes.
+metal.target<apple9> @target
+
+func.def target(@target) @approximate_sine_turns(%input: vector<4xf32>) -> (vector<4xf32>) {
+  %result = vector.sinturnsf<afn> %input : vector<4xf32>
+  func.return %result : vector<4xf32>
+}
+
+// ----
+CHECK: * = vector.fmaf<afn> *, *, * : vector<4xf32>
+CHECK: * = vector.select *, *, * : vector<4xf32>
+CHECK-NOT: vector.sinturnsf*
+
+// ====
+// RUN: pass legalize-math
+
+// Without afn there is no exact turns lowering, so the operation is rejected.
+metal.target<apple9> @target
+
+func.def target(@target) @strict_cosine_turns(%input: f32) -> (f32) {
+  // ERROR@+1: LOWERING/036
+  %result = scalar.costurnsf %input : f32
+  func.return %result : f32
+}

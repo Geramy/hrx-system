@@ -6,6 +6,8 @@
 
 #include "loom/target/arch/metal/math_policy.h"
 
+#include <utility>
+
 #include "iree/testing/gtest.h"
 #include "loom/ir/types.h"
 #include "loom/target/arch/metal/records/target_records.h"
@@ -118,6 +120,29 @@ TEST(MetalMathPolicyTest, StrictRootsUseExactRecipes) {
                   LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
                 .action,
             LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+}
+
+TEST(MetalMathPolicyTest, TurnsTrigExpandsOnlyWithApproximateFunctions) {
+  const std::pair<loom_target_math_op_t, loom_target_math_recipe_t> cases[] = {
+      {LOOM_TARGET_MATH_OP_SINTURNSF,
+       LOOM_TARGET_MATH_RECIPE_APPROXIMATE_SIN_TURNS_F32},
+      {LOOM_TARGET_MATH_OP_COSTURNSF,
+       LOOM_TARGET_MATH_RECIPE_APPROXIMATE_COS_TURNS_F32},
+  };
+  for (const auto& [operation, recipe] : cases) {
+    SCOPED_TRACE(operation);
+    for (int lanes : {0, 1, 4}) {
+      SCOPED_TRACE(lanes);
+      const auto decision = Query(operation, LOOM_SCALAR_TYPE_F32, lanes,
+                                  LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+      EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+      EXPECT_EQ(decision.recipe, recipe);
+      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F32, lanes,
+                      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                    .action,
+                LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+    }
+  }
 }
 
 TEST(MetalMathPolicyTest, ContractionFusesNativeFloatsUpToCarrierWidth) {
