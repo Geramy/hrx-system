@@ -93,6 +93,16 @@ typedef struct iree_hal_metal_resolver_t {
   iree_hal_slab_provider_t* slab_provider;
   // Binding table for indirect references; may be empty.
   iree_hal_buffer_binding_table_t binding_table;
+  // Device used to wrap host memory outside every Metal slab, such as shared
+  // mapping-source slabs and host virtual reservations. Nil rejects such
+  // references.
+  id<MTLDevice> device;
+  // Encoder that must make wrapped host memory resident.
+  id<MTLComputeCommandEncoder> encoder;
+  // Receives each wrapping MTLBuffer. The submitter keeps the array alive until
+  // the command buffer completes, since replay command buffers do not retain
+  // the resources they reference.
+  NSMutableArray<id<MTLBuffer>>* transient_buffers;
 } iree_hal_metal_resolver_t;
 
 // Encodes |recording| into |encoder|. |staging| must hold

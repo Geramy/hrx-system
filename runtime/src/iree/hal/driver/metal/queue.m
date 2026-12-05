@@ -312,6 +312,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
   const iree_hal_metal_recording_t* recording = iree_hal_metal_queue_op_recording(op);
   iree_status_t status = iree_ok_status();
   bool committed = false;
+  NSMutableArray<id<MTLBuffer>>* transient_buffers = nil;
   @autoreleasepool {
     if (recording->staging_length) {
       op->gpu.staging = [queue->device newBufferWithLength:recording->staging_length
@@ -353,9 +354,13 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
       if (op->gpu.staging) {
         [encoder useResource:op->gpu.staging usage:MTLResourceUsageRead | MTLResourceUsageWrite];
       }
+      transient_buffers = [NSMutableArray new];
       const iree_hal_metal_resolver_t resolver = {
           .slab_provider = queue->slab_provider,
           .binding_table = op->gpu.binding_table,
+          .device = queue->command_queue.device,
+          .encoder = encoder,
+          .transient_buffers = transient_buffers,
       };
       status = iree_hal_metal_recording_encode(recording, &resolver, queue->builtins, encoder,
                                                op->gpu.staging, 0);
@@ -370,8 +375,10 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
         }
       }
       [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        [transient_buffers release];
         iree_hal_metal_queue_gpu_completed(op, buffer);
       }];
+      transient_buffers = nil;
       // Hold the operation across commit: completion may run before the
       // committed signals below are published.
       iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
@@ -390,6 +397,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     iree_hal_metal_queue_op_release(op);
     return iree_ok_status();
   }
+  [transient_buffers release];
   iree_hal_metal_queue_op_complete(op, iree_status_clone(status));
   return status;
 }

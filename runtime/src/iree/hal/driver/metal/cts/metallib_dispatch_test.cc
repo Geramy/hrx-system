@@ -127,6 +127,70 @@ TEST_P(MetalMetallibDispatchTest, ReportsGpuCoresAsExecutionUnits) {
             family->execution_resources[0].execution_unit_count);
 }
 
+// Host memory outside every Metal slab (process heap here; shared mapping
+// sources and host virtual reservations in practice) is still reachable by
+// queue transfers and dispatch bindings through direct references.
+TEST_P(MetalMetallibDispatchTest, HostHeapDirectReferences) {
+  // Offset into the allocation so the referenced range is not page aligned.
+  std::vector<int32_t> storage(kElementCount + 3, 0);
+  Ref<iree_hal_buffer_t> host_buffer;
+  IREE_ASSERT_OK(iree_hal_heap_buffer_wrap(
+      {.queue_family_affinity = IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY},
+      IREE_HAL_MEMORY_TYPE_HOST_LOCAL | IREE_HAL_MEMORY_TYPE_HOST_COHERENT |
+          IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE,
+      IREE_HAL_MEMORY_ACCESS_ALL,
+      IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_DISPATCH,
+      kByteLength,
+      iree_make_byte_span(storage.data() + 3, kByteLength),
+      iree_hal_buffer_release_callback_null(), iree_allocator_system(),
+      host_buffer.out()));
+
+  const uint32_t pattern = 7;
+  SemaphoreList filled(device_, {0}, {1});
+  IREE_ASSERT_OK(iree_hal_queue_fill_linear(
+      queue_, iree_hal_semaphore_list_empty(), filled, host_buffer, 0,
+      kByteLength, &pattern, sizeof(pattern), /*barriers=*/nullptr,
+      IREE_HAL_FILL_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(filled, iree_infinite_timeout(),
+                                              IREE_ASYNC_WAIT_FLAG_NONE));
+  EXPECT_THAT(std::vector<int32_t>(storage.begin() + 3, storage.end()),
+              ContainerEq(std::vector<int32_t>{7, 7, 7, 7}));
+  EXPECT_EQ(0, storage[2]);
+
+  const int32_t update_data[2] = {11, 12};
+  SemaphoreList updated(device_, {0}, {1});
+  IREE_ASSERT_OK(iree_hal_queue_update_linear(
+      queue_, iree_hal_semaphore_list_empty(), updated, update_data, 0,
+      host_buffer, sizeof(int32_t), sizeof(update_data), /*barriers=*/nullptr,
+      IREE_HAL_UPDATE_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(updated, iree_infinite_timeout(),
+                                              IREE_ASYNC_WAIT_FLAG_NONE));
+  EXPECT_THAT(std::vector<int32_t>(storage.begin() + 3, storage.end()),
+              ContainerEq(std::vector<int32_t>{7, 11, 12, 7}));
+
+  // Host to device and back through the dispatch, then device to host.
+  SemaphoreList copied(device_, {0}, {1});
+  IREE_ASSERT_OK(iree_hal_queue_copy_linear(
+      queue_, iree_hal_semaphore_list_empty(), copied, input_buffer_, 0,
+      host_buffer, 0, kByteLength, /*barriers=*/nullptr,
+      IREE_HAL_COPY_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(copied, iree_infinite_timeout(),
+                                              IREE_ASYNC_WAIT_FLAG_NONE));
+  EXPECT_THAT(std::vector<int32_t>(storage.begin() + 3, storage.end()),
+              ContainerEq(std::vector<int32_t>{1, -2, 30, 400}));
+
+  SemaphoreList dispatched(device_, {0}, {1});
+  IREE_ASSERT_OK(iree_hal_queue_dispatch(
+      queue_, iree_hal_semaphore_list_empty(), dispatched, executable_,
+      iree_hal_executable_function_from_index(0),
+      iree_hal_make_static_dispatch_config(1, 1, 1),
+      iree_const_byte_span_empty(), DirectBindings(host_buffer, output_buffer_),
+      /*barriers=*/nullptr, IREE_HAL_DISPATCH_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(
+      dispatched, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
+  ExpectOutput(output_buffer_);
+}
+
 TEST_P(MetalMetallibDispatchTest, QueueDispatch) {
   SemaphoreList signal(device_, {0}, {1});
   IREE_ASSERT_OK(iree_hal_queue_dispatch(

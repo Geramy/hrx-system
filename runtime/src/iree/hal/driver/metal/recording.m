@@ -8,6 +8,7 @@
 
 #include <inttypes.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "iree/hal/driver/metal/executable.h"
 #include "iree/hal/driver/metal/slab_provider.h"
@@ -385,8 +386,40 @@ static iree_status_t iree_hal_metal_resolve_ref(const iree_hal_metal_resolver_t*
   }
   iree_byte_span_t span = iree_byte_span_empty();
   IREE_RETURN_IF_ERROR(iree_hal_buffer_native_host_span(buffer, offset, length, &span));
-  IREE_RETURN_IF_ERROR(iree_hal_metal_slab_provider_resolve(
-      resolver->slab_provider, span.data, span.data_length, &out_ref->buffer, &out_ref->offset));
+  iree_status_t status = iree_hal_metal_slab_provider_resolve(
+      resolver->slab_provider, span.data, span.data_length, &out_ref->buffer, &out_ref->offset);
+  if (!iree_status_is_ok(status) && resolver->transient_buffers) {
+    // Apple GPUs share the process address space with the CPU: host memory
+    // outside every Metal slab is wrapped in place for this submission. The
+    // referencing HAL buffer keeps the pages mapped until the operation
+    // completes.
+    const uintptr_t page_size = (uintptr_t)getpagesize();
+    const uintptr_t begin = (uintptr_t)span.data & ~(page_size - 1);
+    const uintptr_t end =
+        ((uintptr_t)span.data + iree_max(span.data_length, (iree_host_size_t)1) + page_size - 1) &
+        ~(page_size - 1);
+    id<MTLBuffer> wrapped = [resolver->device newBufferWithBytesNoCopy:(void*)begin
+                                                                length:(NSUInteger)(end - begin)
+                                                               options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                                           deallocator:nil];
+    if (wrapped) {
+      iree_status_free(status);
+      status = iree_ok_status();
+      [resolver->transient_buffers addObject:wrapped];
+      [wrapped release];
+      [resolver->encoder useResource:wrapped usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      out_ref->buffer = wrapped;
+      out_ref->offset = (uintptr_t)span.data - begin;
+    }
+  }
+  if (!iree_status_is_ok(status)) {
+    return iree_status_annotate_f(
+        status, "buffer %p (memory type 0x%x, usage 0x%x, allocation %" PRIu64 " bytes, %s slot %u)",
+        (void*)buffer, (uint32_t)iree_hal_buffer_memory_type(buffer),
+        (uint32_t)iree_hal_buffer_allowed_usage(buffer),
+        (uint64_t)iree_hal_buffer_allocation_size(buffer), ref.buffer ? "direct" : "binding table",
+        (uint32_t)ref.buffer_slot);
+  }
   out_ref->length = span.data_length;
   out_ref->address = out_ref->buffer.gpuAddress + out_ref->offset;
   return iree_ok_status();
@@ -406,7 +439,8 @@ static iree_status_t iree_hal_metal_encode_dispatch(const iree_hal_metal_command
   for (uint32_t i = 0; i < command->dispatch.binding_count; ++i) {
     iree_hal_metal_resolved_ref_t resolved;
     IREE_RETURN_IF_ERROR(
-        iree_hal_metal_resolve_ref(resolver, command->dispatch.bindings[i], &resolved));
+        iree_hal_metal_resolve_ref(resolver, command->dispatch.bindings[i], &resolved),
+        "binding %u of export '%.*s'", i, (int)metadata->name.size, metadata->name.data);
     if (i < metadata->binding_requirement_count) {
       const iree_hal_metal_bda_binding_requirement_t* requirement =
           &metadata->binding_requirements[i];
