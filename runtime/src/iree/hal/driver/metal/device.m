@@ -439,6 +439,13 @@ iree_status_t iree_hal_metal_device_create(iree_string_view_t identifier, id<MTL
                                                 .user_data = device,
                                             },
                                             device->event_sink, &device->memory_backend);
+    // Host virtual buffers remap process pages that Metal cannot execute
+    // against: dispatch only resolves addresses inside Metal slabs, and an
+    // MTLBuffer wrapping a remapped range would not follow later remaps.
+    // Declining them makes elastic pools fail at creation instead of at the
+    // first dispatch.
+    device->memory_backend.base.query_virtual_buffer = NULL;
+    device->memory_backend.base.create_virtual_buffer = NULL;
     *out_device = (iree_hal_device_t*)device;
   } else {
     iree_hal_device_release((iree_hal_device_t*)device);
