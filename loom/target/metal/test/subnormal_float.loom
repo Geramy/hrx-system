@@ -1,0 +1,174 @@
+// Apple GPUs flush f32 subnormals in arithmetic, compares, extrema and
+// rounding, and no AIR control changes that, so f32 subnormal exactness is not
+// checked here. f16 keeps subnormals natively, and bf16 extrema and negation
+// work on encodings, so those stay bit-exact on subnormals. roundf must keep
+// the sign of inputs that round to zero, which air.round alone drops.
+kernel.def @subnormal_float() {
+  %unit = index.constant 1 : index
+  %width = index.constant 8 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%single_buffer: buffer, %single_round_buffer: buffer, %half_lhs_buffer: buffer, %half_rhs_buffer: buffer, %half_out_buffer: buffer, %bf_lhs_buffer: buffer, %bf_rhs_buffer: buffer, %bf_out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c384 = index.constant 384 : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 7)] : index
+  %at = index.mul %lane, %c8 : index
+  %single = buffer.view %single_buffer[%origin] : buffer -> view<64xf32>
+  %single_round = buffer.view %single_round_buffer[%origin] : buffer -> view<64xf32>
+  %x = vector.load %single[%at] : view<64xf32> -> vector<8xf32>
+  %round = vector.roundf %x : vector<8xf32>
+  vector.store %round, %single_round[%at] : vector<8xf32>, view<64xf32>
+  %wide_at = index.mul %lane, %c16 : index
+  %half_lhs = buffer.view %half_lhs_buffer[%origin] : buffer -> view<128xf16>
+  %half_rhs = buffer.view %half_rhs_buffer[%origin] : buffer -> view<128xf16>
+  %half_out = buffer.view %half_out_buffer[%origin] : buffer -> view<384xf16>
+  %h = vector.load %half_lhs[%wide_at] : view<128xf16> -> vector<16xf16>
+  %g = vector.load %half_rhs[%wide_at] : view<128xf16> -> vector<16xf16>
+  %hround = vector.roundf %h : vector<16xf16>
+  %hmin = vector.minnumf %h, %g : vector<16xf16>
+  %hmax = vector.maxnumf %h, %g : vector<16xf16>
+  vector.store %hround, %half_out[%wide_at] : vector<16xf16>, view<384xf16>
+  %hmin_at = index.add %wide_at, %c128 : index
+  vector.store %hmin, %half_out[%hmin_at] : vector<16xf16>, view<384xf16>
+  %hmax_at = index.add %wide_at, %c256 : index
+  vector.store %hmax, %half_out[%hmax_at] : vector<16xf16>, view<384xf16>
+  %bf_lhs = buffer.view %bf_lhs_buffer[%origin] : buffer -> view<128xbf16>
+  %bf_rhs = buffer.view %bf_rhs_buffer[%origin] : buffer -> view<128xbf16>
+  %bf_out = buffer.view %bf_out_buffer[%origin] : buffer -> view<512xbf16>
+  %a = vector.load %bf_lhs[%wide_at] : view<128xbf16> -> vector<16xbf16>
+  %b = vector.load %bf_rhs[%wide_at] : view<128xbf16> -> vector<16xbf16>
+  %bround = vector.roundf %a : vector<16xbf16>
+  %bmin = vector.minnumf %a, %b : vector<16xbf16>
+  %bmax = vector.maxnumf %a, %b : vector<16xbf16>
+  %bneg = vector.negf %a : vector<16xbf16>
+  vector.store %bround, %bf_out[%wide_at] : vector<16xbf16>, view<512xbf16>
+  %bmin_at = index.add %wide_at, %c128 : index
+  vector.store %bmin, %bf_out[%bmin_at] : vector<16xbf16>, view<512xbf16>
+  %bmax_at = index.add %wide_at, %c256 : index
+  vector.store %bmax, %bf_out[%bmax_at] : vector<16xbf16>, view<512xbf16>
+  %bneg_at = index.add %wide_at, %c384 : index
+  vector.store %bneg, %bf_out[%bneg_at] : vector<16xbf16>, view<512xbf16>
+  kernel.return
+}
+
+func.def @subnormal_float_oracle(%single_buffer: buffer, %single_round_buffer: buffer, %half_lhs_buffer: buffer, %half_rhs_buffer: buffer, %half_out_buffer: buffer, %bf_lhs_buffer: buffer, %bf_rhs_buffer: buffer, %bf_out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c384 = index.constant 384 : index
+  %single = buffer.view %single_buffer[%origin] : buffer -> view<64xf32>
+  %single_round = buffer.view %single_round_buffer[%origin] : buffer -> view<64xf32>
+  scf.for %i = [%c0 to %c64 step %c1] {
+    %x = view.load %single[%i] : view<64xf32> -> f32
+    %round = scalar.roundf %x : f32
+    view.store %round, %single_round[%i] : f32, view<64xf32>
+  }
+  %half_lhs = buffer.view %half_lhs_buffer[%origin] : buffer -> view<128xf16>
+  %half_rhs = buffer.view %half_rhs_buffer[%origin] : buffer -> view<128xf16>
+  %half_out = buffer.view %half_out_buffer[%origin] : buffer -> view<384xf16>
+  %bf_lhs = buffer.view %bf_lhs_buffer[%origin] : buffer -> view<128xbf16>
+  %bf_rhs = buffer.view %bf_rhs_buffer[%origin] : buffer -> view<128xbf16>
+  %bf_out = buffer.view %bf_out_buffer[%origin] : buffer -> view<512xbf16>
+  scf.for %i = [%c0 to %c128 step %c1] {
+    %h = view.load %half_lhs[%i] : view<128xf16> -> f16
+    %g = view.load %half_rhs[%i] : view<128xf16> -> f16
+    %hround = scalar.roundf %h : f16
+    %hmin = scalar.minnumf %h, %g : f16
+    %hmax = scalar.maxnumf %h, %g : f16
+    view.store %hround, %half_out[%i] : f16, view<384xf16>
+    %hmin_at = index.add %i, %c128 : index
+    view.store %hmin, %half_out[%hmin_at] : f16, view<384xf16>
+    %hmax_at = index.add %i, %c256 : index
+    view.store %hmax, %half_out[%hmax_at] : f16, view<384xf16>
+    %a = view.load %bf_lhs[%i] : view<128xbf16> -> bf16
+    %b = view.load %bf_rhs[%i] : view<128xbf16> -> bf16
+    %bround = scalar.roundf %a : bf16
+    %bmin = scalar.minnumf %a, %b : bf16
+    %bmax = scalar.maxnumf %a, %b : bf16
+    %bneg = scalar.negf %a : bf16
+    view.store %bround, %bf_out[%i] : bf16, view<512xbf16>
+    %bmin_at = index.add %i, %c128 : index
+    view.store %bmin, %bf_out[%bmin_at] : bf16, view<512xbf16>
+    %bmax_at = index.add %i, %c256 : index
+    view.store %bmax, %bf_out[%bmax_at] : bf16, view<512xbf16>
+    %bneg_at = index.add %i, %c384 : index
+    view.store %bneg, %bf_out[%bneg_at] : bf16, view<512xbf16>
+  }
+  func.return
+}
+
+// Trials sweep negative and positive values from 0.125 upward through the
+// round-to-zero and halfway cases, then subnormals: negative f32 subnormals
+// round to -0, f16 and bf16 subnormals of opposite sign meet in the extrema,
+// and the last trial crosses from the largest subnormals into the normals.
+// No lane is NaN, so every expectation is bit-exact.
+check.scenario @subnormal_float_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %single = check.generate.iota offset(-1107296256) step(1048576) : tensor<64xi32>
+    %single_round = check.generate.fill value(0) : tensor<64xi32>
+    %half_lhs = check.generate.iota offset(-19456) step(64) : tensor<128xi16>
+    %half_rhs = check.generate.iota offset(-19455) step(64) : tensor<128xi16>
+    %half_out = check.generate.fill value(0) : tensor<384xi16>
+    %bf_lhs = check.generate.iota offset(-16896) step(8) : tensor<128xi16>
+    %bf_rhs = check.generate.iota offset(-16895) step(8) : tensor<128xi16>
+    %bf_out = check.generate.fill value(0) : tensor<512xi16>
+    check.compare<@subnormal_float, @subnormal_float_oracle>(%single, %single_round, %half_lhs, %half_rhs, %half_out, %bf_lhs, %bf_rhs, %bf_out) : (tensor<64xi32>, tensor<64xi32>, tensor<128xi16>, tensor<128xi16>, tensor<384xi16>, tensor<128xi16>, tensor<128xi16>, tensor<512xi16>) -> () {
+      check.expect.bitwise actual(%single_round) expected(%single_round) : tensor<64xi32>
+      check.expect.bitwise actual(%half_out) expected(%half_out) : tensor<384xi16>
+      check.expect.bitwise actual(%bf_out) expected(%bf_out) : tensor<512xi16>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %single = check.generate.iota offset(1040187392) step(1048576) : tensor<64xi32>
+    %single_round = check.generate.fill value(0) : tensor<64xi32>
+    %half_lhs = check.generate.iota offset(13312) step(64) : tensor<128xi16>
+    %half_rhs = check.generate.iota offset(13313) step(64) : tensor<128xi16>
+    %half_out = check.generate.fill value(0) : tensor<384xi16>
+    %bf_lhs = check.generate.iota offset(15872) step(8) : tensor<128xi16>
+    %bf_rhs = check.generate.iota offset(15873) step(8) : tensor<128xi16>
+    %bf_out = check.generate.fill value(0) : tensor<512xi16>
+    check.compare<@subnormal_float, @subnormal_float_oracle>(%single, %single_round, %half_lhs, %half_rhs, %half_out, %bf_lhs, %bf_rhs, %bf_out) : (tensor<64xi32>, tensor<64xi32>, tensor<128xi16>, tensor<128xi16>, tensor<384xi16>, tensor<128xi16>, tensor<128xi16>, tensor<512xi16>) -> () {
+      check.expect.bitwise actual(%single_round) expected(%single_round) : tensor<64xi32>
+      check.expect.bitwise actual(%half_out) expected(%half_out) : tensor<384xi16>
+      check.expect.bitwise actual(%bf_out) expected(%bf_out) : tensor<512xi16>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %single = check.generate.iota offset(-2147483647) step(4099) : tensor<64xi32>
+    %single_round = check.generate.fill value(0) : tensor<64xi32>
+    %half_lhs = check.generate.iota offset(-32767) step(1) : tensor<128xi16>
+    %half_rhs = check.generate.iota offset(1) step(1) : tensor<128xi16>
+    %half_out = check.generate.fill value(0) : tensor<384xi16>
+    %bf_lhs = check.generate.iota offset(-32767) step(1) : tensor<128xi16>
+    %bf_rhs = check.generate.iota offset(2) step(1) : tensor<128xi16>
+    %bf_out = check.generate.fill value(0) : tensor<512xi16>
+    check.compare<@subnormal_float, @subnormal_float_oracle>(%single, %single_round, %half_lhs, %half_rhs, %half_out, %bf_lhs, %bf_rhs, %bf_out) : (tensor<64xi32>, tensor<64xi32>, tensor<128xi16>, tensor<128xi16>, tensor<384xi16>, tensor<128xi16>, tensor<128xi16>, tensor<512xi16>) -> () {
+      check.expect.bitwise actual(%single_round) expected(%single_round) : tensor<64xi32>
+      check.expect.bitwise actual(%half_out) expected(%half_out) : tensor<384xi16>
+      check.expect.bitwise actual(%bf_out) expected(%bf_out) : tensor<512xi16>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %single = check.generate.iota offset(1) step(4099) : tensor<64xi32>
+    %single_round = check.generate.fill value(0) : tensor<64xi32>
+    %half_lhs = check.generate.iota offset(960) step(1) : tensor<128xi16>
+    %half_rhs = check.generate.iota offset(-31808) step(1) : tensor<128xi16>
+    %half_out = check.generate.fill value(0) : tensor<384xi16>
+    %bf_lhs = check.generate.iota offset(96) step(1) : tensor<128xi16>
+    %bf_rhs = check.generate.iota offset(-32672) step(1) : tensor<128xi16>
+    %bf_out = check.generate.fill value(0) : tensor<512xi16>
+    check.compare<@subnormal_float, @subnormal_float_oracle>(%single, %single_round, %half_lhs, %half_rhs, %half_out, %bf_lhs, %bf_rhs, %bf_out) : (tensor<64xi32>, tensor<64xi32>, tensor<128xi16>, tensor<128xi16>, tensor<384xi16>, tensor<128xi16>, tensor<128xi16>, tensor<512xi16>) -> () {
+      check.expect.bitwise actual(%single_round) expected(%single_round) : tensor<64xi32>
+      check.expect.bitwise actual(%half_out) expected(%half_out) : tensor<384xi16>
+      check.expect.bitwise actual(%bf_out) expected(%bf_out) : tensor<512xi16>
+    }
+  }
+  check.return
+}

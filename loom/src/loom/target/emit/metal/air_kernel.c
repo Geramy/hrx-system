@@ -1574,6 +1574,45 @@ static iree_status_t loom_metal_air_emit_ordered_extremum(
   return loom_metal_air_finish(state, packet, value);
 }
 
+// air.round returns +0 for negative inputs that round to zero. A nonzero
+// result already carries the input's sign, so ORing in the input sign bit
+// restores -0 without masking the result.
+static iree_status_t loom_metal_air_emit_round(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  const loom_metal_air_block_t block = packet->block;
+  loom_metal_air_value_t rounded = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+      state, block, "air.round", packet->operands, 1, LOOM_METAL_AIR_ATTRS_PURE,
+      &rounded));
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, rounded);
+  const uint32_t bit_width = loom_metal_air_scalar_bit_width(state, type);
+  loom_metal_air_type_t integer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_integer(state->air, bit_width, &integer_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_like(state, type, integer_type, &integer_type));
+  loom_metal_air_value_t sign_mask = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int_like(
+      state, integer_type, UINT64_C(1) << (bit_width - 1), &sign_mask));
+  loom_metal_air_value_t sign = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_BITCAST,
+                                packet->operands[0], integer_type, &sign));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_AND, 0, sign, sign_mask, &sign));
+  loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_BITCAST,
+                                rounded, integer_type, &value));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      state->air, block, LOOM_METAL_AIR_BINOP_OR, 0, value, sign, &value));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, value, type, &value));
+  return loom_metal_air_finish(state, packet, value);
+}
+
 static iree_status_t loom_metal_air_emit_signed_overloaded(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     const char* base, bool is_signed, iree_host_size_t arg_count,
@@ -3174,8 +3213,7 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_overloaded(state, packet, "air.rint", 1,
                                             LOOM_METAL_AIR_ATTRS_PURE);
     case METAL_AIR_CORE_DESCRIPTOR_REF_ROUND:
-      return loom_metal_air_emit_overloaded(state, packet, "air.round", 1,
-                                            LOOM_METAL_AIR_ATTRS_PURE);
+      return loom_metal_air_emit_round(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_FMA:
     case METAL_AIR_CORE_DESCRIPTOR_REF_FMA_EXACT:
       return loom_metal_air_emit_overloaded(state, packet, "air.fma", 3,

@@ -20,6 +20,13 @@ _METAL_EXECUTION_EXCLUDES = {}
 # Records the native Metal target does not yet execute, with the diagnostic
 # each one must fail with. Remove an entry when its record passes; an
 # unexpected pass fails the test.
+#
+# Apple GPUs flush f32 subnormal operands and results in arithmetic, compares,
+# extrema, rounding and conversion, and no AIR control changes that. bf16
+# arithmetic runs in f32, so it flushes too. As on SPIR-V, unannotated float
+# operations use the device's native denormal environment rather than
+# emulation, so records that observe f32 or bf16 subnormals fail with
+# EXPECT/002 or EXPECT/006.
 _METAL_EXECUTION_XFAILS = {
     "control/branch/convergence.loom:@switch_return_convergence_values": "LOWERING/044",
     "control/branch/uniform_predicate.loom:@call_argument_distribution_values": "LOWERING/044",
@@ -178,8 +185,6 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/float/roots.loom:@root_f64_values": "LOWERING/036",
     "numeric/float/roots.loom:@root_values": "EXPECT/002,EXPECT/006",
     "numeric/float/rounding.loom:@rounding_bf16_values": "EXPECT/002",
-    "numeric/float/rounding.loom:@rounding_f16_values": "EXPECT/002",
-    "numeric/float/rounding.loom:@rounding_f32_tail_values": "EXPECT/002",
     "numeric/float/rounding.loom:@rounding_f32_vector_values": "EXPECT/002",
     "numeric/float/rounding.loom:@rounding_f64_vector_values": "LOWERING/036",
     "numeric/float/rounding.loom:@rounding_f8e4m3_values": "LOWERING/036",
