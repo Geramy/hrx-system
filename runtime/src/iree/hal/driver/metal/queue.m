@@ -698,6 +698,9 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
   const bool profiled = profile && recording->command_count &&
                         iree_hal_metal_profile_recorder_captures_dispatches(profile->recorder);
   NSMutableArray<id<MTLCounterSampleBuffer>>* profile_sample_buffers = nil;
+  // Orders profiled stages; Metal does not retain events used by encoded
+  // signals and waits, so it lives until the command buffer completes.
+  id<MTLEvent> profile_stage_event = nil;
   iree_hal_metal_profile_stage_t* profile_stages = NULL;
   iree_host_size_t profile_stage_count = 0;
   const iree_hal_metal_profile_submission_t profile_submission = {
@@ -773,12 +776,11 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
                                                        IREE_HAL_METAL_PROFILE_SAMPLES_PER_BUFFER),
             profile_sample_buffers);
       }
-      id<MTLFence> fence = nil;
       if (iree_status_is_ok(status)) {
-        fence = [[queue->device newFence] autorelease];
-        if (!fence) {
+        profile_stage_event = [queue->device newEvent];
+        if (!profile_stage_event) {
           status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
-                                    "Metal failed to create a profiling fence");
+                                    "Metal failed to create a profiling stage event");
         }
       }
       if (iree_status_is_ok(status)) {
@@ -794,7 +796,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
             .command_buffer = command_buffer,
             .mode = profile->stage_mode,
             .sample_buffers = profile_sample_buffers,
-            .fence = fence,
+            .event = profile_stage_event,
             .label = journal_label,
         };
         status = iree_hal_metal_recording_encode_stages(
@@ -863,10 +865,12 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
                                                 queue->host_allocator, buffer);
           [profile_sample_buffers release];
         }
+        [profile_stage_event release];
         iree_hal_metal_queue_gpu_completed(op, buffer, journal ? &completion_ticket : NULL);
       }];
       transient_buffers = nil;
       profile_sample_buffers = nil;
+      profile_stage_event = nil;
       // Hold the operation across commit: completion may run before the
       // committed signals below are published.
       iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
@@ -896,6 +900,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     iree_hal_metal_journal_record_abandon(journal, &journal_ticket, status);
   }
   [transient_buffers release];
+  [profile_stage_event release];
   if (profile_sample_buffers) {
     iree_hal_metal_queue_profile_release_sample_buffers(profile, profile_sample_buffers);
     [profile_sample_buffers release];

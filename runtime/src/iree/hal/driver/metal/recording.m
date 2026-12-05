@@ -639,9 +639,13 @@ iree_status_t iree_hal_metal_recording_encode_stages(
       }
       if (encoder) {
         // Every buffer is untracked, so Metal orders nothing between encoders
-        // on its own: the fence carries the barrier the new stage replaces.
-        [encoder updateFence:params->fence];
+        // on its own. A command-buffer event carries the barrier the new stage
+        // replaces: work after encodeWaitForEvent does not begin until every
+        // command before the matching signal has completed. The caller keeps
+        // the event alive until completion; Metal does not retain it.
         [encoder endEncoding];
+        [params->command_buffer encodeSignalEvent:params->event value:stage_count];
+        [params->command_buffer encodeWaitForEvent:params->event value:stage_count];
       }
       const iree_hal_metal_profile_sample_location_t location =
           iree_hal_metal_profile_stage_samples((uint32_t)stage_count,
@@ -658,9 +662,6 @@ iree_status_t iree_hal_metal_recording_encode_stages(
         status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                                   "Metal failed to create a profiled compute encoder");
         break;
-      }
-      if (stage_count != 0) {
-        [encoder waitForFence:params->fence];
       }
       if (params->label) {
         encoder.label = params->label;

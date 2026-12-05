@@ -147,7 +147,9 @@ typedef struct iree_hal_metal_recording_stage_params_t {
   // iree_hal_metal_profile_sample_buffer_count).
   NSArray<id<MTLCounterSampleBuffer>>* sample_buffers;
   // Orders each stage after the previous one, replacing the barrier.
-  id<MTLFence> fence;
+  // Orders consecutive stages: stage k waits for value k signaled after
+  // stage k-1 ends.
+  id<MTLEvent> event;
   // Label applied to every encoder, or nil.
   NSString* label;
 } iree_hal_metal_recording_stage_params_t;
