@@ -91,10 +91,52 @@ def test_constants_emit_one_const_packet():
 def test_index_division_uses_unsigned_forms_without_sign_facts():
     # index.div/rem are defined on non-negative coordinates with positive
     # divisors, so they need no value facts.
+    carrier_guards = (
+        GuardKind.VALUE_TYPE,
+        GuardKind.VALUE_MATERIALIZABLE,
+        GuardKind.LOW_VALUE_REPRESENTATION,
+    )
     for source_op, key in ((index.index_div, "metal.udiv"), (index.index_rem, "metal.urem")):
-        (rule,) = _rules(source_op)
-        assert _emitted_keys(rule) == [key]
-        assert all(guard.kind is GuardKind.VALUE_TYPE for guard in rule.guards)
+        rules = _rules(source_op)
+        assert rules
+        for rule in rules:
+            assert _emitted_keys(rule)[0] == key
+            assert all(guard.kind in carrier_guards for guard in rule.guards)
+
+
+def test_index_arithmetic_varies_only_its_carriers():
+    # Widest variant first: wide computation into a wide result, wide
+    # computation truncated into a native result, native computation extended
+    # into a wide result, and native computation.
+    rules = sorted(_rules(index.index_add), key=lambda rule: -rule.priority)
+    index_rules = [
+        rule
+        for rule in rules
+        if any(
+            guard.kind is GuardKind.VALUE_TYPE
+            and guard.type_pattern.elements == ("index",)
+            for guard in rule.guards
+        )
+    ]
+    assert [(rule.priority, _emitted_keys(rule)) for rule in index_rules] == [
+        (3, ["metal.add"]),
+        (2, ["metal.add", "metal.trunc"]),
+        (1, ["metal.add", "metal.sext"]),
+        (0, ["metal.add"]),
+    ]
+    for rule in index_rules:
+        wide = rule.priority >= 2
+        materializer = "metal.wide_index" if wide else "metal.native_index"
+        operands = rule.emit[0].operands
+        assert {value.materializer for value in operands.values()} == {materializer}
+
+
+def test_index_bit_counts_compute_on_the_native_carrier():
+    for source_op in (index.index_ctpopi, index.index_ctlzi, index.index_cttzi):
+        for rule in _rules(source_op):
+            for emit in rule.emit:
+                for value in emit.operands.values():
+                    assert value.materializer in (None, "metal.native_index")
 
 
 def test_index_scale_sign_extends_before_the_offset_multiply():

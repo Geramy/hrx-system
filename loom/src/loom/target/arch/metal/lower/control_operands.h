@@ -14,9 +14,10 @@ extern "C" {
 #endif
 
 // Prepares a branch or structured-control operand whose carrier differs from
-// its receiver. A null buffer is rematerialized as the receiving address
-// space's null pointer; pointers of distinct address spaces are otherwise not
-// convertible and are rejected.
+// its receiver. Index values convert between their native and wide carriers. A
+// null buffer is rematerialized as the receiving address space's null pointer;
+// pointers of distinct address spaces are otherwise not convertible and are
+// rejected.
 iree_status_t loom_metal_prepare_control_operand(
     void* user_data, loom_low_lower_context_t* context,
     const loom_op_t* source_terminator, loom_value_id_t source_value,

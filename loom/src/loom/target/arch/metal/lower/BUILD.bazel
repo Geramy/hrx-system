@@ -37,6 +37,7 @@ loom_cc_library(
         "//loom/src/loom/target/emit/metal:__pkg__",
     ],
     deps = [
+        ":index",
         "//loom/src/loom/codegen/low:builder",
         "//loom/src/loom/codegen/low:descriptors",
         "//loom/src/loom/codegen/low:diagnostics",
@@ -53,6 +54,26 @@ loom_cc_library(
         "//loom/src/loom/target/arch/metal/contracts",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
         "//loom/src/loom/target/arch/metal/records:target_records",
+        "//loom/src/loom/util:fact_table",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_library(
+    name = "index",
+    srcs = ["index.c"],
+    hdrs = ["index.h"],
+    visibility = ["//loom/src/loom/target/arch/metal/contracts:__pkg__"],
+    deps = [
+        "//loom/src/loom/codegen/low:descriptors",
+        "//loom/src/loom/codegen/low/lower",
+        "//loom/src/loom/codegen/low/lower:representation_observer",
+        "//loom/src/loom/ir",
+        "//loom/src/loom/ir:facts",
+        "//loom/src/loom/ops/index",
+        "//loom/src/loom/ops/scf",
+        "//loom/src/loom/target:registers",
+        "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
         "//loom/src/loom/util:fact_table",
         "//runtime/src/iree/base",
     ],

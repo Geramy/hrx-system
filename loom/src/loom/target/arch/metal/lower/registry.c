@@ -12,6 +12,7 @@
 #include "loom/target/arch/metal/lower/abi.h"
 #include "loom/target/arch/metal/lower/control_operands.h"
 #include "loom/target/arch/metal/lower/global.h"
+#include "loom/target/arch/metal/lower/index.h"
 #include "loom/target/arch/metal/lower/lower.h"
 #include "loom/target/arch/metal/lower/matrix.h"
 #include "loom/target/arch/metal/records/target_records.h"
@@ -198,6 +199,9 @@ static iree_status_t loom_metal_map_value(void* user_data,
           context, METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD, 1, out_low_type);
     }
   }
+  if (loom_type_equal(source_type, loom_type_scalar(LOOM_SCALAR_TYPE_INDEX))) {
+    return loom_metal_map_index_value(context, source_value_id, out_low_type);
+  }
   return loom_metal_map_type(user_data, context, source_op, source_type,
                              out_low_type);
 }
@@ -232,8 +236,11 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
             .fn = loom_metal_source_vector_carrier_supported,
             .user_data = NULL,
         },
-    .control_operand = {.prepare = loom_metal_prepare_control_operand,
+    .join_result_type = loom_metal_join_carrier_type,
+    .control_operand = {.accepts = loom_metal_control_operand_accepts,
+                        .prepare = loom_metal_prepare_control_operand,
                         .emit = loom_metal_emit_control_operand},
+    .source_plan_observer = &loom_metal_index_observer,
     .select_op = {.fn = loom_metal_select_op, .user_data = NULL},
     .emit_op = {.fn = loom_metal_emit_op, .user_data = NULL},
     .descriptor_matrix =

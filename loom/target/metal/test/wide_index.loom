@@ -1,0 +1,93 @@
+// Index values outside the signed 32-bit domain travel in 64-bit carriers.
+// Each lane mixes its native lane coordinate into wide arithmetic, divides,
+// compares and selects in the wide domain, and counts a loop whose induction
+// variable starts above u32 with a lane-dependent bound.
+kernel.def @wide_index_lanes() {
+  %unit = index.constant 1 : index
+  %width = index.constant 16 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %output[%origin] : buffer -> view<48xi64>
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 15)] : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %base = index.constant 6442450944 : index
+  %stride = index.constant 4294967297 : index
+  %threshold = index.constant 30064771072 : index
+  %scaled = index.mul %lane, %stride : index
+  %position = index.add %base, %scaled : index
+  %third = index.div %position, %c3 : index
+  %third_word = index.cast %third : index to i64
+  view.store %third_word, %out[%lane] : i64, view<48xi64>
+  %above = index.cmp sgt, %position, %threshold : index
+  %chosen = scf.select %above, %position, %lane : index
+  %chosen_word = index.cast %chosen : index to i64
+  %select_slot = index.add %lane, %c16 : index
+  view.store %chosen_word, %out[%select_slot] : i64, view<48xi64>
+  %begin = index.constant 4294967299 : index
+  %span = index.rem %lane, %c4 : index
+  %end = index.add %begin, %span : index
+  %zero = scalar.constant 0 : i64
+  %sum = scf.for %i = [%begin to %end step %c1](%partial = %zero : i64) -> (i64) {
+    %word = index.cast %i : index to i64
+    %next = scalar.addi %partial, %word : i64
+    scf.yield %next : i64
+  }
+  %sum_slot = index.add %lane, %c32 : index
+  view.store %sum, %out[%sum_slot] : i64, view<48xi64>
+  kernel.return
+}
+
+func.def @wide_index_lanes_oracle(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %output[%origin] : buffer -> view<48xi64>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %base = scalar.constant 6442450944 : i64
+  %stride = scalar.constant 4294967297 : i64
+  %threshold = scalar.constant 30064771072 : i64
+  %three = scalar.constant 3 : i64
+  %four = scalar.constant 4 : i64
+  %one = scalar.constant 1 : i64
+  %zero = scalar.constant 0 : i64
+  %begin = scalar.constant 4294967299 : i64
+  scf.for %lane = [%c0 to %c16 step %c1] {
+    %lane_word = index.cast %lane : index to i64
+    %scaled = scalar.muli %lane_word, %stride : i64
+    %position = scalar.addi %base, %scaled : i64
+    %third = scalar.divsi %position, %three : i64
+    view.store %third, %out[%lane] : i64, view<48xi64>
+    %above = scalar.cmpi sgt, %position, %threshold : i64
+    %chosen = scf.select %above, %position, %lane_word : i64
+    %select_slot = index.add %lane, %c16 : index
+    view.store %chosen, %out[%select_slot] : i64, view<48xi64>
+    %span = scalar.remsi %lane_word, %four : i64
+    // sum of begin..begin+span-1 = span * begin + span * (span - 1) / 2
+    %span_begin = scalar.muli %span, %begin : i64
+    %span_less = scalar.subi %span, %one : i64
+    %pairs = scalar.muli %span, %span_less : i64
+    %two = scalar.constant 2 : i64
+    %triangle = scalar.divsi %pairs, %two : i64
+    %sum = scalar.addi %span_begin, %triangle : i64
+    %sum_slot = index.add %lane, %c32 : index
+    view.store %sum, %out[%sum_slot] : i64, view<48xi64>
+  }
+  func.return
+}
+
+check.scenario @wide_index_lane_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %output = check.generate.fill value(0) : tensor<48xi64>
+    check.compare<@wide_index_lanes, @wide_index_lanes_oracle>(%output) : (tensor<48xi64>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<48xi64>
+    }
+  }
+  check.return
+}

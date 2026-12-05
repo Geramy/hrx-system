@@ -35,6 +35,7 @@ loom_target_contract_table_cc_libraries(
         "//loom/src/loom/ops/vector",
         "//loom/src/loom/ops/view",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",
+        "//loom/src/loom/target/arch/metal/lower:index",
     ],
 )
 

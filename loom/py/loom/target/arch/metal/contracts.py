@@ -56,6 +56,7 @@ from loom.target.contracts import (
     DescriptorRule,
     EmitDescriptorOp,
     Guard,
+    GuardKind,
     OrdinalValueAliasRule,
     RecipeRule,
     ReductionDescriptorCase,
@@ -71,9 +72,11 @@ from loom.target.contracts import (
     SourceMemoryOperation,
     SourceMemoryRootKind,
     SourceOpProject,
+    SourceValueKind,
     TypePattern,
     UnsupportedRule,
     ValueAliasRule,
+    ValueMaterializer,
     ValueProject,
     ValueRef,
     Vector,
@@ -112,6 +115,7 @@ _MAXIMUM_VECTOR_LANES = 16
 
 _I1 = Scalar("i1")
 _I32 = Scalar("i32")
+_I64 = Scalar("i64")
 _INDEX = Scalar("index")
 _OFFSET = Scalar("offset")
 _ADDRESS = Scalar(("index", "offset"))
@@ -551,6 +555,151 @@ def _arithmetic_rules() -> tuple[DescriptorRule, ...]:
 # ============================================================================
 
 
+# An index lives in a native i32 carrier unless its value needs 64 bits; the
+# representation IDs are owned by lower/index.h. Descriptors take their LLVM
+# types from the Low values, so carrier variants of one rule share descriptors
+# and differ only in operand conversions and the result's final conversion.
+_INDEX_WIDE_REPRESENTATION = 2
+
+NATIVE_INDEX_MATERIALIZER = ValueMaterializer(
+    name="metal.native_index",
+    can_materialize="loom_metal_can_materialize_native_index",
+    result_type="loom_metal_materialized_index_type",
+    prepare="loom_metal_prepare_native_index",
+    materialize="loom_metal_emit_index_operand",
+    header="loom/target/arch/metal/lower/index.h",
+)
+WIDE_INDEX_MATERIALIZER = replace(
+    NATIVE_INDEX_MATERIALIZER,
+    name="metal.wide_index",
+    can_materialize="loom_metal_can_materialize_wide_index",
+    prepare="loom_metal_prepare_wide_index",
+)
+
+
+def _index_carrier_variant(
+    rule: DescriptorRule,
+    *,
+    wide: bool,
+    result_conversion: str | None,
+    guards: tuple[Guard, ...],
+    priority: int,
+) -> DescriptorRule:
+    """One carrier combination of an index rule.
+
+    Index operands convert to the carrier the operation computes in. With a
+    |result_conversion|, the step defining the index result writes a temporary
+    in the computing carrier that the conversion moves into the result.
+    """
+
+    materializer = (WIDE_INDEX_MATERIALIZER if wide else NATIVE_INDEX_MATERIALIZER).name
+    computing_type = _I64 if wide else _INDEX
+    emits = []
+    for step in rule.emit:
+        results = dict(step.results)
+        result_types = {
+            name: computing_type if pattern == _INDEX else pattern
+            for name, pattern in (step.result_types or {}).items()
+        }
+        if result_conversion is not None:
+            for name, value in step.results.items():
+                if value == ValueRef.result("result"):
+                    results[name] = ValueRef.temporary("computed")
+                    result_types[name] = computing_type
+        emits.append(
+            replace(
+                step,
+                operands={
+                    name: replace(value, materializer=materializer)
+                    if value.kind == SourceValueKind.OPERAND
+                    and Guard.value_type(value.field, _INDEX) in rule.guards
+                    else value
+                    for name, value in step.operands.items()
+                },
+                results=results,
+                result_types=result_types or None,
+            )
+        )
+    if result_conversion is not None:
+        emits.append(
+            _emit(
+                result_conversion,
+                operands={"input": ValueRef.temporary("computed")},
+                results={"dst": ValueRef.result("result")},
+            )
+        )
+    return replace(
+        rule, guards=(*rule.guards, *guards), emit=tuple(emits), priority=priority
+    )
+
+
+def _index_carrier_rules(
+    rule: DescriptorRule, *, native_only: bool = False
+) -> tuple[DescriptorRule, ...]:
+    """Expands a rule with index operands across the index carriers.
+
+    Variants are tried widest first. The operation computes in the wide carrier
+    when lower/index.c finds an index operand or result outside the native
+    domain in a wide carrier; otherwise native computation is exact. A result
+    whose selected carrier differs from the computing one is then extended or
+    truncated. |native_only| operations are defined on the native carrier.
+    """
+
+    index_operands = sorted(
+        {
+            value.field
+            for step in rule.emit
+            for value in step.operands.values()
+            if value.kind == SourceValueKind.OPERAND
+            and Guard.value_type(value.field, _INDEX) in rule.guards
+        }
+    )
+    has_index_result = Guard.value_type("result", _INDEX) in rule.guards
+    computes_wide = (
+        Guard.value_materializable(index_operands[0], WIDE_INDEX_MATERIALIZER.name),
+    )
+    wide_result = (
+        Guard.low_value_representation("result", _INDEX_WIDE_REPRESENTATION),
+    )
+    variants: list[DescriptorRule] = []
+    if not native_only:
+        if has_index_result:
+            variants.append(
+                _index_carrier_variant(
+                    rule,
+                    wide=True,
+                    result_conversion=None,
+                    guards=(*computes_wide, *wide_result),
+                    priority=3,
+                )
+            )
+        variants.append(
+            _index_carrier_variant(
+                rule,
+                wide=True,
+                result_conversion="metal.trunc" if has_index_result else None,
+                guards=computes_wide,
+                priority=2,
+            )
+        )
+    if has_index_result:
+        variants.append(
+            _index_carrier_variant(
+                rule,
+                wide=False,
+                result_conversion="metal.sext",
+                guards=wide_result,
+                priority=1,
+            )
+        )
+    variants.append(
+        _index_carrier_variant(
+            rule, wide=False, result_conversion=None, guards=(), priority=0
+        )
+    )
+    return tuple(variants)
+
+
 def _index_rules() -> tuple[DescriptorRule | OrdinalValueAliasRule, ...]:
     rules: list[DescriptorRule | OrdinalValueAliasRule] = [
         OrdinalValueAliasRule(
@@ -574,7 +723,10 @@ def _index_rules() -> tuple[DescriptorRule | OrdinalValueAliasRule, ...]:
         (index.index_shli, "shl"),
         (index.index_shrui, "lshr"),
     ):
-        rules.append(_binary(source_op, f"metal.{operation}", _ADDRESS))
+        rules.extend(
+            _index_carrier_rules(_binary(source_op, f"metal.{operation}", _INDEX))
+        )
+        rules.append(_binary(source_op, f"metal.{operation}", _OFFSET))
     # Coordinate-only operations. Division and remainder are defined for
     # non-negative coordinates and positive divisors, so the unsigned forms are
     # exact without a sign proof.
@@ -586,16 +738,24 @@ def _index_rules() -> tuple[DescriptorRule | OrdinalValueAliasRule, ...]:
         (index.index_max, "smax"),
         (index.index_shrsi, "ashr"),
     ):
-        rules.append(_binary(source_op, f"metal.{operation}", _INDEX))
+        rules.extend(
+            _index_carrier_rules(_binary(source_op, f"metal.{operation}", _INDEX))
+        )
     for source_op, operation in ((index.index_min, "umin"), (index.index_max, "umax")):
         rules.append(_binary(source_op, f"metal.{operation}", _OFFSET))
+    # Bit counts are defined on the native index carrier.
     for source_op, operation in (
         (index.index_ctpopi, "popcount"),
         (index.index_ctlzi, "clz"),
         (index.index_cttzi, "ctz"),
     ):
-        rules.append(_unary(source_op, f"metal.{operation}", _ADDRESS))
-    rules.append(
+        rules.extend(
+            _index_carrier_rules(
+                _unary(source_op, f"metal.{operation}", _INDEX), native_only=True
+            )
+        )
+        rules.append(_unary(source_op, f"metal.{operation}", _OFFSET))
+    madd = _index_carrier_rules(
         DescriptorRule(
             source_op=index.index_madd,
             descriptor=_descriptor("metal.add"),
@@ -618,6 +778,7 @@ def _index_rules() -> tuple[DescriptorRule | OrdinalValueAliasRule, ...]:
             ),
         )
     )
+    rules.extend(madd)
     # The scaled coordinate wraps modulo the offset carrier, which is the
     # sign-extended product.
     rules.append(
@@ -648,15 +809,18 @@ def _index_rules() -> tuple[DescriptorRule | OrdinalValueAliasRule, ...]:
         )
     )
     for predicate in INTEGER_PREDICATES:
-        rules.append(
-            _direct(
+        for address_type in (_INDEX, _OFFSET):
+            compare = _direct(
                 index.index_cmp,
                 f"metal.icmp.{predicate}",
-                {"lhs": _ADDRESS, "rhs": _ADDRESS, "result": _I1},
+                {"lhs": address_type, "rhs": address_type, "result": _I1},
                 operands={"lhs": "lhs", "rhs": "rhs"},
                 guards=(Guard.enum_attr_equals("predicate", predicate),),
             )
-        )
+            if address_type == _INDEX:
+                rules.extend(_index_carrier_rules(compare))
+            else:
+                rules.append(compare)
     rules.extend(_index_cast_rules())
     return tuple(rules)
 
@@ -666,14 +830,19 @@ def _cast(source_op: Op, key: str, input_type: str, result_type: str) -> Descrip
 
 
 def _index_cast_rules() -> tuple[DescriptorRule, ...]:
-    """index.cast conversions at the 32-bit index / 64-bit offset boundary."""
+    """index.cast conversions between payloads, index carriers and offsets.
+
+    An index carrier is i32 or i64, so each row names the conversion that is
+    exact for both: an extension or truncation between equal LLVM types is the
+    identity.
+    """
 
     rows: list[tuple[str, str, str]] = [
         # Entering index: i1 is zero/one, other payloads are signed.
         ("i1", "index", "zext"),
         ("i8", "index", "sext"),
         ("i16", "index", "sext"),
-        ("i32", "index", "bitcast"),
+        ("i32", "index", "sext"),
         ("i64", "index", "trunc"),
         # Entering offset: narrower payloads zero-extend their raw bits.
         ("i1", "offset", "zext"),
@@ -685,7 +854,7 @@ def _index_cast_rules() -> tuple[DescriptorRule, ...]:
         ("index", "i1", "trunc"),
         ("index", "i8", "trunc"),
         ("index", "i16", "trunc"),
-        ("index", "i32", "bitcast"),
+        ("index", "i32", "trunc"),
         ("index", "i64", "sext"),
         # Leaving offset follows its unsigned carrier.
         ("offset", "i1", "trunc"),
@@ -697,7 +866,6 @@ def _index_cast_rules() -> tuple[DescriptorRule, ...]:
         # coordinate, where both extensions agree.
         ("index", "offset", "sext"),
         ("offset", "index", "trunc"),
-        ("index", "index", "bitcast"),
         ("offset", "offset", "bitcast"),
     ]
     # vector.index_cast applies the same conversion to every lane.
@@ -706,6 +874,16 @@ def _index_cast_rules() -> tuple[DescriptorRule, ...]:
             _cast(index.index_cast, f"metal.{operation}", source, result)
             for source, result, operation in rows
         ),
+        # Between index carriers the result's selected carrier decides.
+        replace(
+            _cast(index.index_cast, "metal.sext", "index", "index"),
+            guards=(
+                *_typed(("input", "result"), _INDEX),
+                Guard.low_value_representation("result", _INDEX_WIDE_REPRESENTATION),
+            ),
+            priority=1,
+        ),
+        _cast(index.index_cast, "metal.trunc", "index", "index"),
         *(
             _unary(
                 vector.vector_index_cast,
@@ -761,20 +939,22 @@ def _compare_rules() -> tuple[DescriptorRule, ...]:
         "true_value": "true_value",
         "false_value": "false_value",
     }
-    for value_type in (_LOGIC, _FLOAT, _FLOAT8, _ADDRESS):
-        rules.append(
-            _direct(
-                scf.scf_select,
-                "metal.select",
-                {
-                    "condition": _I1,
-                    "true_value": value_type,
-                    "false_value": value_type,
-                    "result": value_type,
-                },
-                operands=select_fields,
-            )
+    for value_type in (_LOGIC, _FLOAT, _FLOAT8, _INDEX, _OFFSET):
+        select = _direct(
+            scf.scf_select,
+            "metal.select",
+            {
+                "condition": _I1,
+                "true_value": value_type,
+                "false_value": value_type,
+                "result": value_type,
+            },
+            operands=select_fields,
         )
+        if value_type == _INDEX:
+            rules.extend(_index_carrier_rules(select))
+        else:
+            rules.append(select)
     # Buffers are pointers in the address space of their storage; LLVM
     # selects between pointers directly. Device is the unguarded fallback.
     for space in reversed(_POINTER_SPACES):
@@ -2351,6 +2531,7 @@ METAL_AIR_CORE_CONTRACT_FRAGMENT = ContractFragment(
     name="metal.air.core",
     descriptor_set=METAL_AIR_CORE_DESCRIPTOR_SET,
     public_header="loom/target/arch/metal/contracts/air_core.h",
+    materializers=(NATIVE_INDEX_MATERIALIZER, WIDE_INDEX_MATERIALIZER),
     cases=(
         *_constant_rules(),
         *_arithmetic_rules(),

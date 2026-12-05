@@ -10,6 +10,7 @@
 #include "loom/ir/module.h"
 #include "loom/ops/low/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/target/arch/metal/lower/index.h"
 #include "loom/target/registers.h"
 
 // Returns the null-pointer descriptor of the address space |type| addresses,
@@ -46,11 +47,14 @@ iree_status_t loom_metal_prepare_control_operand(
     void* user_data, loom_low_lower_context_t* context,
     const loom_op_t* source_terminator, loom_value_id_t source_value,
     loom_type_t actual_type, loom_type_t required_type, const void** out_plan) {
-  (void)user_data;
-  (void)actual_type;
   *out_plan = NULL;
   const loom_type_t source_type = loom_module_value_type(
       loom_low_lower_context_module(context), source_value);
+  if (loom_type_equal(source_type, loom_type_scalar(LOOM_SCALAR_TYPE_INDEX))) {
+    return loom_metal_index_prepare_control_operand(
+        user_data, context, source_terminator, source_value, actual_type,
+        required_type, out_plan);
+  }
   if (loom_type_is_buffer(source_type) &&
       loom_metal_null_descriptor_ref(required_type) != UINT16_MAX &&
       loom_metal_buffer_is_null(context, source_value)) {
@@ -68,8 +72,12 @@ iree_status_t loom_metal_emit_control_operand(
     const loom_op_t* source_terminator, loom_value_id_t source_value_id,
     loom_value_id_t low_value_id, loom_type_t required_low_type,
     const void* plan, loom_value_id_t* out_low_value_id) {
-  (void)user_data;
-  (void)source_value_id;
+  if (!loom_type_is_buffer(loom_module_value_type(
+          loom_low_lower_context_module(context), source_value_id))) {
+    return loom_metal_index_emit_control_operand(
+        user_data, context, source_terminator, source_value_id, low_value_id,
+        required_low_type, plan, out_low_value_id);
+  }
   *out_low_value_id = low_value_id;
   const uint16_t descriptor_ref =
       loom_metal_null_descriptor_ref(required_low_type);

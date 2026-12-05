@@ -9,6 +9,7 @@
 #include "loom/ir/module.h"
 #include "loom/ops/low/ops.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/target/arch/metal/lower/index.h"
 #include "loom/target/arch/metal/records/target_records.h"
 #include "loom/target/types.h"
 
@@ -71,6 +72,12 @@ iree_status_t loom_metal_map_argument(
       .abi_type = loom_type_none(),
       .body_type = loom_type_none(),
   };
+  // Index slots follow the argument's selected carrier; HAL reflection records
+  // the slot width for parameter packing.
+  if (loom_type_equal(source_type, loom_type_scalar(LOOM_SCALAR_TYPE_INDEX))) {
+    return loom_metal_map_index_value(context, source_argument_id,
+                                      &out_argument->abi_type);
+  }
   return loom_low_lower_map_type(context, source_function_op, source_type,
                                  &out_argument->abi_type);
 }

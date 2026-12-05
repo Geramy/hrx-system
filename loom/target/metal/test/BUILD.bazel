@@ -35,6 +35,13 @@ loom_test(
 )
 
 loom_test(
+    name = "wide_index_tests",
+    srcs = ["wide_index.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "rodata_tests",
     srcs = ["rodata.loom"],
     benchmark_smoke = False,

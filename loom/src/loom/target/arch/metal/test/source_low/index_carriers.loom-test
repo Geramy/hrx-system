@@ -1,0 +1,94 @@
+// An index whose facts fit the signed 32-bit domain keeps the native i32
+// carrier. A value that needs 64 bits gets reg<metal.value : i64>, and native
+// operands of its arithmetic sign-extend at the use without changing their
+// producer's carrier.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def target(@target) @carrier_selection(%n: index, %buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %buffer[%origin] : buffer -> view<2xi64>
+  %lane = index.assume %n [range(%n, 0, 255)] : index
+  %c3 = index.constant 3 : index
+  %near = index.mul %lane, %c3 : index
+  %far_base = index.constant 8589934592 : index
+  %far = index.add %far_base, %near : index
+  %near_word = index.cast %near : index to i64
+  %far_word = index.cast %far : index to i64
+  view.store %near_word, %out[0] : i64, view<2xi64>
+  view.store %far_word, %out[1] : i64, view<2xi64>
+  func.return
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @carrier_selection(%lane: reg<metal.value : index>) asm {
+  %buffer = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %c3 = const 3 : reg<metal.value : index>
+  %near = mul %lane, %c3 : reg<metal.value : index>
+  %far_base = const 8589934592 : reg<metal.value : i64>
+  %16 = sext %near : reg<metal.value : i64>
+  %far = add %far_base, %16 : reg<metal.value : i64>
+  %far_word = sext %far : reg<metal.value : i64>
+  %20 = const 0 : reg<metal.value : offset>
+  %21 = ptr.offset.device %buffer, %20
+  store.device %21, %16 {alignment = 8}
+  %22 = const 8 : reg<metal.value : offset>
+  %23 = ptr.offset.device %buffer, %22
+  store.device %23, %far_word {alignment = 8}
+  return
+}
+
+// ====
+
+// A cyclic meet loses the seed's exact range. The loop-carried value inherits
+// the wide carrier of its seed through the block argument, so its high word
+// survives the backedge.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def target(@target) @recurrence_keeps_wide(%count: i32, %buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %buffer[%origin] : buffer -> view<1xi64>
+  %seed = index.constant 4294967303 : index
+  %step = index.constant 1 : index
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  cfg.br ^header(%count: i32, %seed: index)
+^header(%remaining: i32, %value: index):
+  %more = scalar.cmpi sgt, %remaining, %c0 : i32
+  cfg.cond_br %more, ^body, ^exit
+^body:
+  %next_remaining = scalar.subi %remaining, %c1 : i32
+  %next_value = index.sub %value, %step : index
+  cfg.br ^header(%next_remaining: i32, %next_value: index)
+^exit:
+  %word = index.cast %value : index to i64
+  view.store %word, %out[0] : i64, view<1xi64>
+  func.return
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @recurrence_keeps_wide(%count: reg<metal.value : i32>) asm {
+  %buffer = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %seed = const 4294967303 : reg<metal.value : i64>
+  %step = const 1 : reg<metal.value : index>
+  %c0 = const 0 : reg<metal.value : i32>
+  low.br ^header(%count: reg<metal.value : i32>, %seed: reg<metal.value : i64>)
+^header(%remaining: reg<metal.value : i32>, %value: reg<metal.value : i64>):
+  %more = icmp.sgt %remaining, %c0 : reg<metal.value : i1>
+  low.cond_br %more, ^body, ^exit : reg<metal.value : i1>
+^body:
+  %24 = const -1 : reg<metal.value : i32>
+  %next_remaining = add %remaining, %24 : reg<metal.value : i32>
+  %26 = sext %step : reg<metal.value : i64>
+  %next_value = sub %value, %26 : reg<metal.value : i64>
+  low.br ^header(%next_remaining: reg<metal.value : i32>, %next_value: reg<metal.value : i64>)
+^exit:
+  %word = sext %value : reg<metal.value : i64>
+  %29 = const 0 : reg<metal.value : offset>
+  %30 = ptr.offset.device %buffer, %29
+  store.device %30, %word {alignment = 8}
+  return
+}
