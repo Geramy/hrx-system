@@ -223,13 +223,14 @@ static bool loom_low_lower_realization_loop_domain(
   return true;
 }
 
-iree_status_t loom_low_lower_realizations_create(
-    loom_low_lower_context_t* context) {
+// Loop-domain offers need a loop; invariant requests only need the CFG.
+static iree_status_t loom_low_lower_realizations_create_state(
+    loom_low_lower_context_t* context, bool require_loops) {
   if (context->lowering->source_plan.realizations != NULL) {
     return iree_ok_status();
   }
   const loom_value_fact_cfg_region_t* cfg = loom_low_lower_context_cfg(context);
-  if (cfg == NULL || cfg->loops.loop_count == 0 ||
+  if (cfg == NULL || (require_loops && cfg->loops.loop_count == 0) ||
       loom_low_lower_source_plan_uses_structured_control_flow(context)) {
     return iree_ok_status();
   }
@@ -245,17 +246,25 @@ iree_status_t loom_low_lower_realizations_create(
       .arena = construction_arena, .cfg = cfg};
   *state = (loom_low_lower_realizations_t){.region = cfg->graph.region,
                                            .construction = construction};
-  IREE_RETURN_IF_ERROR(loom_low_lower_allocate_function_array(
-      context, cfg->loops.loop_count, sizeof(*construction->loops),
-      (void**)&construction->loops));
-  memset(construction->loops, 0,
-         cfg->loops.loop_count * sizeof(*construction->loops));
+  if (cfg->loops.loop_count != 0) {
+    IREE_RETURN_IF_ERROR(loom_low_lower_allocate_function_array(
+        context, cfg->loops.loop_count, sizeof(*construction->loops),
+        (void**)&construction->loops));
+    memset(construction->loops, 0,
+           cfg->loops.loop_count * sizeof(*construction->loops));
+  }
   for (uint16_t i = 0; i < cfg->loops.loop_count; ++i) {
     loom_low_lower_realization_loop_domain(context, cfg, i,
                                            &construction->loops[i]);
   }
   context->lowering->source_plan.realizations = state;
   return iree_ok_status();
+}
+
+iree_status_t loom_low_lower_realizations_create(
+    loom_low_lower_context_t* context) {
+  return loom_low_lower_realizations_create_state(context,
+                                                  /*require_loops=*/true);
 }
 
 const loom_low_lower_realization_loop_t* loom_low_lower_realization_loop(
@@ -281,18 +290,23 @@ const loom_low_lower_realization_loop_t* loom_low_lower_realization_loop(
 
 static bool loom_low_lower_realization_find_anchor(
     const loom_low_lower_context_t* context,
-    const loom_low_lower_realization_construction_t* state,
-    const loom_op_t* use, const loom_low_lower_realization_recipe_t* recipe,
+    const loom_value_fact_cfg_region_t* cfg, const loom_op_t* use,
+    const loom_low_lower_realization_recipe_t* recipe,
     const loom_block_t** out_block, const loom_op_t** out_anchor);
 
 bool loom_low_lower_realization_can_place(
     const loom_low_lower_context_t* context, const loom_op_t* source_op,
     const loom_low_lower_realization_recipe_t* recipe) {
+  const loom_value_fact_cfg_region_t* cfg = loom_low_lower_context_cfg(context);
+  if (cfg == NULL ||
+      loom_low_lower_source_plan_uses_structured_control_flow(context) ||
+      source_op->parent_block->parent_region != cfg->graph.region) {
+    return false;
+  }
   const loom_block_t* initial_block = NULL;
   const loom_op_t* initial_anchor = NULL;
   return loom_low_lower_realization_find_anchor(
-      context, context->lowering->source_plan.realizations->construction,
-      source_op, recipe, &initial_block, &initial_anchor);
+      context, cfg, source_op, recipe, &initial_block, &initial_anchor);
 }
 
 iree_status_t loom_low_lower_realization_offer(
@@ -623,11 +637,11 @@ static bool loom_low_lower_realization_matches(
 
 static bool loom_low_lower_realization_find_anchor(
     const loom_low_lower_context_t* context,
-    const loom_low_lower_realization_construction_t* state,
-    const loom_op_t* use, const loom_low_lower_realization_recipe_t* recipe,
+    const loom_value_fact_cfg_region_t* cfg, const loom_op_t* use,
+    const loom_low_lower_realization_recipe_t* recipe,
     const loom_block_t** out_block, const loom_op_t** out_anchor) {
-  const loom_cfg_dominance_t* dominance = &state->cfg->dominance;
-  const loom_block_t* block = state->cfg->graph.blocks[0].block;
+  const loom_cfg_dominance_t* dominance = &cfg->dominance;
+  const loom_block_t* block = cfg->graph.blocks[0].block;
   const loom_op_t* anchor = NULL;
   for (uint16_t i = 0; i < recipe->input_count; ++i) {
     const loom_low_lower_realization_input_t* input = &recipe->inputs[i];
@@ -652,7 +666,7 @@ static bool loom_low_lower_realization_find_anchor(
       definition_block =
           definition ? definition->parent_block : loom_value_def_block(value);
     }
-    if (definition_block->parent_region != state->cfg->graph.region ||
+    if (definition_block->parent_region != cfg->graph.region ||
         !loom_cfg_dominance_block_dominates(dominance,
                                             definition_block->region_index,
                                             use->parent_block->region_index) ||
@@ -672,8 +686,35 @@ static bool loom_low_lower_realization_find_anchor(
       anchor = definition;
     }
   }
+  if (recipe->confine_to_use_loop) {
+    const loom_cfg_loop_nest_t* loops = &cfg->loops;
+    const uint16_t loop =
+        loom_cfg_loop_nest_innermost(loops, block->region_index);
+    if (loop != LOOM_CFG_LOOP_NEST_NONE &&
+        !loom_cfg_loop_nest_contains(loops, loop,
+                                     use->parent_block->region_index)) {
+      // The use's outermost dominator outside the loop: the block the loop
+      // exits into on the way to the use.
+      uint16_t index = use->parent_block->region_index;
+      for (;;) {
+        const uint16_t dominator = dominance->immediate_dominators[index];
+        if (dominator == LOOM_CFG_DOMINATOR_INVALID || dominator == index ||
+            loom_cfg_loop_nest_contains(loops, loop, dominator)) {
+          break;
+        }
+        index = dominator;
+      }
+      block = cfg->graph.blocks[index].block;
+      anchor = NULL;
+    }
+  }
+  if (recipe->convergent &&
+      !loom_value_facts_is_subgroup_uniform(loom_value_fact_control_execution(
+          cfg->control, block->region_index))) {
+    return false;
+  }
   if (recipe->require_loop_motion) {
-    const loom_cfg_loop_nest_t* loops = &state->cfg->loops;
+    const loom_cfg_loop_nest_t* loops = &cfg->loops;
     const uint16_t loop =
         loom_cfg_loop_nest_innermost(loops, use->parent_block->region_index);
     if (loop == LOOM_CFG_LOOP_NEST_NONE ||
@@ -713,7 +754,8 @@ iree_status_t loom_low_lower_realization_request(
     const loom_low_lower_realization_recipe_t* recipe,
     const loom_low_lower_realization_t** out_realization) {
   *out_realization = NULL;
-  IREE_RETURN_IF_ERROR(loom_low_lower_realizations_create(context));
+  IREE_RETURN_IF_ERROR(loom_low_lower_realizations_create_state(
+      context, /*require_loops=*/loop != NULL));
   loom_low_lower_realizations_t* state =
       context->lowering->source_plan.realizations;
   if (state == NULL ||
@@ -724,7 +766,7 @@ iree_status_t loom_low_lower_realization_request(
   const loom_op_t* initial_anchor = NULL;
   loom_low_lower_realization_construction_t* construction = state->construction;
   if (!loom_low_lower_realization_find_anchor(
-          context, construction, loop ? loop->entry : source_op, recipe,
+          context, construction->cfg, loop ? loop->entry : source_op, recipe,
           &initial_block, &initial_anchor)) {
     return iree_ok_status();
   }
@@ -734,7 +776,9 @@ iree_status_t loom_low_lower_realization_request(
              construction->buckets[hash & (construction->bucket_count - 1)];
          record; record = record->hash_next) {
       if (record->hash != hash ||
-          !loom_low_lower_realization_matches(record, loop, recipe)) {
+          !loom_low_lower_realization_matches(record, loop, recipe) ||
+          (recipe->confine_to_use_loop &&
+           record->initial_block != initial_block)) {
         continue;
       }
       if (loop && record->update_anchor != loop->backedge) {

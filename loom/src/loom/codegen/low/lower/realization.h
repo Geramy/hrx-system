@@ -91,6 +91,18 @@ typedef struct loom_low_lower_realization_recipe_t {
   // moving work earlier without removing repeated execution. This is a
   // request profitability constraint, not part of physical value identity.
   bool require_loop_motion;
+  // Initialization contains subgroup-convergent operations (cross-lane
+  // shuffles). Accept only initialization blocks whose execution is
+  // subgroup-uniform, so every lane participates. Initialization never moves
+  // into control flow; this rejects anchors whose own block is divergent.
+  bool convergent;
+  // Initialization never executes in a loop that excludes the requesting
+  // operation. When the dependencies would place it in such a loop (a value
+  // carried out of the loop through its header), initialization moves to the
+  // entry of the block the loop exits into on the way to the requesting
+  // operation (its outermost dominator outside the loop), and only requests
+  // from that same block share the value.
+  bool confine_to_use_loop;
   // Pure arithmetic emitted once after all dependencies have become available.
   loom_low_lower_realization_emit_fn_t initialize;
   // Backedge arithmetic, or NULL for an invariant realization.
@@ -177,8 +189,10 @@ iree_status_t loom_low_lower_realization_offer(
     const loom_low_lower_realization_offer_t* offer);
 
 // Interns a physical value and retains its source-use boundary. A NULL result
-// means the dependencies or requested loop motion prevent placement. Loop
-// recipes initialize before entry and produce a supplemental header argument;
+// means the dependencies, requested loop motion or convergence prevent
+// placement, or that the function body has no CFG facts. Invariant recipes
+// need only the CFG facts, not a loop. Loop recipes initialize before entry
+// and produce a supplemental header argument;
 // invariant recipes initialize immediately after their last dependency. Calls
 // are valid while realization construction remains open. Requests during
 // callback finalization consume only source storage already demanded by that
