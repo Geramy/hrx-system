@@ -17,59 +17,6 @@ package(
     licenses = ["notice"],  # Apache 2.0
 )
 
-# MSL emission reuses the logical SPIR-V Low program and packet rows, so it is
-# available whenever the SPIR-V emitter is configured.
-_METAL_COMPILE_COMPATIBLE_WITH = loom_config_compatible_with([
-    "//loom/config/emit:spirv_binary",
-])
-
-#===------------------------------------------------------------------------===#
-# Metal Shading Language source emission
-#===------------------------------------------------------------------------===#
-
-loom_cc_library(
-    name = "source_emitter",
-    srcs = ["source_emitter.c"],
-    hdrs = ["source_emitter.h"],
-    target_compatible_with = _METAL_COMPILE_COMPATIBLE_WITH,
-    deps = [
-        "//loom/src/loom/codegen/low:descriptors",
-        "//loom/src/loom/codegen/low:function",
-        "//loom/src/loom/ir",
-        "//loom/src/loom/ops/low",
-        "//loom/src/loom/target:artifact_diagnostics",
-        "//loom/src/loom/target:provider",
-        "//loom/src/loom/target:types",
-        "//loom/src/loom/target/arch/spirv:bda_abi",
-        "//loom/src/loom/target/arch/spirv:extended_instruction",
-        "//loom/src/loom/target/arch/spirv:isa",
-        "//loom/src/loom/target/arch/spirv:packet_rows",
-        "//loom/src/loom/target/arch/spirv:registers",
-        "//loom/src/loom/target/arch/spirv:scalar_types",
-        "//loom/src/loom/target/arch/spirv:value_types",
-        "//loom/src/loom/target/emit/spirv:module_compiler",
-        "//loom/src/loom/target/emit/spirv:module_values",
-        "//loom/src/loom/target/emit/spirv:program",
-        "//runtime/src/iree/base",
-        "//runtime/src/iree/base/internal:arena",
-    ],
-)
-
-loom_cc_library(
-    name = "compiler_provider",
-    srcs = ["compiler_provider.c"],
-    hdrs = ["compiler_provider.h"],
-    target_compatible_with = _METAL_COMPILE_COMPATIBLE_WITH,
-    visibility = [
-        "//loom/binding/c/target/spirv:__pkg__",
-        "//loom/src/loom/target/configured:__pkg__",
-    ],
-    deps = [
-        ":source_emitter",
-        "//loom/src/loom/target:provider",
-    ],
-)
-
 #===------------------------------------------------------------------------===#
 # Native AIR / metallib emission
 #===------------------------------------------------------------------------===#

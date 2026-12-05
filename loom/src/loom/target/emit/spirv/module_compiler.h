@@ -42,35 +42,7 @@ typedef struct loom_spirv_compile_options_t {
   const loom_spirv_compile_entry_t* entries;
   // Number of entries in |entries|. Zero selects from the module.
   iree_host_size_t entry_count;
-  // Artifact format every planned function's target must request. UNKNOWN
-  // selects the SPIR-V binary format.
-  loom_target_artifact_format_t artifact_format;
 } loom_spirv_compile_options_t;
-
-// Plans the structured Low program shared by every artifact format of the
-// logical SPIR-V target family: roots, reachable helpers in callee-before-
-// caller order, and per-function target facts. Structured semantic rejection
-// returns OK with |out_accepted| false.
-iree_status_t loom_spirv_program_plan_build(
-    loom_module_t* module,
-    const loom_low_descriptor_registry_t* descriptor_registry,
-    iree_diagnostic_emitter_t diagnostic_emitter, iree_arena_allocator_t* arena,
-    const loom_spirv_compile_options_t* options, bool* out_accepted,
-    loom_spirv_program_plan_t* out_plan);
-
-// Attaches the retained target bundle and artifact manifest requested by
-// |request| to an emitted |artifact| of |artifact_format|.
-iree_status_t loom_spirv_program_attach_artifact_metadata(
-    const loom_target_emit_request_t* request,
-    const loom_spirv_program_plan_t* program,
-    loom_target_artifact_format_t artifact_format,
-    loom_target_emit_artifact_t* artifact);
-
-// Records the artifact kind and target bundle of an emitted program in the
-// request's compile report, when one was requested.
-void loom_spirv_program_record_compile_report(
-    const loom_target_emit_request_t* request,
-    const loom_spirv_program_plan_t* program);
 
 // Plans and emits one SPIR-V module through the production boundary.
 // Structured semantic rejection returns OK with |out_emitted| false and no

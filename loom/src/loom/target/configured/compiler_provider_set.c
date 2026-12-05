@@ -46,7 +46,6 @@
 #include "loom/target/emit/metal/metallib_compiler.h"
 #endif  // LOOM_CONFIG_COMPILER_HAVE_METAL
 #if LOOM_CONFIG_COMPILER_HAVE_SPIRV
-#include "loom/target/emit/metal/compiler_provider.h"
 #include "loom/target/emit/spirv/binary_compiler_provider.h"
 #endif  // LOOM_CONFIG_COMPILER_HAVE_SPIRV
 #if LOOM_CONFIG_COMPILER_HAVE_VM
@@ -72,7 +71,6 @@ static const loom_target_provider_t* const kConfiguredEmitterProviders[] = {
 #endif  // LOOM_CONFIG_COMPILER_HAVE_METAL
 #if LOOM_CONFIG_COMPILER_HAVE_SPIRV
     &loom_spirv_binary_compiler_provider,
-    &loom_metal_source_compiler_provider,
 #endif  // LOOM_CONFIG_COMPILER_HAVE_SPIRV
 #if LOOM_CONFIG_COMPILER_HAVE_VM
     &loom_vm_module_provider,
@@ -116,9 +114,6 @@ static iree_status_t loom_configured_compiler_provider_set_initialize(void) {
   IREE_RETURN_IF_ERROR(loom_target_provider_set_storage_append_set(
       &configured_compiler_provider_storage,
       &loom_spirv_binary_compiler_provider_set));
-  IREE_RETURN_IF_ERROR(loom_target_provider_set_storage_append(
-      &configured_compiler_provider_storage,
-      &loom_metal_source_compiler_provider));
 #endif  // LOOM_CONFIG_COMPILER_HAVE_SPIRV
 #if LOOM_CONFIG_COMPILER_HAVE_VM
   IREE_RETURN_IF_ERROR(loom_target_provider_set_storage_append_set(

@@ -37,10 +37,7 @@ exports_files(
 
 _SPIRV_C_API_VISIBILITY = ["//loom/binding/c/target/spirv:__pkg__"]
 
-_SPIRV_EMIT_VISIBILITY = [
-    "//loom/src/loom/target/emit/metal:__pkg__",
-    "//loom/src/loom/target/emit/spirv:__pkg__",
-]
+_SPIRV_EMIT_VISIBILITY = ["//loom/src/loom/target/emit/spirv:__pkg__"]
 
 _SPIRV_LOWER_VISIBILITY = ["//loom/src/loom/target/arch/spirv/lower:__pkg__"]
 

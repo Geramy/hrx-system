@@ -66,8 +66,6 @@ typedef struct loom_spirv_program_build_t {
   iree_host_size_t entry_count;
   // First planned exported entry index.
   uint32_t first_entry_index;
-  // Artifact format every planned function's target must request.
-  loom_target_artifact_format_t artifact_format;
 } loom_spirv_program_build_t;
 
 typedef struct loom_spirv_call_graph_t {
@@ -259,14 +257,12 @@ static iree_status_t loom_spirv_program_build_function(
   diagnostic_scope.export_name =
       loom_target_facts_export_name(target.target_facts);
 
-  if (target_bundle->snapshot->artifact_format != build->artifact_format) {
+  if (target_bundle->snapshot->artifact_format !=
+      LOOM_TARGET_ARTIFACT_FORMAT_SPIRV_BINARY) {
     *out_disposition = LOOM_SPIRV_PROGRAM_FUNCTION_REJECTED;
     return loom_target_artifact_emit_requirement(
         loom_diagnostic_export_scope_emitter(&diagnostic_scope), function_op,
-        IREE_SV("SPIR-V"),
-        build->artifact_format == LOOM_TARGET_ARTIFACT_FORMAT_SPIRV_BINARY
-            ? IREE_SV("the SPIR-V binary artifact format")
-            : IREE_SV("the Metal source artifact format"));
+        IREE_SV("SPIR-V"), IREE_SV("the SPIR-V binary artifact format"));
   }
   const loom_func_type_data_t* logical_signature = NULL;
   if (target_bundle->export_plan->abi_kind == LOOM_TARGET_ABI_HAL_KERNEL) {
@@ -472,7 +468,10 @@ static iree_status_t loom_spirv_program_validate_call_closure(
   return iree_ok_status();
 }
 
-iree_status_t loom_spirv_program_plan_build(
+// Plans the structured Low program: roots, reachable helpers in callee-before-
+// caller order, and per-function target facts. Structured semantic rejection
+// returns OK with |out_accepted| false.
+static iree_status_t loom_spirv_program_plan_build(
     loom_module_t* module,
     const loom_low_descriptor_registry_t* descriptor_registry,
     iree_diagnostic_emitter_t diagnostic_emitter, iree_arena_allocator_t* arena,
@@ -526,11 +525,6 @@ iree_status_t loom_spirv_program_plan_build(
       .entry_symbols = entry_symbols,
       .selected_target_facts_by_symbol = selected_target_facts_by_symbol,
       .first_entry_index = LOOM_SPIRV_PROGRAM_FUNCTION_INDEX_NONE,
-      .artifact_format =
-          options != NULL && options->artifact_format !=
-                                 LOOM_TARGET_ARTIFACT_FORMAT_UNKNOWN
-              ? options->artifact_format
-              : LOOM_TARGET_ARTIFACT_FORMAT_SPIRV_BINARY,
   };
   loom_symbol_fact_table_initialize(&build.symbol_facts, arena);
   IREE_RETURN_IF_ERROR(loom_target_function_version_snapshot_build(
@@ -682,10 +676,11 @@ static iree_status_t loom_spirv_program_collect_manifest_entries(
   return iree_ok_status();
 }
 
-iree_status_t loom_spirv_program_attach_artifact_metadata(
+// Attaches the retained target bundle and artifact manifest requested by
+// |request| to an emitted SPIR-V binary |artifact|.
+static iree_status_t loom_spirv_program_attach_artifact_metadata(
     const loom_target_emit_request_t* request,
     const loom_spirv_program_plan_t* program,
-    loom_target_artifact_format_t artifact_format,
     loom_target_emit_artifact_t* artifact) {
   const bool retain_target_bundle = iree_any_bit_set(
       request->flags, LOOM_TARGET_EMIT_REQUEST_FLAG_RETAIN_TARGET_BUNDLE);
@@ -706,7 +701,7 @@ iree_status_t loom_spirv_program_attach_artifact_metadata(
     loom_target_artifact_manifest_collect_options_initialize(&manifest_options);
     manifest_options.mode = request->artifact_manifest.mode;
     manifest_options.artifact_name = request->identifier;
-    manifest_options.artifact_format = artifact_format;
+    manifest_options.artifact_format = LOOM_TARGET_ARTIFACT_FORMAT_SPIRV_BINARY;
     manifest_options.flags =
         LOOM_TARGET_ARTIFACT_MANIFEST_COLLECT_FLAG_ARTIFACT_BYTE_LENGTH;
     manifest_options.artifact_byte_length =
@@ -751,7 +746,9 @@ iree_status_t loom_spirv_program_attach_artifact_metadata(
   return status;
 }
 
-void loom_spirv_program_record_compile_report(
+// Records the artifact kind and target bundle of an emitted program in the
+// request's compile report, when one was requested.
+static void loom_spirv_program_record_compile_report(
     const loom_target_emit_request_t* request,
     const loom_spirv_program_plan_t* program) {
   if (request->compile_report == NULL) {
@@ -801,9 +798,8 @@ iree_status_t loom_spirv_compile_module_artifact(
     }
   }
   if (iree_status_is_ok(status) && module_emitted) {
-    status = loom_spirv_program_attach_artifact_metadata(
-        request, &program, LOOM_TARGET_ARTIFACT_FORMAT_SPIRV_BINARY,
-        &artifact);
+    status = loom_spirv_program_attach_artifact_metadata(request, &program,
+                                                         &artifact);
   }
   if (iree_status_is_ok(status) && module_emitted) {
     loom_spirv_program_record_compile_report(request, &program);
