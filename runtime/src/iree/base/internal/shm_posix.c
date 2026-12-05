@@ -44,6 +44,24 @@
 // Helpers
 //===----------------------------------------------------------------------===//
 
+// Darwin's shm_open rejects O_CLOEXEC with EINVAL, so there the descriptor is
+// marked close-on-exec once it is open.
+static int iree_shm_open_cloexec(const char* name, int flags, mode_t mode) {
+#if defined(IREE_PLATFORM_APPLE)
+  int fd = shm_open(name, flags, mode);
+  if (fd != -1 && fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+    const int error = errno;
+    close(fd);
+    if (flags & O_CREAT) shm_unlink(name);
+    errno = error;
+    return -1;
+  }
+  return fd;
+#else
+  return shm_open(name, flags | O_CLOEXEC, mode);
+#endif  // IREE_PLATFORM_APPLE
+}
+
 // Converts a POSIX fd to an iree_shm_handle_t.
 static inline iree_shm_handle_t iree_shm_handle_from_fd(int fd) {
   iree_shm_handle_t handle;
@@ -302,7 +320,7 @@ static iree_status_t iree_shm_create_anonymous_fd(
         iree_atomic_fetch_add(&counter, 1, iree_memory_order_relaxed);
     iree_snprintf(name, sizeof(name), "/iree_shm_%d_%d", (int)getpid(),
                   sequence);
-    fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+    fd = iree_shm_open_cloexec(name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (fd != -1) {
       break;
     }
@@ -436,7 +454,7 @@ iree_status_t iree_shm_create_named(iree_string_view_t name,
   iree_host_size_t size = iree_shm_required_size(minimum_size);
 
   // O_EXCL ensures we create a new region; fails if the name already exists.
-  int fd = shm_open(name_buffer, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+  int fd = iree_shm_open_cloexec(name_buffer, O_CREAT | O_RDWR | O_EXCL, 0600);
   if (IREE_UNLIKELY(fd == -1)) {
     IREE_TRACE_ZONE_END(z0);
     return iree_make_status(iree_status_code_from_errno(errno),
@@ -557,7 +575,7 @@ iree_status_t iree_shm_open_named(iree_string_view_t name,
   name_buffer[name.size] = '\0';
 
   // O_RDWR without O_CREAT: open existing only.
-  int fd = shm_open(name_buffer, O_RDWR | O_CLOEXEC, 0);
+  int fd = iree_shm_open_cloexec(name_buffer, O_RDWR, 0);
   if (IREE_UNLIKELY(fd == -1)) {
     IREE_TRACE_ZONE_END(z0);
     return iree_make_status(iree_status_code_from_errno(errno),
