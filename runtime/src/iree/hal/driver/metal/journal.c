@@ -709,6 +709,12 @@ void iree_hal_metal_journal_submission_add_dispatch(
     const uint32_t workgroup_count[3], const uint32_t workgroup_size[3],
     bool indirect) {
   ++submission->dispatch_count;
+  if (indirect) {
+    ++submission->indirect_dispatch_count;
+  } else if (!workgroup_count[0] || !workgroup_count[1] ||
+             !workgroup_count[2]) {
+    ++submission->empty_dispatch_count;
+  }
   iree_host_size_t i = 0;
   for (; i < submission->kernel_count; ++i) {
     if (iree_string_view_equal(submission->kernels[i].name, name)) {
@@ -897,6 +903,10 @@ void iree_hal_metal_journal_record_commit(
                                          submission->update_count);
   iree_hal_metal_journal_line_append_u64(&line, "barriers",
                                          submission->barrier_count);
+  iree_hal_metal_journal_line_append_u64(&line, "empty",
+                                         submission->empty_dispatch_count);
+  iree_hal_metal_journal_line_append_u64(&line, "indirect",
+                                         submission->indirect_dispatch_count);
   iree_hal_metal_journal_line_append_u64(&line, "bound_bytes",
                                          submission->bound_bytes);
   iree_hal_metal_journal_line_append_u64(&line, "waits",

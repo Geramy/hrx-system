@@ -219,6 +219,11 @@ typedef struct iree_hal_metal_journal_submission_t {
       kernels[IREE_HAL_METAL_JOURNAL_MAX_KERNELS];
   // Dispatches of kernels beyond IREE_HAL_METAL_JOURNAL_MAX_KERNELS.
   uint32_t overflow_dispatch_count;
+  // Direct dispatches with a zero workgroup count in any dimension. They run
+  // no work but still occupy a command and, at a wave start, a barrier.
+  uint32_t empty_dispatch_count;
+  // Dispatches whose workgroup counts are read on the GPU.
+  uint32_t indirect_dispatch_count;
   iree_host_size_t grid_count;
   iree_hal_metal_journal_grid_t grids[IREE_HAL_METAL_JOURNAL_MAX_GRIDS];
   // Sum of the byte lengths of every dispatch binding.

@@ -250,6 +250,9 @@ TEST(MetalJournalTest, RecordsSubmissionLifecycle) {
       &submission, IREE_SV("scan_i32"), kGrid, kWorkgroup, false);
   iree_hal_metal_journal_submission_add_dispatch(&submission, IREE_SV("reduce"),
                                                  kGrid, kWorkgroup, true);
+  const uint32_t kEmptyGrid[3] = {0, 1, 1};
+  iree_hal_metal_journal_submission_add_dispatch(
+      &submission, IREE_SV("scan_i32"), kEmptyGrid, kWorkgroup, false);
   submission.barrier_count = 1;
 
   iree_hal_metal_journal_ticket_t ok_ticket =
@@ -319,11 +322,13 @@ TEST(MetalJournalTest, RecordsSubmissionLifecycle) {
   EXPECT_THAT(
       commits[0],
       HasSubstr(" seq=" + std::to_string(ok_ticket.sequence) +
-                " queue=0 epoch=41 origin=execute dispatches=2 fills=0 "
-                "copies=0 updates=0 barriers=1 bound_bytes=4096 waits=1 "
+                " queue=0 epoch=41 origin=execute dispatches=3 fills=0 "
+                "copies=0 updates=0 barriers=1 empty=1 indirect=1 "
+                "bound_bytes=4096 waits=1 "
                 "gpu_waits=1 signals=1 inflight=3 watched=0 "
-                "kernels=scan_i32*1,reduce*1 "
-                "grids=scan_i32:64x1x1/256x1x1;reduce:indirect/256x1x1"));
+                "kernels=scan_i32*2,reduce*1 "
+                "grids=scan_i32:64x1x1/256x1x1;reduce:indirect/256x1x1;"
+                "scan_i32:0x1x1/256x1x1"));
 
   const auto completes = LinesWithEvent(lines, "complete");
   ASSERT_EQ(completes.size(), 2u);
