@@ -7,7 +7,9 @@
 #include "loom/runtime/program/jit.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 
 #include "iree/base/internal/arena.h"
@@ -801,9 +803,8 @@ TEST_P(JitTest, CommandWithoutNativeRequests) {
   IREE_ASSERT_OK(Compile("3", 0, IREE_SV("idle")));
 }
 
-class JitReadinessTest : public JitTest {};
-
-TEST_P(JitReadinessTest, IndependentCompletionDoesNotWaitForEarlierProduct) {
+class JitReadinessTest : public JitTest {
+ protected:
   struct DeferredNatives {
     // Shared executor preserving the catalog's worker ordinals.
     loomc_task_sink_t target;
@@ -817,27 +818,8 @@ TEST_P(JitReadinessTest, IndependentCompletionDoesNotWaitForEarlierProduct) {
     loomc_task_t* head = nullptr;
     // Final queued task; ownership transfers after layout publication.
     loomc_task_t* tail = nullptr;
-  } deferred{.target = loom_runtime_jit_task_sink(jit_)};
-  const loomc_task_sink_t sink = {
-      .submit =
-          [](void* payload, loomc_task_t* task) {
-            auto* deferred = static_cast<DeferredNatives*>(payload);
-            std::unique_lock<std::mutex> lock(deferred->mutex);
-            if (!deferred->parent_submitted || deferred->released) {
-              deferred->parent_submitted = true;
-              lock.unlock();
-              return loomc_task_sink_submit(deferred->target, task);
-            }
-            if (deferred->tail) {
-              deferred->tail->next = task;
-            } else {
-              deferred->head = task;
-            }
-            deferred->tail = task;
-            return loomc_ok_status();
-          },
-      .user_data = &deferred,
   };
+
   struct Completion {
     // Serializes the outer observer with both producer callbacks.
     std::mutex mutex;
@@ -851,39 +833,100 @@ TEST_P(JitReadinessTest, IndependentCompletionDoesNotWaitForEarlierProduct) {
     iree_status_t status = iree_ok_status();
     // Owned partial or final result, independent of catalog lifetime.
     loom_runtime_jit_stage_t* stage = nullptr;
-  } first, second;
-  const auto completed = [](void* payload, iree_status_t status,
-                            loom_runtime_jit_stage_t* stage) {
+  };
+
+  // Passes the parent through and queues the native tasks it publishes.
+  static loomc_task_sink_t DeferNatives(DeferredNatives* deferred) {
+    return {
+        .submit =
+            [](void* payload, loomc_task_t* task) {
+              auto* deferred = static_cast<DeferredNatives*>(payload);
+              std::unique_lock<std::mutex> lock(deferred->mutex);
+              if (!deferred->parent_submitted || deferred->released) {
+                deferred->parent_submitted = true;
+                lock.unlock();
+                return loomc_task_sink_submit(deferred->target, task);
+              }
+              if (deferred->tail) {
+                deferred->tail->next = task;
+              } else {
+                deferred->head = task;
+              }
+              deferred->tail = task;
+              return loomc_ok_status();
+            },
+        .user_data = deferred,
+    };
+  }
+
+  // Hands the queued native tasks and later continuations to the executor.
+  static void ReleaseNatives(DeferredNatives* deferred) {
+    loomc_task_t* pending = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(deferred->mutex);
+      EXPECT_NE(deferred->head, nullptr);
+      pending = deferred->head;
+      deferred->head = deferred->tail = nullptr;
+      deferred->released = true;
+    }
+    while (pending) {
+      auto* task = pending;
+      pending = task->next;
+      task->next = nullptr;
+      IREE_ASSERT_OK(iree_status_from_loomc(
+          loomc_task_sink_submit(deferred->target, task)));
+    }
+  }
+
+  static void Layout(void* payload, const loom_cmd_program_t* program) {
+    auto* result = static_cast<Completion*>(payload);
+    std::lock_guard<std::mutex> lock(result->mutex);
+    result->program = program;
+    result->condition.notify_one();
+  }
+
+  static void Completed(void* payload, iree_status_t status,
+                        loom_runtime_jit_stage_t* stage) {
     auto* result = static_cast<Completion*>(payload);
     std::lock_guard<std::mutex> lock(result->mutex);
     result->status = status;
     result->stage = stage;
     result->complete = true;
     result->condition.notify_one();
-  };
+  }
+
+  static void AwaitLayout(Completion* result) {
+    std::unique_lock<std::mutex> lock(result->mutex);
+    result->condition.wait(lock, [&] { return result->program != nullptr; });
+  }
+
+  static void AwaitCompletion(Completion* result) {
+    std::unique_lock<std::mutex> lock(result->mutex);
+    result->condition.wait(lock, [&] { return result->complete; });
+  }
+
+  static bool IsComplete(Completion* result) {
+    std::lock_guard<std::mutex> lock(result->mutex);
+    return result->complete;
+  }
+};
+
+TEST_P(JitReadinessTest, IndependentCompletionDoesNotWaitForEarlierProduct) {
+  DeferredNatives deferred{.target = loom_runtime_jit_task_sink(jit_)};
+  Completion first, second;
   const loomc_config_options_t config = {
       nullptr, 0, {}, LOOMC_CONFIG_POLICY_FLAG_REQUIRE_RESOLVED};
   // Publish the real command layout while its native tasks remain queued.
   // Neither the compiler nor its layout callback occupies a waiting worker.
   IREE_ASSERT_OK(loom_runtime_jit_compile_async(
-      jit_, sink, IREE_SV("advance"), &config,
-      [](void* payload, const loom_cmd_program_t* program) {
-        auto* result = static_cast<Completion*>(payload);
-        std::lock_guard<std::mutex> lock(result->mutex);
-        result->program = program;
-        result->condition.notify_one();
-      },
-      completed, &first));
-  {
-    std::unique_lock<std::mutex> lock(first.mutex);
-    first.condition.wait(lock, [&] { return first.program != nullptr; });
-  }
+      jit_, DeferNatives(&deferred), IREE_SV("advance"), &config, Layout,
+      Completed, &first));
+  AwaitLayout(&first);
   auto status = loom_runtime_jit_compile_async(
       jit_, loom_runtime_jit_task_sink(jit_), IREE_SV("idle"), &config, nullptr,
-      completed, &second);
+      Completed, &second);
   if (iree_status_is_ok(status)) {
-    std::unique_lock<std::mutex> lock(second.mutex);
-    second.condition.wait(lock, [&] { return second.complete; });
+    AwaitCompletion(&second);
     status = second.status;
   }
   // Snapshot while the first compilation is still outstanding. Reentrant
@@ -896,29 +939,9 @@ TEST_P(JitReadinessTest, IndependentCompletionDoesNotWaitForEarlierProduct) {
             IREE_TIME_INFINITE_FUTURE);
   IREE_EXPECT_OK(
       loom_runtime_host_trim_compiler_idle(host, 0, iree_time_now()));
-  {
-    std::lock_guard<std::mutex> lock(first.mutex);
-    EXPECT_FALSE(first.complete);
-  }
-  loomc_task_t* pending = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(deferred.mutex);
-    EXPECT_NE(deferred.head, nullptr);
-    pending = deferred.head;
-    deferred.head = deferred.tail = nullptr;
-    deferred.released = true;
-  }
-  while (pending) {
-    auto* task = pending;
-    pending = task->next;
-    task->next = nullptr;
-    IREE_ASSERT_OK(
-        iree_status_from_loomc(loomc_task_sink_submit(deferred.target, task)));
-  }
-  {
-    std::unique_lock<std::mutex> lock(first.mutex);
-    first.condition.wait(lock, [&] { return first.complete; });
-  }
+  EXPECT_FALSE(IsComplete(&first));
+  ReleaseNatives(&deferred);
+  AwaitCompletion(&first);
   EXPECT_EQ(first.program, loom_runtime_jit_stage_program(first.stage));
   loom_runtime_jit_stage_free(first.stage);
   loom_runtime_jit_stage_free(second.stage);
@@ -926,6 +949,54 @@ TEST_P(JitReadinessTest, IndependentCompletionDoesNotWaitForEarlierProduct) {
   EXPECT_EQ(compilation_.commands, 2u);
   EXPECT_NE(loom_runtime_host_compiler_idle_deadline(host, 0),
             IREE_TIME_INFINITE_FUTURE);
+}
+
+// A rejected native leaves the catalog when it completes, so another command
+// shares it only while it is in flight. The report counts that compilation's
+// diagnostics once, as it counts its kernel once.
+TEST_P(JitReadinessTest, InFlightRejectedNativeReportsDiagnosticsOnce) {
+  const loomc_config_options_t config = {
+      nullptr, 0, {}, LOOMC_CONFIG_POLICY_FLAG_REQUIRE_RESOLVED};
+  Completion alone;
+  IREE_ASSERT_OK(loom_runtime_jit_compile_async(
+      jit_, loom_runtime_jit_task_sink(jit_), IREE_SV("out_of_bounds"), &config,
+      nullptr, Completed, &alone));
+  AwaitCompletion(&alone);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, alone.status);
+  loom_runtime_jit_stage_free(alone.stage);
+  ASSERT_EQ(compilation_.kernels, 1u);
+  const uint64_t errors =
+      compilation_.severities[LOOMC_DIAGNOSTIC_SEVERITY_ERROR];
+  const iree_host_size_t diagnostic_count = compilation_.diagnostic_count;
+  ASSERT_GT(errors, 0u);
+  ASSERT_LT(diagnostic_count, IREE_ARRAYSIZE(compilation_.diagnostics));
+  compilation_ = {};
+
+  // The second command plans while the first one's native task is queued, so
+  // it subscribes to that native instead of compiling its own.
+  DeferredNatives deferred{.target = loom_runtime_jit_task_sink(jit_)};
+  Completion first, second;
+  IREE_ASSERT_OK(loom_runtime_jit_compile_async(
+      jit_, DeferNatives(&deferred), IREE_SV("out_of_bounds"), &config, Layout,
+      Completed, &first));
+  AwaitLayout(&first);
+  IREE_ASSERT_OK(loom_runtime_jit_compile_async(
+      jit_, loom_runtime_jit_task_sink(jit_), IREE_SV("out_of_bounds_again"),
+      &config, Layout, Completed, &second));
+  AwaitLayout(&second);
+  EXPECT_FALSE(IsComplete(&second));
+  ReleaseNatives(&deferred);
+  AwaitCompletion(&first);
+  AwaitCompletion(&second);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, first.status);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, second.status);
+  loom_runtime_jit_stage_free(first.stage);
+  loom_runtime_jit_stage_free(second.stage);
+  EXPECT_EQ(compilation_.commands, 2u);
+  EXPECT_EQ(compilation_.kernels, 1u);
+  EXPECT_EQ(compilation_.reused_kernels, 1u);
+  EXPECT_EQ(compilation_.severities[LOOMC_DIAGNOSTIC_SEVERITY_ERROR], errors);
+  EXPECT_EQ(compilation_.diagnostic_count, diagnostic_count);
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedWorkers, JitReadinessTest, ::testing::Values(1));

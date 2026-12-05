@@ -1,0 +1,67 @@
+# Copyright 2026 The IREE Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+load("//build_tools/bazel:test_resources.bzl", "GPU_DEVICE_RESOURCE_GROUP")
+load("//loom/build_tools/bazel:build_defs.bzl", "loom_cc_library", "loom_cc_test", "loom_config_compatible_with")
+
+package(default_visibility = ["//visibility:private"])
+
+_METAL_TEST_TAGS = ["iree-run-requirement=runtime.resource.metal_device"]
+
+loom_cc_library(
+    name = "test_compiler",
+    testonly = True,
+    srcs = ["test_compiler.c"],
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/emit:metal_metallib",
+    ]),
+    deps = [
+        "//loom/binding/c/target/configured",
+        "//loom/binding/c/target/metal:iree_hal",
+        "//loom/src/loom/runtime/testing:compiler",
+    ],
+    alwayslink = True,
+)
+
+loom_cc_library(
+    name = "test_device",
+    testonly = True,
+    srcs = ["test_device.c"],
+    target_compatible_with = loom_config_compatible_with([
+        "//runtime/config/hal:driver_metal",
+    ]),
+    deps = [
+        "//loom/src/loom/runtime/testing:device",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/driver/metal/registration",
+    ],
+    alwayslink = True,
+)
+
+loom_cc_test(
+    name = "jit_test",
+    args = [
+        "--jit_sources=$(rootpath //loom/src/loom/runtime/program:testdata/jit/config.loom)",
+        "--invalid_sources=$(rootpath //loom/src/loom/runtime/program:testdata/compilation/invalid.loom)",
+    ],
+    data = [
+        "//loom/src/loom/runtime/program:testdata/compilation/invalid.loom",
+        "//loom/src/loom/runtime/program:testdata/jit/config.loom",
+        "//loom/src/loom/runtime/program:testdata/jit/stage.loom",
+    ],
+    resource_group = GPU_DEVICE_RESOURCE_GROUP,
+    tags = _METAL_TEST_TAGS,
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/execute:metal_metallib_hal",
+    ]),
+    deps = [
+        ":test_compiler",
+        ":test_device",
+        "//loom/src/loom/runtime/program:jit_tests",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)

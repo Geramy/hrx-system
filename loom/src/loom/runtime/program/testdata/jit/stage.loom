@@ -395,3 +395,25 @@ command.def public @partially_invalid_selected() launch(%output: view<8xi32>) {
   kernel.launch @invalid_class(%selector) : (index)
   command.return
 }
+
+// Both commands name the same rejected native input. A command that plans
+// while the other's native is in flight shares that one compilation.
+kernel.def @store_out_of_bounds() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%output: view<8xi32>) {
+  %value = scalar.constant 3 : i32
+  %index = index.constant 8 : index
+  view.store %value, %output[%index] : i32, view<8xi32>
+  kernel.return
+}
+
+command.def public @out_of_bounds() launch(%output: view<8xi32>) {
+  kernel.launch @store_out_of_bounds(%output) : (view<8xi32>)
+  command.return
+}
+
+command.def public @out_of_bounds_again() launch(%output: view<8xi32>) {
+  kernel.launch @store_out_of_bounds(%output) : (view<8xi32>)
+  command.return
+}

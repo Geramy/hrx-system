@@ -608,6 +608,10 @@ struct loom_runtime_jit_request_t {
   loom_runtime_jit_job_t* job;
   // Retained native result shared by equivalent requests.
   loom_runtime_jit_native_t* native;
+  // True when this request compiled |native| rather than reusing it. Only the
+  // producing request reports the native's diagnostics, so a shared product is
+  // counted once like its kernel.
+  bool produces_native;
   // Number of parent requirement bindings retained through native completion.
   iree_host_size_t binding_count;
   // Parent-local bindings independent of the serialized compilation input.
@@ -1083,10 +1087,12 @@ static void loom_runtime_jit_job_release(loom_runtime_jit_job_t* job) {
     if (node->native) {
       status =
           iree_status_join(status, iree_status_clone(node->native->status));
-      loom_runtime_compilation_diagnostics_merge(
-          loom_runtime_native_artifact_result(node->native->artifact)
-              ->diagnostics,
-          &job->report);
+      if (node->produces_native) {
+        loom_runtime_compilation_diagnostics_merge(
+            loom_runtime_native_artifact_result(node->native->artifact)
+                ->diagnostics,
+            &job->report);
+      }
     }
   }
   if (iree_status_is_ok(status) && !job->cache_hit) {
@@ -1368,6 +1374,7 @@ static loomc_status_t loom_runtime_jit_publish(void* user_data,
     status = loom_runtime_jit_plan_request(job->jit, job->sink, node, request,
                                            &created);
     if (iree_status_is_ok(status)) {
+      node->produces_native = created;
       if (created) {
         // The parent reference spans publication, including inline completion
         // or rejection. Other requests may immediately reuse this native slot.
@@ -1515,6 +1522,7 @@ static iree_status_t loom_runtime_jit_compile_dispatch(
   if (iree_status_is_ok(status)) {
     status = loom_runtime_jit_acquire_request(jit, job->sink, node, &key, 1,
                                               &created);
+    node->produces_native = created;
   }
   iree_string_builder_deinitialize(&key);
   loomc_source_release(source);
