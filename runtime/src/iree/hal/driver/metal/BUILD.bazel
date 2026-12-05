@@ -4,8 +4,8 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-# Metal HAL driver: MSL executables addressing shared-storage allocations by
-# GPU virtual address (metal:msl3.2+bda).
+# Metal HAL driver: precompiled metallib executables addressing shared-storage
+# allocations by GPU virtual address (metal:air2.8+bda).
 
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")

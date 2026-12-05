@@ -121,7 +121,7 @@ static iree_status_t iree_hal_metal_driver_dump_device_info(iree_hal_driver_t* b
           "- recommended-max-working-set-size: %" PRIu64 "\n"
           "- max-buffer-length: %" PRIu64 "\n"
           "- max-threadgroup-memory-length: %" PRIu64 "\n"
-          "- executable-target: metal:msl3.2+bda\n",
+          "- executable-target: metal:air2.8+bda\n",
           [device.name UTF8String], (uint64_t)device.registryID,
           device.hasUnifiedMemory ? "true" : "false", (uint64_t)device.recommendedMaxWorkingSetSize,
           (uint64_t)device.maxBufferLength, (uint64_t)device.maxThreadgroupMemoryLength);

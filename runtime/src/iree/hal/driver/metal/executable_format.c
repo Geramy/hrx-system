@@ -186,32 +186,6 @@ static iree_status_t iree_hal_metal_parse_header_line(
           "Metal executable header token '%.*s' must be '<key>=<value>'",
           (int)token.size, token.data);
     }
-    if (iree_string_view_equal(key, IREE_SV("language"))) {
-      if (iree_string_view_equal(value, IREE_SV("3.2"))) {
-        info->language_version = IREE_HAL_METAL_LANGUAGE_VERSION_3_2;
-      } else if (iree_string_view_equal(value, IREE_SV("4.0"))) {
-        info->language_version = IREE_HAL_METAL_LANGUAGE_VERSION_4_0;
-      } else {
-        return iree_make_status(
-            IREE_STATUS_INVALID_ARGUMENT,
-            "Metal executable language '%.*s' is not one of 3.2 or 4.0",
-            (int)value.size, value.data);
-      }
-    } else if (iree_string_view_equal(key, IREE_SV("math"))) {
-      if (iree_string_view_equal(value, IREE_SV("relaxed"))) {
-        info->math_mode = IREE_HAL_METAL_MATH_MODE_RELAXED;
-      } else if (iree_string_view_equal(value, IREE_SV("safe"))) {
-        info->math_mode = IREE_HAL_METAL_MATH_MODE_SAFE;
-      } else if (iree_string_view_equal(value, IREE_SV("fast"))) {
-        info->math_mode = IREE_HAL_METAL_MATH_MODE_FAST;
-      } else {
-        return iree_make_status(
-            IREE_STATUS_INVALID_ARGUMENT,
-            "Metal executable math mode '%.*s' is not one of safe, relaxed, "
-            "or fast",
-            (int)value.size, value.data);
-      }
-    }
     // Unknown keys are reserved for producers newer than this runtime.
   }
   return iree_ok_status();
@@ -799,41 +773,34 @@ iree_status_t iree_hal_metal_executable_info_parse(
     iree_hal_metal_executable_info_t* out_info) {
   IREE_ASSERT_ARGUMENT(out_info);
   memset(out_info, 0, sizeof(*out_info));
-  out_info->language_version = IREE_HAL_METAL_LANGUAGE_VERSION_3_2;
-  out_info->math_mode = IREE_HAL_METAL_MATH_MODE_RELAXED;
 
   iree_string_view_t source = iree_make_string_view(
       (const char*)executable_data.data, executable_data.data_length);
-  // A metallib executable carries the container after the metadata text and a
-  // NUL separator; the text then holds only metadata records.
+  // The metadata text ends at the first NUL; the container follows the run of
+  // NUL separators.
   const char* separator = memchr(source.data, 0, source.size);
-  if (separator) {
-    iree_host_size_t library_offset = (iree_host_size_t)(separator - source.data);
-    while (library_offset < source.size && source.data[library_offset] == 0) {
-      ++library_offset;
-    }
-    const iree_host_size_t library_length = source.size - library_offset;
-    if (library_length >= 4 &&
-        memcmp(source.data + library_offset, "MTLB", 4) == 0) {
-      out_info->library = iree_make_const_byte_span(
-          executable_data.data + library_offset, library_length);
-      source = iree_string_view_substr(
-          source, 0, (iree_host_size_t)(separator - source.data));
-    }
+  iree_host_size_t library_offset =
+      separator ? (iree_host_size_t)(separator - source.data) : source.size;
+  while (library_offset < source.size && source.data[library_offset] == 0) {
+    ++library_offset;
   }
-  while (source.size && source.data[source.size - 1] == 0) {
-    source = iree_string_view_remove_suffix(source, 1);
+  const iree_host_size_t library_length = source.size - library_offset;
+  if (library_length < 4 ||
+      memcmp(source.data + library_offset, "MTLB", 4) != 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "Metal executable has no metallib container; "
+                            "expected metadata text, a NUL separator and "
+                            "an MTLB library");
   }
+  out_info->library = iree_make_const_byte_span(
+      executable_data.data + library_offset, library_length);
+  source = iree_string_view_substr(source, 0,
+                                   (iree_host_size_t)(separator - source.data));
   if (iree_string_view_is_empty(source)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "Metal executable source is empty");
+                            "Metal executable metadata is empty");
   }
-  if (memchr(source.data, 0, source.size)) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "Metal executable source contains NUL bytes; "
-                            "expected UTF-8 MSL text");
-  }
-  out_info->source = source;
+  out_info->metadata = source;
 
   // Bound the export count by the number of metadata lines.
   iree_host_size_t line_count = 0;
@@ -861,7 +828,7 @@ iree_status_t iree_hal_metal_executable_info_parse(
                               "Metal executable declares no exports; expected "
                               "'// " IREE_HAL_METAL_BDA_PREFIX
                               "[<name>].workgroup_size=x,y,z' records "
-                              "before the first source line");
+                              "before the library");
   }
   if (iree_status_is_ok(status)) {
     status = iree_allocator_malloc_array(host_allocator, export_count,

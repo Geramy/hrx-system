@@ -37,25 +37,6 @@ typedef struct iree_hal_metal_workgroup_storage_pool_descriptor_t {
   uint32_t reserved;
 } iree_hal_metal_workgroup_storage_pool_descriptor_t;
 
-// Metal Shading Language version requested by the executable header.
-typedef enum iree_hal_metal_language_version_e {
-  // MSL 3.2 (default).
-  IREE_HAL_METAL_LANGUAGE_VERSION_3_2 = 0,
-  // MSL 4.0.
-  IREE_HAL_METAL_LANGUAGE_VERSION_4_0 = 1,
-} iree_hal_metal_language_version_t;
-
-// Floating-point math mode requested by the executable header.
-typedef enum iree_hal_metal_math_mode_e {
-  // Reassociation and contraction allowed; Inf/NaN semantics preserved
-  // (default).
-  IREE_HAL_METAL_MATH_MODE_RELAXED = 0,
-  // IEEE-conforming math.
-  IREE_HAL_METAL_MATH_MODE_SAFE = 1,
-  // Assumes no Inf/NaN.
-  IREE_HAL_METAL_MATH_MODE_FAST = 2,
-} iree_hal_metal_math_mode_t;
-
 // Per-binding requirements reflected from the binding.<ordinal> records.
 typedef struct iree_hal_metal_bda_binding_requirement_t {
   // Minimum device address alignment required by the shader.
@@ -78,7 +59,7 @@ static_assert(sizeof(iree_hal_metal_bda_parameter_t) == 4,
 
 // Dispatch metadata for one exported kernel function.
 typedef struct iree_hal_metal_export_metadata_t {
-  // Kernel function name borrowed from the executable source text.
+  // Kernel function name borrowed from the executable metadata text.
   iree_string_view_t name;
 
   // Threadgroup size used for every dispatch of the export.
@@ -130,23 +111,14 @@ typedef struct iree_hal_metal_export_metadata_t {
   iree_hal_metal_bda_parameter_t* parameters;
 } iree_hal_metal_export_metadata_t;
 
-// Parsed header and metadata of a Metal source executable.
+// Parsed metadata of a Metal metallib executable.
 typedef struct iree_hal_metal_executable_info_t {
-  // Requested language version.
-  iree_hal_metal_language_version_t language_version;
-
-  // Requested math mode.
-  iree_hal_metal_math_mode_t math_mode;
-
-  // Executable text with any trailing NUL bytes removed: MSL source for source
-  // executables, or only the metadata comment block for metallib executables.
-  // Borrowed from the executable data.
-  iree_string_view_t source;
-
-  // Precompiled metallib container, or empty for source executables. A
-  // metallib executable is the metadata comment block, one or more NUL bytes,
-  // and the container bytes beginning with the "MTLB" magic. Borrowed from the
+  // Metadata comment block preceding the library. Borrowed from the
   // executable data.
+  iree_string_view_t metadata;
+
+  // Precompiled metallib container beginning with the "MTLB" magic. Borrowed
+  // from the executable data.
   iree_const_byte_span_t library;
 
   // Number of exports in |exports|.
@@ -156,12 +128,14 @@ typedef struct iree_hal_metal_executable_info_t {
   iree_hal_metal_export_metadata_t* exports;
 } iree_hal_metal_executable_info_t;
 
-// Parses the metadata comment block of a Metal source executable.
+// Parses a Metal metallib executable.
 //
-// The executable is UTF-8 MSL text. Metadata lives in `//` comment lines that
-// precede the first non-comment, non-blank line. Recognized lines:
+// The executable is a UTF-8 metadata block, one or more NUL bytes, and a
+// metallib container beginning with the "MTLB" magic. Metadata lives in `//`
+// comment lines that precede the first non-comment, non-blank line of the
+// block. Recognized lines:
 //
-//   // loom.metal.v1 [language=3.2|4.0] [math=safe|relaxed|fast]
+//   // loom.metal.v1 [<key>=<value>...]
 //   // iree.metal.bda.v1[<name>].workgroup_size=<x>,<y>,<z>   (required)
 //   // iree.metal.bda.v1[<name>].subgroup_size=<invocations>
 //   // iree.metal.bda.v1[<name>].root=<byte_offset>,<byte_length>
@@ -175,8 +149,8 @@ typedef struct iree_hal_metal_executable_info_t {
 // The field grammar and validation rules are those of the Vulkan BDA records
 // (see iree/hal/driver/vulkan/spirv.h) under the Metal namespace. Exports are
 // the names appearing in `[name]` records; every export must declare a
-// workgroup size. Unknown `loom.metal.v1` keys are ignored; malformed values of
-// known keys fail.
+// workgroup size. `loom.metal.v1` keys are reserved and ignored, but each
+// token must be `<key>=<value>`.
 //
 // |executable_data| must remain live while |out_info| is used. On success the
 // caller releases |out_info| with iree_hal_metal_executable_info_deinitialize.

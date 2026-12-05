@@ -16,7 +16,7 @@ typedef struct iree_hal_metal_executable_t {
   iree_allocator_t host_allocator;
   // Retained library containing every export.
   id<MTLLibrary> library;
-  // Parsed metadata borrowing names from |source_storage|.
+  // Parsed metadata borrowing names from the trailing executable copy.
   iree_hal_metal_executable_info_t info;
   // Number of entries in |pipelines| (equal to info.export_count).
   iree_host_size_t pipeline_count;
@@ -24,7 +24,7 @@ typedef struct iree_hal_metal_executable_t {
   iree_hal_metal_pipeline_t* pipelines;
   // Retained; keeps workgroup storage pools resident until destruction.
   iree_hal_slab_provider_t* slab_provider;
-  // + trailing pipelines[] and source copy
+  // + trailing executable data copy
 } iree_hal_metal_executable_t;
 
 static const iree_hal_executable_vtable_t iree_hal_metal_executable_vtable;
@@ -62,60 +62,6 @@ static iree_status_t iree_hal_metal_executable_load_library(
   if (!library) {
     return iree_hal_metal_status_from_error(IREE_STATUS_INVALID_ARGUMENT,
                                             "Metal library loading failed", error);
-  }
-  *out_library = library;
-  return iree_ok_status();
-}
-
-static iree_status_t iree_hal_metal_executable_compile_library(
-    id<MTLDevice> device, const iree_hal_metal_executable_info_t* info,
-    id<MTLLibrary>* out_library) {
-  *out_library = nil;
-  if (info->library.data_length) {
-    return iree_hal_metal_executable_load_library(device, info, out_library);
-  }
-  NSString* source = [[[NSString alloc] initWithBytes:info->source.data
-                                               length:info->source.size
-                                             encoding:NSUTF8StringEncoding] autorelease];
-  if (!source) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "Metal executable source is not valid UTF-8");
-  }
-  MTLCompileOptions* options = [[MTLCompileOptions new] autorelease];
-  switch (info->language_version) {
-    case IREE_HAL_METAL_LANGUAGE_VERSION_3_2:
-      options.languageVersion = MTLLanguageVersion3_2;
-      break;
-    case IREE_HAL_METAL_LANGUAGE_VERSION_4_0:
-      if (@available(macOS 26.0, *)) {
-        options.languageVersion = MTLLanguageVersion4_0;
-      } else {
-        return iree_make_status(IREE_STATUS_UNAVAILABLE, "MSL 4.0 requires macOS 26 or later");
-      }
-      break;
-  }
-  if (@available(macOS 15.0, *)) {
-    switch (info->math_mode) {
-      case IREE_HAL_METAL_MATH_MODE_RELAXED:
-        options.mathMode = MTLMathModeRelaxed;
-        break;
-      case IREE_HAL_METAL_MATH_MODE_SAFE:
-        options.mathMode = MTLMathModeSafe;
-        break;
-      case IREE_HAL_METAL_MATH_MODE_FAST:
-        options.mathMode = MTLMathModeFast;
-        break;
-    }
-  } else {
-    return iree_make_status(IREE_STATUS_UNAVAILABLE, "Metal math mode selection requires macOS 15");
-  }
-  NSError* error = nil;
-  IREE_TRACE_ZONE_BEGIN_NAMED(z0, "newLibraryWithSource");
-  id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
-  IREE_TRACE_ZONE_END(z0);
-  if (!library) {
-    return iree_hal_metal_status_from_error(IREE_STATUS_INVALID_ARGUMENT,
-                                            "Metal source compilation failed", error);
   }
   *out_library = library;
   return iree_ok_status();
@@ -280,8 +226,8 @@ iree_status_t iree_hal_metal_executable_create(const iree_hal_metal_executable_d
     if (iree_status_is_ok(status)) {
       memset(executable->pipelines, 0,
              executable->info.export_count * sizeof(executable->pipelines[0]));
-      status = iree_hal_metal_executable_compile_library(device->device, &executable->info,
-                                                         &executable->library);
+      status = iree_hal_metal_executable_load_library(device->device, &executable->info,
+                                                      &executable->library);
     }
     for (iree_host_size_t i = 0; iree_status_is_ok(status) && i < executable->info.export_count;
          ++i) {

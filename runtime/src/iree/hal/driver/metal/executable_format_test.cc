@@ -54,8 +54,6 @@ TEST_F(MetalExecutableFormatTest, ParsesCopyFixture) {
             "// iree.metal.bda.v1[copy_i32].constant_length=0\n"
             "// iree.metal.bda.v1[copy_i32].bindings=2\n"
             "// iree.metal.bda.parameters.v1[copy_i32]=b0;b1\n"));
-  EXPECT_EQ(info_.language_version, IREE_HAL_METAL_LANGUAGE_VERSION_3_2);
-  EXPECT_EQ(info_.math_mode, IREE_HAL_METAL_MATH_MODE_RELAXED);
   ASSERT_EQ(info_.export_count, 1u);
   const iree_hal_metal_export_metadata_t& e = info_.exports[0];
   EXPECT_TRUE(iree_string_view_equal(e.name, IREE_SV("copy_i32")));
@@ -85,52 +83,50 @@ TEST_F(MetalExecutableFormatTest, IgnoresRecordsAfterFirstNonCommentLine) {
 
 TEST_F(MetalExecutableFormatTest, ParsesMetallibCarrier) {
   std::string data =
-      "// loom.metal.v1 language=4.0\n"
+      "// loom.metal.v1\n"
       "// iree.metal.bda.v1[k].workgroup_size=32,1,1\n"
       "// iree.metal.bda.v1[k].bindings=1\n";
   data.append(3, '\0');
   data += kLibrary;
   IREE_ASSERT_OK(ParseBytes(data));
-  EXPECT_EQ(info_.language_version, IREE_HAL_METAL_LANGUAGE_VERSION_4_0);
   ASSERT_EQ(info_.export_count, 1u);
   EXPECT_EQ(info_.exports[0].workgroup_size[0], 32u);
   ASSERT_EQ(info_.library.data_length, kLibrary.size());
   EXPECT_EQ(std::string(reinterpret_cast<const char*>(info_.library.data),
                         info_.library.data_length),
             kLibrary);
-  EXPECT_EQ(info_.source.data[info_.source.size - 1], '\n');
+  EXPECT_EQ(info_.metadata.data[info_.metadata.size - 1], '\n');
 }
 
-TEST_F(MetalExecutableFormatTest, SourceWithTrailingNulsHasNoLibrary) {
+// MSL source text without a metallib container is not an executable.
+TEST_F(MetalExecutableFormatTest, RejectsSourceWithoutLibrary) {
   std::string data =
       "// loom.metal.v1\n"
       "// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"
       "kernel void k() {}\n";
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, ParseBytes(data));
   data.append(4, '\0');
-  IREE_ASSERT_OK(ParseBytes(data));
-  EXPECT_EQ(info_.library.data_length, 0u);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, ParseBytes(data));
 }
 
-TEST_F(MetalExecutableFormatTest, HeaderOptions) {
+TEST_F(MetalExecutableFormatTest, RejectsEmptyMetadata) {
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Parse(""));
+}
+
+// Header keys are reserved and ignored, including the language= and math=
+// keys the metallib compiler writes.
+TEST_F(MetalExecutableFormatTest, IgnoresHeaderKeys) {
   IREE_ASSERT_OK(
       Parse("// loom.metal.v1 language=4.0 math=safe future=thing\n"
             "// iree.metal.bda.v1[k].workgroup_size=32,2,1\n"));
-  EXPECT_EQ(info_.language_version, IREE_HAL_METAL_LANGUAGE_VERSION_4_0);
-  EXPECT_EQ(info_.math_mode, IREE_HAL_METAL_MATH_MODE_SAFE);
+  ASSERT_EQ(info_.export_count, 1u);
   EXPECT_FALSE(info_.exports[0].binding_count_known);
 }
 
-TEST_F(MetalExecutableFormatTest, FastMath) {
-  IREE_ASSERT_OK(
-      Parse("// loom.metal.v1 math=fast\n"
-            "// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"));
-  EXPECT_EQ(info_.math_mode, IREE_HAL_METAL_MATH_MODE_FAST);
-}
-
-TEST_F(MetalExecutableFormatTest, RejectsBadHeaderValue) {
+TEST_F(MetalExecutableFormatTest, RejectsMalformedHeaderToken) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      Parse("// loom.metal.v1 language=5.0\n"
+      Parse("// loom.metal.v1 language\n"
             "// iree.metal.bda.v1[k].workgroup_size=1,1,1\n"));
 }
 
@@ -274,13 +270,6 @@ TEST(MetalWorkgroupStoragePoolLayoutTest, CoversResidentThreadgroups) {
   layout = iree_hal_metal_workgroup_storage_pool_layout(&metadata, 0);
   EXPECT_EQ(layout.slot_count, 1u);
   EXPECT_EQ(layout.byte_length, 36864ull + 4);
-}
-
-TEST_F(MetalExecutableFormatTest, AcceptsTrailingNul) {
-  std::string source = "// iree.metal.bda.v1[k].workgroup_size=1,1,1\n";
-  source.push_back('\0');
-  IREE_ASSERT_OK(Parse(source));
-  EXPECT_EQ(info_.source.size, source.size() - 1);
 }
 
 }  // namespace

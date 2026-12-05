@@ -84,21 +84,6 @@ iree_runtime_cc_test(
 )
 
 iree_runtime_cc_test(
-    name = "msl_dispatch_tests",
-    srcs = ["msl_dispatch_test.cc"],
-    deps = [
-        ":backends",
-        "//runtime/src/iree/hal",
-        "//runtime/src/iree/hal/driver/metal/testdata:metal_test_msl",
-        "//runtime/src/iree/base/tooling:flags",
-        "//runtime/src/iree/hal/cts/util:registry",
-        "//runtime/src/iree/hal/cts/util:test_base",
-        "//runtime/src/iree/hal/cts/util:test_main",
-        "//runtime/src/iree/testing:gtest",
-    ],
-)
-
-iree_runtime_cc_test(
     name = "core_driver_tests",
     deps = [
         ":backends",

@@ -18,12 +18,10 @@
 extern "C" {
 #endif  // __cplusplus
 
-// HAL executable target family and keys accepted by the Metal driver.
+// HAL executable target family and key accepted by the Metal driver:
+// precompiled AIR 2.8 metallibs addressing buffers by GPU virtual address.
 #define IREE_HAL_METAL_EXECUTABLE_TARGET_FAMILY "metal"
-// MSL source compiled by the driver at load time.
-#define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY "msl3.2+bda"
-// Precompiled AIR 2.8 metallib loaded without a source compiler.
-#define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY_METALLIB "air2.8+bda"
+#define IREE_HAL_METAL_EXECUTABLE_TARGET_KEY "air2.8+bda"
 
 // One compiled export.
 typedef struct iree_hal_metal_pipeline_t {
@@ -63,7 +61,7 @@ typedef struct iree_hal_metal_executable_device_t {
   uint32_t resident_thread_capacity;
 } iree_hal_metal_executable_device_t;
 
-// Compiles the MSL source in |params| and creates one pipeline per export.
+// Loads the metallib in |params| and creates one pipeline per export.
 iree_status_t iree_hal_metal_executable_create(
     const iree_hal_metal_executable_device_t* device,
     const iree_hal_queue_family_t* queue_family,
