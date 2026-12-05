@@ -100,6 +100,7 @@ enum {
   LOOM_METAL_AIR_FUNC_BR = 11,
   LOOM_METAL_AIR_FUNC_UNREACHABLE = 15,
   LOOM_METAL_AIR_FUNC_PHI = 16,
+  LOOM_METAL_AIR_FUNC_ALLOCA = 19,
   LOOM_METAL_AIR_FUNC_LOAD = 20,
   LOOM_METAL_AIR_FUNC_CMP2 = 28,
   LOOM_METAL_AIR_FUNC_VSELECT = 29,
@@ -108,6 +109,11 @@ enum {
   LOOM_METAL_AIR_FUNC_STORE = 44,
   LOOM_METAL_AIR_FUNC_UNOP = 56,
   LOOM_METAL_AIR_FUNC_FREEZE = 58,
+};
+
+// ALLOCA record flag bits beside the low five alignment bits.
+enum {
+  LOOM_METAL_AIR_ALLOCA_EXPLICIT_TYPE_BIT = 6,
 };
 
 // CALL record flag bits.
@@ -271,6 +277,7 @@ typedef enum loom_metal_air_opcode_e {
   LOOM_METAL_AIR_OP_GEP,
   LOOM_METAL_AIR_OP_LOAD,
   LOOM_METAL_AIR_OP_STORE,
+  LOOM_METAL_AIR_OP_ALLOCA,
   LOOM_METAL_AIR_OP_CALL,
   LOOM_METAL_AIR_OP_PHI,
   LOOM_METAL_AIR_OP_FREEZE,
@@ -285,6 +292,7 @@ typedef enum loom_metal_air_opcode_e {
 //   SELECT [cond, true, false]; EXTRACT_ELEMENT [vector, index];
 //   INSERT_ELEMENT [vector, element, index]; SHUFFLE_VECTOR [lhs, rhs, mask];
 //   GEP [pointer, indices...]; LOAD [pointer]; STORE [value, pointer];
+//   ALLOCA [element count];
 //   CALL [callee, args...]; BR [target]; COND_BR [cond, true, false];
 //   RET [] or [value]. PHI edges live in |phi_edges|.
 typedef struct loom_metal_air_instruction_record_t {
@@ -302,8 +310,8 @@ typedef struct loom_metal_air_instruction_record_t {
   // and the edge count.
   uint32_t operand_offset;
   uint32_t operand_count;
-  // LOAD/STORE alignment; GEP source element type; CALL attribute list and
-  // fast-math flags in |flags| with tail in |sub|; PHI last edge index + 1.
+  // LOAD/STORE/ALLOCA alignment; GEP source element type; CALL attribute list
+  // and fast-math flags in |flags| with tail in |sub|; PHI last edge index + 1.
   uint32_t aux;
 } loom_metal_air_instruction_record_t;
 
@@ -1676,6 +1684,30 @@ iree_status_t loom_metal_air_build_store(loom_metal_air_module_t* module,
       module, block, LOOM_METAL_AIR_OP_STORE, LOOM_METAL_AIR_NONE, operands, 2,
       &index, NULL));
   loom_metal_air_instruction_at(module, index)->aux = alignment;
+  return iree_ok_status();
+}
+
+iree_status_t loom_metal_air_build_alloca(loom_metal_air_module_t* module,
+                                          loom_metal_air_block_t entry_block,
+                                          loom_metal_air_type_t allocated_type,
+                                          uint32_t alignment,
+                                          loom_metal_air_value_t* out_value) {
+  loom_metal_air_type_t pointer_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      module, allocated_type, LOOM_METAL_AIR_ADDRESS_SPACE_PRIVATE,
+      &pointer_type));
+  loom_metal_air_type_t i32 = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_integer(module, 32, &i32));
+  loom_metal_air_value_t count = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(module, i32, 1, &count));
+  uint32_t index = 0;
+  IREE_RETURN_IF_ERROR(loom_metal_air_instruction_create(
+      module, entry_block, LOOM_METAL_AIR_OP_ALLOCA, pointer_type, &count, 1,
+      &index, out_value));
+  loom_metal_air_instruction_at(module, index)->aux = alignment;
+  loom_metal_air_instruction_link_after(
+      module, entry_block, index,
+      loom_metal_air_block_at(module, entry_block)->last_phi);
   return iree_ok_status();
 }
 
@@ -3059,6 +3091,22 @@ static iree_status_t loom_metal_air_emit_instruction(
       loom_metal_air_record_push(
           &s->record, loom_metal_air_encode_alignment(instruction->aux));
       loom_metal_air_record_push(&s->record, 0);  // volatile
+      break;
+    case LOOM_METAL_AIR_OP_ALLOCA:
+      // Allocated type, count type, absolute count id, alignment and flags.
+      code = LOOM_METAL_AIR_FUNC_ALLOCA;
+      loom_metal_air_record_push(
+          &s->record,
+          loom_metal_air_type_element(
+              module, loom_metal_air_value_type(module, instruction->result)) -
+              1);
+      loom_metal_air_record_push(
+          &s->record, loom_metal_air_value_type(module, operands[0]) - 1);
+      loom_metal_air_record_push(&s->record,
+                                 loom_metal_air_value_id(s, operands[0]));
+      loom_metal_air_record_push(
+          &s->record, loom_metal_air_encode_alignment(instruction->aux) |
+                          (1ull << LOOM_METAL_AIR_ALLOCA_EXPLICIT_TYPE_BIT));
       break;
     case LOOM_METAL_AIR_OP_CALL: {
       code = LOOM_METAL_AIR_FUNC_CALL;

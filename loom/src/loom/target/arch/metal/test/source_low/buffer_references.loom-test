@@ -1,0 +1,160 @@
+// RUN: emit source-low output=low
+
+// Null is the null pointer of the device address space. Testing for null and
+// comparing positions in one address space compare pointers.
+metal.target<apple9> @target
+
+kernel.def target(@target) @device_references() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %position = index.constant 4 : offset
+  %out = buffer.view %output[%origin] : buffer -> view<2xi32>
+  %flags = buffer.view %input[%origin] : buffer -> view<1xi32>
+  %flag = view.load %flags[0] : view<1xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %use = scalar.cmpi ne, %flag, %zero : i32
+  %empty = buffer.null : buffer
+  %selected = scf.select %use, %input, %empty : buffer
+  %missing = buffer.compare.null %selected : buffer
+  %same = buffer.compare.address eq, %selected[%position], %input[%position]
+  %missing_word = scalar.extui %missing : i1 to i32
+  %same_word = scalar.extui %same : i1 to i32
+  view.store %missing_word, %out[0] : i32, view<2xi32>
+  view.store %same_word, %out[1] : i32, view<2xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @device_references() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %origin = const 0 : reg<metal.value : offset>
+  %21 = ptr.offset.device %input, %origin
+  %flag = load.device %21 {alignment = 4} : reg<metal.value : i32>
+  %zero = const 0 : reg<metal.value : i32>
+  %use = icmp.ne %flag, %zero : reg<metal.value : i1>
+  %empty = null.device
+  %selected = select.device %use, %input, %empty
+  %missing = icmp.eq.device %selected, %empty : reg<metal.value : i1>
+  %29 = ptr.offset.device %selected, %origin
+  %same = icmp.eq.device %29, %21 : reg<metal.value : i1>
+  %missing_word = zext %missing : reg<metal.value : i32>
+  %same_word = zext %same : reg<metal.value : i32>
+  %35 = ptr.offset.device %output, %origin
+  store.device %35, %missing_word {alignment = 4}
+  %36 = const 4 : reg<metal.value : offset>
+  %37 = ptr.offset.device %output, %36
+  store.device %37, %same_word {alignment = 4}
+  return
+}
+
+// ====
+
+// Positions in distinct address spaces are equal only when both buffers are
+// null, so the comparison tests each buffer against its own null pointer.
+metal.target<apple9> @target
+
+kernel.def target(@target) @cross_space_positions() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 16 : offset
+  %local = buffer.alloca<private> align(16) %bytes : buffer
+  %different = buffer.compare.address ne, %local[%origin], %output[%origin]
+  %different_word = scalar.extui %different : i1 to i32
+  %out = buffer.view %output[%origin] : buffer -> view<1xi32>
+  view.store %different_word, %out[0] : i32, view<1xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @cross_space_positions() asm {
+  %output = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %8 = storage {byte_alignment = 16, byte_length = 16} : low.storage<private>
+  %local = storage_address %8 : low.storage<private> -> reg<metal.ptr.thread>
+  %11 = null.thread
+  %12 = icmp.ne.thread %local, %11 : reg<metal.value : i1>
+  %13 = null.device
+  %14 = icmp.ne.device %output, %13 : reg<metal.value : i1>
+  %different = or %12, %14 : reg<metal.value : i1>
+  %different_word = zext %different : reg<metal.value : i32>
+  %17 = const 0 : reg<metal.value : offset>
+  %18 = ptr.offset.device %output, %17
+  store.device %18, %different_word {alignment = 4}
+  return
+}
+
+// ====
+
+// Null has no address space of its own. Selected against private storage, or
+// carried through a loop beside it, it becomes the thread null pointer.
+metal.target<apple9> @target
+
+kernel.def target(@target) @private_nullable() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%control: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 4 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %controls = buffer.view %control[%origin] : buffer -> view<1xi32>
+  %word = view.load %controls[0] : view<1xi32> -> i32
+  %count0 = index.cast %word : i32 to index
+  %count = index.assume %count0 [range(%count0, 0, 7)] : index
+  %zero = scalar.constant 0 : i32
+  %use = scalar.cmpi ne, %word, %zero : i32
+  %storage = buffer.alloca<private> align(4) %bytes : buffer
+  %empty = buffer.null : buffer
+  %selected = scf.select %use, %storage, %empty : buffer
+  %rotated, %other = scf.for %i = [%c0 to %count step %c1](%current = %storage : buffer, %next = %empty : buffer) -> (buffer, buffer) {
+    scf.yield %next, %current : buffer, buffer
+  }
+  %selected_missing = buffer.compare.null %selected : buffer
+  %rotated_missing = buffer.compare.null %rotated : buffer
+  %selected_word = scalar.extui %selected_missing : i1 to i32
+  %rotated_word = scalar.extui %rotated_missing : i1 to i32
+  %out = buffer.view %output[%origin] : buffer -> view<2xi32>
+  view.store %selected_word, %out[0] : i32, view<2xi32>
+  view.store %rotated_word, %out[1] : i32, view<2xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @private_nullable() asm {
+  %control = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %37 = storage {byte_alignment = 4, byte_length = 4} : low.storage<private>
+  %c0 = const 0 : reg<metal.value : index>
+  %c1 = const 1 : reg<metal.value : index>
+  %42 = const 0 : reg<metal.value : offset>
+  %43 = ptr.offset.device %control, %42
+  %word = load.device %43 {alignment = 4} : reg<metal.value : i32>
+  %count = bitcast %word : reg<metal.value : index>
+  %zero = const 0 : reg<metal.value : i32>
+  %use = icmp.ne %word, %zero : reg<metal.value : i1>
+  %storage = storage_address %37 : low.storage<private> -> reg<metal.ptr.thread>
+  %50 = null.thread
+  %selected = select.thread %use, %storage, %50
+  low.br ^_bb1(%c0: reg<metal.value : index>, %storage: reg<metal.ptr.thread>, %50: reg<metal.ptr.thread>)
+^_bb1(%i: reg<metal.value : index>, %current: reg<metal.ptr.thread>, %next: reg<metal.ptr.thread>):
+  %53 = icmp.slt %i, %count : reg<metal.value : i1>
+  low.cond_br %53, ^_bb2, ^_bb3 : reg<metal.value : i1>
+^_bb2:
+  %54 = add %i, %c1 : reg<metal.value : index>
+  low.br ^_bb1(%54: reg<metal.value : index>, %next: reg<metal.ptr.thread>, %current: reg<metal.ptr.thread>)
+^_bb3:
+  %selected_missing = icmp.eq.thread %selected, %50 : reg<metal.value : i1>
+  %rotated_missing = icmp.eq.thread %current, %50 : reg<metal.value : i1>
+  %selected_word = zext %selected_missing : reg<metal.value : i32>
+  %rotated_word = zext %rotated_missing : reg<metal.value : i32>
+  %62 = ptr.offset.device %output, %42
+  store.device %62, %selected_word {alignment = 4}
+  %63 = const 4 : reg<metal.value : offset>
+  %64 = ptr.offset.device %output, %63
+  store.device %64, %rotated_word {alignment = 4}
+  return
+}

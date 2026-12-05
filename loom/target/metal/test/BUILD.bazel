@@ -96,3 +96,10 @@ loom_test(
     benchmark_smoke = False,
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
+
+loom_test(
+    name = "private_storage_tests",
+    srcs = ["private_storage.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)

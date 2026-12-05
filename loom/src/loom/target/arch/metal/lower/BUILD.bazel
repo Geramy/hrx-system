@@ -19,12 +19,14 @@ loom_cc_library(
     name = "lower",
     srcs = [
         "abi.c",
+        "control_operands.c",
         "global.c",
         "matrix.c",
         "registry.c",
     ],
     hdrs = [
         "abi.h",
+        "control_operands.h",
         "global.h",
         "lower.h",
         "matrix.h",
@@ -46,6 +48,7 @@ loom_cc_library(
         "//loom/src/loom/ops/index",
         "//loom/src/loom/ops/low",
         "//loom/src/loom/ops/vector",
+        "//loom/src/loom/target:registers",
         "//loom/src/loom/target:types",
         "//loom/src/loom/target/arch/metal/contracts",
         "//loom/src/loom/target/arch/metal/descriptors:descriptors_ids",

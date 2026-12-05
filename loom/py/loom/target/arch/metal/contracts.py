@@ -44,12 +44,14 @@ from loom.target.arch.metal.descriptors import (
     FLOAT_PREDICATES,
     INTEGER_PREDICATES,
     METAL_AIR_CORE_DESCRIPTOR_SET,
+    REG_DEVICE_POINTER,
 )
 from loom.target.contracts import (
     AttrProject,
     Buffer,
     ContractFragment,
     DescriptorEmitForm,
+    DescriptorResultType,
     DescriptorMatrixRule,
     DescriptorRule,
     EmitDescriptorOp,
@@ -132,6 +134,19 @@ _FLOAT8_VECTOR = _vector(_FLOAT8_ELEMENTS)
 _GLOBAL_READ_SPACES = ("unknown", "generic", "global", "descriptor", "constant")
 _GLOBAL_WRITE_SPACES = ("unknown", "generic", "global", "descriptor")
 _WORKGROUP_SPACES = ("workgroup",)
+_PRIVATE_SPACES = ("private",)
+
+# AIR pointer address spaces: kernel bindings are device pointers, workgroup
+# allocations threadgroup storage and private allocations thread allocas.
+_POINTER_SPACES = ("device", "threadgroup", "thread")
+# Allocation-rooted pointer spaces and the source memory spaces they hold.
+_ALLOCA_SPACES = {"threadgroup": _WORKGROUP_SPACES, "thread": _PRIVATE_SPACES}
+
+
+def _space_memory_spaces(space: str, *, write: bool) -> tuple[str, ...]:
+    if space == "device":
+        return _GLOBAL_WRITE_SPACES if write else _GLOBAL_READ_SPACES
+    return _ALLOCA_SPACES[space]
 
 _BYTE_WIDTH = {
     "i8": 1,
@@ -501,6 +516,28 @@ def _arithmetic_rules() -> tuple[DescriptorRule, ...]:
         (vector.vector_fmaf, _FLOAT_VECTOR),
     ):
         rules.append(_ternary(source_op, "metal.fma", pattern, ("lhs", "rhs", "addend")))
+    # Integer multiply-add wraps lanewise; LLVM has no fused integer form.
+    product = ValueRef.temporary("product")
+    rules.append(
+        DescriptorRule(
+            source_op=vector.vector_fmai,
+            descriptor=_descriptor("metal.mul"),
+            guards=_typed(("a", "b", "c", "result"), _INTEGER_VECTOR),
+            emit=(
+                _emit(
+                    "metal.mul",
+                    operands={"lhs": ValueRef.operand("a"), "rhs": ValueRef.operand("b")},
+                    results={"dst": product},
+                    result_types={"dst": ValueRef.result("result")},
+                ),
+                _emit(
+                    "metal.add",
+                    operands={"lhs": product, "rhs": ValueRef.operand("c")},
+                    results={"dst": ValueRef.result("result")},
+                ),
+            ),
+        )
+    )
     return tuple(rules)
 
 
@@ -658,9 +695,21 @@ def _index_cast_rules() -> tuple[DescriptorRule, ...]:
         ("index", "index", "bitcast"),
         ("offset", "offset", "bitcast"),
     ]
-    return tuple(
-        _cast(index.index_cast, f"metal.{operation}", source, result)
-        for source, result, operation in rows
+    # vector.index_cast applies the same conversion to every lane.
+    return (
+        *(
+            _cast(index.index_cast, f"metal.{operation}", source, result)
+            for source, result, operation in rows
+        ),
+        *(
+            _unary(
+                vector.vector_index_cast,
+                f"metal.{operation}",
+                _vector((source,)),
+                _vector((result,)),
+            )
+            for source, result, operation in rows
+        ),
     )
 
 
@@ -721,20 +770,27 @@ def _compare_rules() -> tuple[DescriptorRule, ...]:
                 operands=select_fields,
             )
         )
-    # Buffers are device pointers; LLVM selects between pointers directly.
-    rules.append(
-        _direct(
-            scf.scf_select,
-            "metal.select.device",
-            {
-                "condition": _I1,
-                "true_value": Buffer(),
-                "false_value": Buffer(),
-                "result": Buffer(),
-            },
-            operands=select_fields,
+    # Buffers are pointers in the address space of their storage; LLVM
+    # selects between pointers directly. Device is the unguarded fallback.
+    for space in reversed(_POINTER_SPACES):
+        if space != "device":
+            rules.extend(_null_select_rules(space, select_fields))
+        rules.append(
+            _direct(
+                scf.scf_select,
+                f"metal.select.{space}",
+                {
+                    "condition": _I1,
+                    "true_value": Buffer(),
+                    "false_value": Buffer(),
+                    "result": Buffer(),
+                },
+                operands=select_fields,
+                guards=()
+                if space == "device"
+                else (Guard.value_memory_space("result", _ALLOCA_SPACES[space]),),
+            )
         )
-    )
     for condition_type, value_type in (
         (_I1, _LOGIC_VECTOR),
         (_I1, _FLOAT_VECTOR),
@@ -1194,29 +1250,28 @@ def _source_memory(
     space: str,
     element_byte_count: int,
     lane_count: int,
+    alignment: int | None = None,
 ) -> SourceMemoryConstraint:
-    if space == "device":
-        spaces = (
-            _GLOBAL_READ_SPACES
-            if operation
-            in (SourceMemoryOperation.LOAD, SourceMemoryOperation.VIEW_CARRIER)
-            else _GLOBAL_WRITE_SPACES
-        )
-        root_kind = SourceMemoryRootKind.ANY
-    else:
-        spaces = _WORKGROUP_SPACES
-        root_kind = SourceMemoryRootKind.ALLOCA
+    spaces = _space_memory_spaces(
+        space,
+        write=operation
+        not in (SourceMemoryOperation.LOAD, SourceMemoryOperation.VIEW_CARRIER),
+    )
+    # Every root of a space is a pointer of that space's register class, so a
+    # selected or loop-carried allocation addresses like the allocation.
     is_carrier = operation is SourceMemoryOperation.VIEW_CARRIER
     return SourceMemoryConstraint(
         operation=operation,
-        root_kind=root_kind,
+        root_kind=SourceMemoryRootKind.ANY,
         memory_spaces=spaces,
         element_byte_count=element_byte_count,
         vector_lane_count=lane_count,
         vector_lane_byte_stride=element_byte_count,
         static_byte_offset_minimum=-(2**63) if is_carrier else 0,
         static_byte_offset_maximum=(2**63) - 1,
-        minimum_alignment=0 if is_carrier else element_byte_count,
+        minimum_alignment=0
+        if is_carrier
+        else (element_byte_count if alignment is None else alignment),
         dynamic_term_count=None,
         dynamic_index_source=SourceMemoryDynamicIndexSource.NONE,
     )
@@ -1228,14 +1283,13 @@ def _access_rule(
     space: str,
     element: str,
     lane_count: int,
+    alignment: int,
 ) -> DescriptorRule:
     byte_width = _BYTE_WIDTH[element]
     value_type = Scalar(element) if lane_count == 1 else Vector(element, lanes=lane_count)
     is_load = operation is SourceMemoryOperation.LOAD
     key = f"metal.{'load' if is_load else 'store'}.{space}"
-    spaces = _WORKGROUP_SPACES if space == "threadgroup" else (
-        _GLOBAL_READ_SPACES if is_load else _GLOBAL_WRITE_SPACES
-    )
+    spaces = _space_memory_spaces(space, write=not is_load)
     return DescriptorRule(
         source_op=source_op,
         descriptor=_descriptor(key),
@@ -1254,9 +1308,92 @@ def _access_rule(
                     "value": ValueRef.operand("value"),
                 },
                 results={"dst": ValueRef.result("result")} if is_load else {},
-                immediates={"alignment": byte_width},
-                source_memory=_source_memory(operation, space, byte_width, lane_count),
+                immediates={"alignment": alignment},
+                source_memory=_source_memory(
+                    operation, space, byte_width, lane_count, alignment
+                ),
                 source_memory_address_materializer=_address_materializer(space),
+            ),
+        ),
+    )
+
+
+def _access_rules(
+    source_op: Op,
+    operation: SourceMemoryOperation,
+    space: str,
+    element: str,
+    lane_count: int,
+) -> tuple[DescriptorRule, ...]:
+    # AIR loads and stores carry their proven alignment: an element-aligned
+    # access states the element width, and any other access states one byte,
+    # which the Apple compiler splits as the hardware requires.
+    byte_width = _BYTE_WIDTH[element]
+    return tuple(
+        _access_rule(source_op, operation, space, element, lane_count, alignment)
+        for alignment in dict.fromkeys((byte_width, 1))
+    )
+
+
+def _raw_byte_rules(space: str) -> tuple[DescriptorRule, ...]:
+    # buffer.load.i8.u and buffer.store.i8 move one byte through the i32
+    # carrier: zero-extended on load, truncated on store.
+    byte = ValueRef.temporary("byte")
+    load_spaces = _space_memory_spaces(space, write=False)
+    store_spaces = _space_memory_spaces(space, write=True)
+    return (
+        DescriptorRule(
+            source_op=buffer.buffer_load_i8_u,
+            descriptor=_descriptor(f"metal.load.{space}"),
+            guards=(
+                Guard.value_type("result", _I32),
+                Guard.value_memory_space("source", load_spaces),
+            ),
+            emit=(
+                _emit(
+                    f"metal.load.{space}",
+                    operands={"address": ValueRef.source_memory_address()},
+                    results={"dst": byte},
+                    result_types={"dst": Scalar("i8")},
+                    immediates={"alignment": 1},
+                    source_memory=_source_memory(
+                        SourceMemoryOperation.LOAD, space, 1, 1
+                    ),
+                    source_memory_address_materializer=_address_materializer(space),
+                ),
+                _emit(
+                    "metal.zext",
+                    operands={"input": byte},
+                    results={"dst": ValueRef.result("result")},
+                ),
+            ),
+        ),
+        DescriptorRule(
+            source_op=buffer.buffer_store_i8,
+            descriptor=_descriptor(f"metal.store.{space}"),
+            guards=(
+                Guard.value_type("value", _I32),
+                Guard.value_memory_space("target", store_spaces),
+            ),
+            emit=(
+                _emit(
+                    "metal.trunc",
+                    operands={"input": ValueRef.operand("value")},
+                    results={"dst": byte},
+                    result_types={"dst": Scalar("i8")},
+                ),
+                _emit(
+                    f"metal.store.{space}",
+                    operands={
+                        "address": ValueRef.source_memory_address(),
+                        "value": byte,
+                    },
+                    immediates={"alignment": 1},
+                    source_memory=_source_memory(
+                        SourceMemoryOperation.STORE, space, 1, 1
+                    ),
+                    source_memory_address_materializer=_address_materializer(space),
+                ),
             ),
         ),
     )
@@ -1356,20 +1493,25 @@ def _simdgroup_matrix_rules() -> tuple[DescriptorRule, ...]:
 
 def _memory_rules() -> tuple[DescriptorRule | ValueAliasRule, ...]:
     rules: list[DescriptorRule | ValueAliasRule] = []
-    for space in ("device", "threadgroup"):
+    for space in _POINTER_SPACES:
         for element in _MEMORY_ELEMENTS:
             for operation, source_op in (
                 (SourceMemoryOperation.LOAD, view.view_load),
                 (SourceMemoryOperation.STORE, view.view_store),
             ):
-                rules.append(_access_rule(source_op, operation, space, element, 1))
+                rules.extend(_access_rules(source_op, operation, space, element, 1))
             for lanes in _VECTOR_ACCESS_LANES:
                 for operation, source_op in (
                     (SourceMemoryOperation.LOAD, vector.vector_load),
                     (SourceMemoryOperation.STORE, vector.vector_store),
                 ):
-                    rules.append(_access_rule(source_op, operation, space, element, lanes))
+                    rules.extend(
+                        _access_rules(source_op, operation, space, element, lanes)
+                    )
+        rules.extend(_raw_byte_rules(space))
     rules.extend(_view_carrier_rules())
+    rules.extend(_null_rules())
+    rules.extend(_compare_address_rules())
     rules.append(
         ValueAliasRule(
             source_op=view.view_refine,
@@ -1384,7 +1526,8 @@ def _view_carrier_rules() -> tuple[DescriptorRule, ...]:
     # Structural projections disappear through storage-demand analysis; a view
     # crossing a control boundary instead carries its complete address.
     rules: list[DescriptorRule] = []
-    for space, spaces in (("device", _GLOBAL_READ_SPACES), ("threadgroup", _WORKGROUP_SPACES)):
+    for space in _POINTER_SPACES:
+        spaces = _space_memory_spaces(space, write=False)
         key = f"metal.ptr.offset.{space}"
         for source_op, result_field in ((buffer.buffer_view, "result"), (view.view_subview, "result")):
             rules.append(
@@ -1408,6 +1551,179 @@ def _view_carrier_rules() -> tuple[DescriptorRule, ...]:
                     ),
                 )
             )
+    return tuple(rules)
+
+
+def _null_select_rules(
+    space: str, select_fields: Mapping[str, str]
+) -> tuple[DescriptorRule, ...]:
+    # A null operand carries no address space of its own and lowers as a device
+    # null. A selection whose result lies in allocation storage admits no other
+    # device operand, so that operand is rematerialized as this space's null.
+    rules: list[DescriptorRule] = []
+    for null_fields in (("false_value",), ("true_value",), ("true_value", "false_value")):
+        null = ValueRef.temporary("null")
+        rules.append(
+            DescriptorRule(
+                source_op=scf.scf_select,
+                descriptor=_descriptor(f"metal.select.{space}"),
+                guards=(
+                    Guard.value_type("condition", _I1),
+                    *(
+                        Guard.value_type(field, Buffer())
+                        for field in ("true_value", "false_value", "result")
+                    ),
+                    Guard.value_memory_space("result", _ALLOCA_SPACES[space]),
+                    *(
+                        Guard.low_value_register_class(field, REG_DEVICE_POINTER)
+                        for field in null_fields
+                    ),
+                ),
+                emit=(
+                    _emit(
+                        f"metal.null.{space}",
+                        results={"dst": null},
+                        result_types={"dst": DescriptorResultType()},
+                    ),
+                    _emit(
+                        f"metal.select.{space}",
+                        operands={
+                            descriptor_field: null
+                            if source_field in null_fields
+                            else ValueRef.operand(source_field)
+                            for descriptor_field, source_field in select_fields.items()
+                        },
+                        results={"dst": ValueRef.result("result")},
+                    ),
+                ),
+            )
+        )
+    return tuple(rules)
+
+
+def _space_guard(field: str, space: str) -> tuple[Guard, ...]:
+    # Device pointers are the unguarded fallback for buffers whose facts name
+    # no allocation space, so device rules follow the allocation-space rules.
+    if space == "device":
+        return ()
+    return (Guard.value_memory_space(field, _ALLOCA_SPACES[space]),)
+
+
+def _null_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = []
+    for space in reversed(_POINTER_SPACES):
+        rules.append(
+            DescriptorRule(
+                source_op=buffer.buffer_null,
+                descriptor=_descriptor(f"metal.null.{space}"),
+                guards=_space_guard("result", space),
+                emit=(
+                    _emit(
+                        f"metal.null.{space}",
+                        results={"dst": ValueRef.result("result")},
+                    ),
+                ),
+            )
+        )
+    for space in reversed(_POINTER_SPACES):
+        null = ValueRef.temporary("null")
+        rules.append(
+            DescriptorRule(
+                source_op=buffer.buffer_compare_null,
+                descriptor=_descriptor(f"metal.icmp.eq.{space}"),
+                guards=_space_guard("buffer", space),
+                emit=(
+                    _emit(
+                        f"metal.null.{space}",
+                        results={"dst": null},
+                        result_types={"dst": DescriptorResultType()},
+                    ),
+                    _emit(
+                        f"metal.icmp.eq.{space}",
+                        operands={"lhs": ValueRef.operand("buffer"), "rhs": null},
+                        results={"dst": ValueRef.result("result")},
+                    ),
+                ),
+            )
+        )
+    return tuple(rules)
+
+
+def _compare_address_rules() -> tuple[DescriptorRule, ...]:
+    # Positions in one address space compare as pointers. Distinct address
+    # spaces share only null, which permits only position zero, so positions
+    # in two spaces are equal exactly when both buffers are null.
+    rules: list[DescriptorRule] = []
+    for lhs_space in reversed(_POINTER_SPACES):
+        for rhs_space in reversed(_POINTER_SPACES):
+            for predicate in ("eq", "ne"):
+                guards = (
+                    Guard.enum_attr_equals("predicate", predicate),
+                    *_space_guard("lhs", lhs_space),
+                    *_space_guard("rhs", rhs_space),
+                )
+                if lhs_space == rhs_space:
+                    emits = [
+                        _emit(
+                            f"metal.ptr.offset.{lhs_space}",
+                            operands={
+                                "base": ValueRef.operand(side),
+                                "byte_offset": ValueRef.operand(f"{side}_offset"),
+                            },
+                            results={"dst": ValueRef.temporary(f"{side}_address")},
+                            result_types={"dst": DescriptorResultType()},
+                        )
+                        for side in ("lhs", "rhs")
+                    ]
+                    emits.append(
+                        _emit(
+                            f"metal.icmp.{predicate}.{lhs_space}",
+                            operands={
+                                "lhs": ValueRef.temporary("lhs_address"),
+                                "rhs": ValueRef.temporary("rhs_address"),
+                            },
+                            results={"dst": ValueRef.result("result")},
+                        )
+                    )
+                else:
+                    emits = []
+                    for side, space in (("lhs", lhs_space), ("rhs", rhs_space)):
+                        emits.extend(
+                            (
+                                _emit(
+                                    f"metal.null.{space}",
+                                    results={"dst": ValueRef.temporary(f"{side}_null")},
+                                    result_types={"dst": DescriptorResultType()},
+                                ),
+                                _emit(
+                                    f"metal.icmp.{predicate}.{space}",
+                                    operands={
+                                        "lhs": ValueRef.operand(side),
+                                        "rhs": ValueRef.temporary(f"{side}_null"),
+                                    },
+                                    results={"dst": ValueRef.temporary(f"{side}_test")},
+                                    result_types={"dst": _I1},
+                                ),
+                            )
+                        )
+                    emits.append(
+                        _emit(
+                            "metal.and" if predicate == "eq" else "metal.or",
+                            operands={
+                                "lhs": ValueRef.temporary("lhs_test"),
+                                "rhs": ValueRef.temporary("rhs_test"),
+                            },
+                            results={"dst": ValueRef.result("result")},
+                        )
+                    )
+                rules.append(
+                    DescriptorRule(
+                        source_op=buffer.buffer_compare_address,
+                        descriptor=_descriptor(f"metal.icmp.{predicate}.{lhs_space}"),
+                        guards=guards,
+                        emit=tuple(emits),
+                    )
+                )
     return tuple(rules)
 
 

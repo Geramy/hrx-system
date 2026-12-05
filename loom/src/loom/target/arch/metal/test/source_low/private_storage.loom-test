@@ -1,0 +1,187 @@
+// RUN: emit source-low output=low
+
+// A private allocation reserves per-thread storage whose address is a thread
+// pointer; views of it load and store through the thread address space with
+// their element alignment.
+metal.target<apple9> @target
+
+kernel.def target(@target) @private_dynamic_slots() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 64 : offset
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<64xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<64xf32>
+  %storage = buffer.alloca<private> align(4) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xf32>
+  %slot = index.rem %lane, %c16 : index
+  %value = view.load %in[%lane] : view<64xf32> -> f32
+  view.store %value, %cells[%slot] : f32, view<16xf32>
+  %mirror = index.sub %c15, %slot : index
+  %loaded = view.load %cells[%mirror] : view<16xf32> -> f32
+  view.store %loaded, %out[%lane] : f32, view<64xf32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(64, 1, 1) workgroup_count(1, 1, 1) @private_dynamic_slots() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %20 = storage {byte_alignment = 4, byte_length = 64} : low.storage<private>
+  %c15 = const 15 : reg<metal.value : index>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %storage = storage_address %20 : low.storage<private> -> reg<metal.ptr.thread>
+  %slot = and %lane, %c15 : reg<metal.value : index>
+  %27 = sext %lane
+  %28 = const 2 : reg<metal.value : offset>
+  %29 = shl %27, %28
+  %30 = ptr.offset.device %input, %29
+  %value = load.device %30 {alignment = 4} : reg<metal.value : f32>
+  %32 = sext %slot
+  %34 = shl %32, %28
+  %35 = ptr.offset.thread %storage, %34
+  store.thread %35, %value {alignment = 4}
+  %mirror = sub %c15, %slot : reg<metal.value : index>
+  %37 = sext %mirror
+  %39 = shl %37, %28
+  %40 = ptr.offset.thread %storage, %39
+  %loaded = load.thread %40 {alignment = 4} : reg<metal.value : f32>
+  %45 = ptr.offset.device %output, %29
+  store.device %45, %loaded {alignment = 4}
+  return
+}
+
+// ====
+
+// Raw byte access zero-extends a loaded byte into the i32 carrier and
+// truncates the carrier to the stored byte, in any address space.
+metal.target<apple9> @target
+
+kernel.def target(@target) @private_bytes() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %position = index.constant 3 : offset
+  %bytes = index.constant 8 : offset
+  %storage = buffer.alloca<private> align(1) %bytes : buffer
+  %byte = buffer.load.i8.u %input[%position]
+  buffer.store.i8 %byte, %storage[%position]
+  %stored = buffer.load.i8.u %storage[%position]
+  buffer.store.i8 %stored, %output[%origin]
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @private_bytes() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %9 = storage {byte_alignment = 1, byte_length = 8} : low.storage<private>
+  %storage = storage_address %9 : low.storage<private> -> reg<metal.ptr.thread>
+  %13 = const 3 : reg<metal.value : offset>
+  %14 = ptr.offset.device %input, %13
+  %15 = load.device %14 : reg<metal.value : i8>
+  %byte = zext %15 : reg<metal.value : i32>
+  %17 = trunc %byte : reg<metal.value : i8>
+  %19 = ptr.offset.thread %storage, %13
+  store.thread %19, %17
+  %22 = load.thread %19 : reg<metal.value : i8>
+  %stored = zext %22 : reg<metal.value : i32>
+  %24 = trunc %stored : reg<metal.value : i8>
+  %25 = const 0 : reg<metal.value : offset>
+  %26 = ptr.offset.device %output, %25
+  store.device %26, %24
+  return
+}
+
+// ====
+
+// An access whose view proves only byte alignment carries no element
+// alignment, while an access to an aligned view keeps it.
+metal.target<apple9> @target
+
+kernel.def target(@target) @unaligned_halves() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %shifted = index.constant 1 : offset
+  %in = buffer.view %input[%shifted] : buffer -> view<2xf16, align(1)>
+  %out = buffer.view %output[%origin] : buffer -> view<2xf16>
+  %value = view.load %in[1] : view<2xf16, align(1)> -> f16
+  view.store %value, %out[0] : f16, view<2xf16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @unaligned_halves() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %10 = const 3 : reg<metal.value : offset>
+  %11 = ptr.offset.device %input, %10
+  %value = load.device %11 : reg<metal.value : f16>
+  %13 = const 0 : reg<metal.value : offset>
+  %14 = ptr.offset.device %output, %13
+  store.device %14, %value {alignment = 2}
+  return
+}
+
+// ====
+
+// A private buffer selected between two allocations stays a thread pointer
+// and addresses like either allocation.
+metal.target<apple9> @target
+
+kernel.def target(@target) @selected_private() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %in = buffer.view %input[%origin] : buffer -> view<2xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1xi32>
+  %first = buffer.alloca<private> align(4) %bytes : buffer
+  %second = buffer.alloca<private> align(4) %bytes : buffer
+  %value = view.load %in[0] : view<2xi32> -> i32
+  %choice = view.load %in[1] : view<2xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %use_first = scalar.cmpi ne, %choice, %zero : i32
+  %selected = scf.select %use_first, %first, %second : buffer
+  %cells = buffer.view %selected[%origin] : buffer -> view<2xi32>
+  view.store<volatile> %value, %cells[1] : i32, view<2xi32>
+  %loaded = view.load<volatile> %cells[1] : view<2xi32> -> i32
+  view.store %loaded, %out[0] : i32, view<1xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @selected_private() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %16 = storage {byte_alignment = 4, byte_length = 16} : low.storage<private>
+  %19 = storage_view %16 {byte_length = 8} : low.storage<private> -> low.storage<private>
+  %first = storage_address %19 : low.storage<private> -> reg<metal.ptr.thread>
+  %21 = storage_view %16 {byte_length = 8, offset = 8} : low.storage<private> -> low.storage<private>
+  %second = storage_address %21 : low.storage<private> -> reg<metal.ptr.thread>
+  %23 = const 0 : reg<metal.value : offset>
+  %24 = ptr.offset.device %input, %23
+  %value = load.device %24 {alignment = 4} : reg<metal.value : i32>
+  %26 = const 4 : reg<metal.value : offset>
+  %27 = ptr.offset.device %input, %26
+  %choice = load.device %27 {alignment = 4} : reg<metal.value : i32>
+  %zero = const 0 : reg<metal.value : i32>
+  %use_first = icmp.ne %choice, %zero : reg<metal.value : i1>
+  %selected = select.thread %use_first, %first, %second
+  %33 = ptr.offset.thread %selected, %26
+  store.thread<volatile> %33, %value {alignment = 4}
+  %loaded = load.thread<volatile> %33 {alignment = 4} : reg<metal.value : i32>
+  %38 = ptr.offset.device %output, %23
+  store.device %38, %loaded {alignment = 4}
+  return
+}

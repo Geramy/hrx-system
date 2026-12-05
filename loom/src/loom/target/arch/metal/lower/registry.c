@@ -10,6 +10,7 @@
 #include "loom/target/arch/metal/contracts/air_core_lower_rules.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/lower/abi.h"
+#include "loom/target/arch/metal/lower/control_operands.h"
 #include "loom/target/arch/metal/lower/global.h"
 #include "loom/target/arch/metal/lower/lower.h"
 #include "loom/target/arch/metal/lower/matrix.h"
@@ -140,7 +141,8 @@ static const loom_target_vector_packet_policy_t kMetalVectorPacketPolicy = {
 };
 
 // Workgroup allocations become threadgroup storage reservations; the shared
-// Low verifier enforces the profile's threadgroup memory limit.
+// Low verifier enforces the profile's threadgroup memory limit. Private
+// allocations become per-thread storage reservations, spelled as allocas.
 static const loom_low_lower_function_storage_mapping_t kMetalFunctionStorage[] =
     {
         {LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP, LOOM_STORAGE_SPACE_WORKGROUP,
@@ -148,10 +150,16 @@ static const loom_low_lower_function_storage_mapping_t kMetalFunctionStorage[] =
         {LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP, LOOM_STORAGE_SPACE_WORKGROUP,
          METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP,
          LOOM_LOW_LOWER_FUNCTION_STORAGE_SOURCE_SCALAR_VIEW},
+        {LOOM_VALUE_FACT_MEMORY_SPACE_PRIVATE, LOOM_STORAGE_SPACE_PRIVATE,
+         METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD},
+        {LOOM_VALUE_FACT_MEMORY_SPACE_PRIVATE, LOOM_STORAGE_SPACE_PRIVATE,
+         METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD,
+         LOOM_LOW_LOWER_FUNCTION_STORAGE_SOURCE_SCALAR_VIEW},
 };
 
-// Buffers and views rooted in workgroup storage are threadgroup pointers;
-// every other buffer or view is a device pointer (see loom_metal_map_type).
+// Buffers and views rooted in workgroup storage are threadgroup pointers and
+// those rooted in private storage are thread pointers; every other buffer or
+// view is a device pointer (see loom_metal_map_type).
 static iree_status_t loom_metal_map_value(void* user_data,
                                           loom_low_lower_context_t* context,
                                           const loom_op_t* source_op,
@@ -184,6 +192,10 @@ static iree_status_t loom_metal_map_value(void* user_data,
       return loom_low_lower_make_register_type(
           context, METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP, 1,
           out_low_type);
+    }
+    if (memory_space == LOOM_VALUE_FACT_MEMORY_SPACE_PRIVATE) {
+      return loom_low_lower_make_register_type(
+          context, METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD, 1, out_low_type);
     }
   }
   return loom_metal_map_type(user_data, context, source_op, source_type,
@@ -220,6 +232,8 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
             .fn = loom_metal_source_vector_carrier_supported,
             .user_data = NULL,
         },
+    .control_operand = {.prepare = loom_metal_prepare_control_operand,
+                        .emit = loom_metal_emit_control_operand},
     .select_op = {.fn = loom_metal_select_op, .user_data = NULL},
     .emit_op = {.fn = loom_metal_emit_op, .user_data = NULL},
     .descriptor_matrix =

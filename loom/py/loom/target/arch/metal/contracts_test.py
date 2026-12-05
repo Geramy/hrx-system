@@ -102,7 +102,7 @@ def test_index_scale_sign_extends_before_the_offset_multiply():
     assert _emitted_keys(rule) == ["metal.sext", "metal.mul"]
 
 
-def test_global_and_workgroup_accesses_address_from_distinct_roots():
+def test_device_threadgroup_and_thread_accesses_address_from_their_roots():
     seen = set()
     for source_op in (view.view_load, view.view_store):
         for rule in _rules(source_op):
@@ -110,25 +110,57 @@ def test_global_and_workgroup_accesses_address_from_distinct_roots():
             memory = emit.source_memory
             materializer = emit.source_memory_address_materializer
             space = emit.descriptor.key.rsplit(".", 1)[1]
-            # Byte coordinates are root-relative in both spaces, so a view at
-            # a nonzero offset into threadgroup storage is not offset twice.
+            # Byte coordinates are root-relative in every space, so a view at
+            # a nonzero offset into an allocation is not offset twice.
             assert materializer.base is SourceMemoryAddressBase.ROOT
+            # Every root of a space is a pointer of that space, including a
+            # selected or loop-carried allocation.
+            assert memory.root_kind is SourceMemoryRootKind.ANY
             if space == "device":
-                assert memory.root_kind is SourceMemoryRootKind.ANY
                 assert "global" in memory.memory_spaces
-            else:
-                assert space == "threadgroup"
-                assert memory.root_kind is SourceMemoryRootKind.ALLOCA
+            elif space == "threadgroup":
                 assert memory.memory_spaces == ("workgroup",)
+            else:
+                assert space == "thread"
+                assert memory.memory_spaces == ("private",)
             assert materializer.address.key == f"metal.ptr.offset.{space}"
-            assert emit.immediates["alignment"] == memory.element_byte_count
+            # An access states the alignment its rule requires: the element
+            # width, or one byte for an access proven only byte-aligned.
+            alignment = emit.immediates["alignment"]
+            assert alignment in (memory.element_byte_count, 1)
+            assert memory.minimum_alignment == alignment
             seen.add((source_op.name, space, memory.operation))
     assert seen == {
-        ("view.load", "device", SourceMemoryOperation.LOAD),
-        ("view.load", "threadgroup", SourceMemoryOperation.LOAD),
-        ("view.store", "device", SourceMemoryOperation.STORE),
-        ("view.store", "threadgroup", SourceMemoryOperation.STORE),
+        (source_op, space, operation)
+        for source_op, operation in (
+            ("view.load", SourceMemoryOperation.LOAD),
+            ("view.store", SourceMemoryOperation.STORE),
+        )
+        for space in ("device", "threadgroup", "thread")
     }
+
+
+def test_unaligned_accesses_follow_their_element_aligned_rule():
+    for source_op in (view.view_load, view.view_store):
+        rules = _rules(source_op)
+        aligned = [
+            index
+            for index, rule in enumerate(rules)
+            if rule.emit[0].immediates["alignment"] > 1
+        ]
+        for index in aligned:
+            memory = rules[index].emit[0].source_memory
+            # The byte-aligned fallback for the same access comes later, so an
+            # element-aligned access never selects it.
+            assert any(
+                later.emit[0].source_memory.minimum_alignment == 1
+                and later.emit[0].source_memory.element_byte_count
+                == memory.element_byte_count
+                and later.emit[0].source_memory.vector_lane_count
+                == memory.vector_lane_count
+                and later.emit[0].descriptor.key == rules[index].emit[0].descriptor.key
+                for later in rules[index + 1 :]
+            )
 
 
 def test_builtins_cover_every_dimension():

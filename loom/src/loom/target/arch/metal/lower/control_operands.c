@@ -1,0 +1,93 @@
+// Copyright 2026 The IREE Authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "loom/target/arch/metal/lower/control_operands.h"
+
+#include "loom/codegen/low/builder.h"
+#include "loom/ir/module.h"
+#include "loom/ops/low/ops.h"
+#include "loom/target/arch/metal/descriptors/descriptors.h"
+#include "loom/target/registers.h"
+
+// Returns the null-pointer descriptor of the address space |type| addresses,
+// or UINT16_MAX when |type| is not a pointer register.
+static uint16_t loom_metal_null_descriptor_ref(loom_type_t type) {
+  if (!loom_low_type_is_register(type)) {
+    return UINT16_MAX;
+  }
+  switch (loom_low_register_type_class_id(type)) {
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_DEVICE:
+      return METAL_AIR_CORE_DESCRIPTOR_REF_NULL_DEVICE;
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP:
+      return METAL_AIR_CORE_DESCRIPTOR_REF_NULL_THREADGROUP;
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD:
+      return METAL_AIR_CORE_DESCRIPTOR_REF_NULL_THREAD;
+    default:
+      return UINT16_MAX;
+  }
+}
+
+static bool loom_metal_buffer_is_null(loom_low_lower_context_t* context,
+                                      loom_value_id_t source_value) {
+  const loom_value_fact_table_t* facts =
+      loom_low_lower_context_fact_table(context);
+  loom_value_fact_buffer_reference_t reference = {0};
+  return facts != NULL &&
+         loom_value_facts_query_buffer_reference(
+             &facts->context, loom_value_fact_table_lookup(facts, source_value),
+             &reference) &&
+         reference.nullability == LOOM_VALUE_FACT_REFERENCE_NULLABILITY_NULL;
+}
+
+iree_status_t loom_metal_prepare_control_operand(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_terminator, loom_value_id_t source_value,
+    loom_type_t actual_type, loom_type_t required_type, const void** out_plan) {
+  (void)user_data;
+  (void)actual_type;
+  *out_plan = NULL;
+  const loom_type_t source_type = loom_module_value_type(
+      loom_low_lower_context_module(context), source_value);
+  if (loom_type_is_buffer(source_type) &&
+      loom_metal_null_descriptor_ref(required_type) != UINT16_MAX &&
+      loom_metal_buffer_is_null(context, source_value)) {
+    // Null is rematerialized in the receiver's address space, not moved.
+    static const uint8_t kNullBufferRecipe = 0;
+    *out_plan = &kNullBufferRecipe;
+    return iree_ok_status();
+  }
+  return loom_low_lower_emit_source_type_unsupported(
+      context, source_terminator, IREE_SV("operand"), source_type);
+}
+
+iree_status_t loom_metal_emit_control_operand(
+    void* user_data, loom_low_lower_context_t* context,
+    const loom_op_t* source_terminator, loom_value_id_t source_value_id,
+    loom_value_id_t low_value_id, loom_type_t required_low_type,
+    const void* plan, loom_value_id_t* out_low_value_id) {
+  (void)user_data;
+  (void)source_value_id;
+  *out_low_value_id = low_value_id;
+  const uint16_t descriptor_ref =
+      loom_metal_null_descriptor_ref(required_low_type);
+  if (plan == NULL || descriptor_ref == UINT16_MAX) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "Metal control operand conversion was not "
+                            "prepared");
+  }
+  const loom_low_descriptor_set_t* descriptor_set =
+      loom_low_lower_context_descriptor_set(context);
+  loom_op_t* null_op = NULL;
+  IREE_RETURN_IF_ERROR(loom_low_build_resolved_descriptor_op(
+      loom_low_lower_context_builder(context), descriptor_set,
+      loom_low_descriptor_set_descriptor_at(descriptor_set, descriptor_ref),
+      /*access_flags=*/0, /*operands=*/NULL, /*operand_count=*/0,
+      loom_named_attr_slice_empty(), &required_low_type, /*result_count=*/1,
+      /*tied_results=*/NULL, /*tied_result_count=*/0,
+      source_terminator->location, &null_op));
+  *out_low_value_id = loom_value_slice_get(loom_low_op_results(null_op), 0);
+  return iree_ok_status();
+}

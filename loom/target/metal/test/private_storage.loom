@@ -1,0 +1,572 @@
+// Function-private arrays lower to AIR allocas in the thread address space.
+// Each of 64 work-items scatters its 16-element input row into a private
+// array at slot (7 * i + item) mod 16, then gathers the array at runtime
+// indices. Work-items scatter through different permutations, so storage
+// shared between work-items or a mis-sized element would mix rows.
+
+kernel.def @private_i8() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 16 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi8>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi8>
+  %storage = buffer.alloca<private> align(1) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xi8>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xi8> -> i8
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : i8, view<16xi8>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xi8> -> i8
+    view.store %value, %out[%at] : i8, view<1024xi8>
+  }
+  kernel.return
+}
+
+func.def @private_i8_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi8>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi8>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xi8> -> i8
+      view.store %value, %out[%at] : i8, view<1024xi8>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_i8_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-128 to 127) : tensor<1024xi8>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0) : tensor<1024xi8>
+    check.compare<@private_i8, @private_i8_oracle>(%input, %indices, %output) : (tensor<1024xi8>, tensor<1024xi32>, tensor<1024xi8>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xi8>
+    }
+  }
+  check.return
+}
+
+kernel.def @private_i16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 32 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi16>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi16>
+  %storage = buffer.alloca<private> align(2) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xi16>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xi16> -> i16
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : i16, view<16xi16>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xi16> -> i16
+    view.store %value, %out[%at] : i16, view<1024xi16>
+  }
+  kernel.return
+}
+
+func.def @private_i16_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi16>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi16>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xi16> -> i16
+      view.store %value, %out[%at] : i16, view<1024xi16>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_i16_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-32768 to 32767) : tensor<1024xi16>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0) : tensor<1024xi16>
+    check.compare<@private_i16, @private_i16_oracle>(%input, %indices, %output) : (tensor<1024xi16>, tensor<1024xi32>, tensor<1024xi16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xi16>
+    }
+  }
+  check.return
+}
+
+kernel.def @private_i32() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 64 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi32>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi32>
+  %storage = buffer.alloca<private> align(4) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xi32>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xi32> -> i32
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : i32, view<16xi32>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xi32> -> i32
+    view.store %value, %out[%at] : i32, view<1024xi32>
+  }
+  kernel.return
+}
+
+func.def @private_i32_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi32>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi32>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xi32> -> i32
+      view.store %value, %out[%at] : i32, view<1024xi32>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_i32_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-2147483648 to 2147483647) : tensor<1024xi32>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0) : tensor<1024xi32>
+    check.compare<@private_i32, @private_i32_oracle>(%input, %indices, %output) : (tensor<1024xi32>, tensor<1024xi32>, tensor<1024xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xi32>
+    }
+  }
+  check.return
+}
+
+kernel.def @private_i64() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 128 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi64>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi64>
+  %storage = buffer.alloca<private> align(8) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xi64>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xi64> -> i64
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : i64, view<16xi64>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xi64> -> i64
+    view.store %value, %out[%at] : i64, view<1024xi64>
+  }
+  kernel.return
+}
+
+func.def @private_i64_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xi64>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xi64>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xi64> -> i64
+      view.store %value, %out[%at] : i64, view<1024xi64>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_i64_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-9223372036854775808 to 9223372036854775807) : tensor<1024xi64>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0) : tensor<1024xi64>
+    check.compare<@private_i64, @private_i64_oracle>(%input, %indices, %output) : (tensor<1024xi64>, tensor<1024xi32>, tensor<1024xi64>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xi64>
+    }
+  }
+  check.return
+}
+
+kernel.def @private_f16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 32 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xf16>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xf16>
+  %storage = buffer.alloca<private> align(2) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xf16>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xf16> -> f16
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : f16, view<16xf16>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xf16> -> f16
+    view.store %value, %out[%at] : f16, view<1024xf16>
+  }
+  kernel.return
+}
+
+func.def @private_f16_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xf16>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xf16>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xf16> -> f16
+      view.store %value, %out[%at] : f16, view<1024xf16>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_f16_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<1024xf16>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0.0) : tensor<1024xf16>
+    check.compare<@private_f16, @private_f16_oracle>(%input, %indices, %output) : (tensor<1024xf16>, tensor<1024xi32>, tensor<1024xf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xf16>
+    }
+  }
+  check.return
+}
+
+kernel.def @private_bf16() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 32 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xbf16>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xbf16>
+  %storage = buffer.alloca<private> align(2) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xbf16>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xbf16> -> bf16
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : bf16, view<16xbf16>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xbf16> -> bf16
+    view.store %value, %out[%at] : bf16, view<1024xbf16>
+  }
+  kernel.return
+}
+
+func.def @private_bf16_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xbf16>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xbf16>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xbf16> -> bf16
+      view.store %value, %out[%at] : bf16, view<1024xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_bf16_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<1024xbf16>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0.0) : tensor<1024xbf16>
+    check.compare<@private_bf16, @private_bf16_oracle>(%input, %indices, %output) : (tensor<1024xbf16>, tensor<1024xi32>, tensor<1024xbf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xbf16>
+    }
+  }
+  check.return
+}
+
+kernel.def @private_f32() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %bytes = index.constant 64 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %row = index.mul %item, %c16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xf32>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xf32>
+  %storage = buffer.alloca<private> align(4) %bytes : buffer
+  %cells = buffer.view %storage[%origin] : buffer -> view<16xf32>
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %value = view.load %in[%at] : view<1024xf32> -> f32
+    %scaled = index.mul %i, %c7 : index
+    %mixed = index.add %scaled, %item : index
+    %slot = index.rem %mixed, %c16 : index
+    view.store %value, %cells[%slot] : f32, view<16xf32>
+  }
+  scf.for %i = [%c0 to %c16 step %c1] {
+    %at = index.add %row, %i : index
+    %word = view.load %selectors[%at] : view<1024xi32> -> i32
+    %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+    %slot = index.cast %bounded : i32 to index
+    %value = view.load %cells[%slot] : view<16xf32> -> f32
+    view.store %value, %out[%at] : f32, view<1024xf32>
+  }
+  kernel.return
+}
+
+func.def @private_f32_oracle(%input: buffer, %indices: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %in = buffer.view %input[%origin] : buffer -> view<1024xf32>
+  %selectors = buffer.view %indices[%origin] : buffer -> view<1024xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<1024xf32>
+  scf.for %item = [%c0 to %c64 step %c1] {
+    %row = index.mul %item, %c16 : index
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %at = index.add %row, %i : index
+      %word = view.load %selectors[%at] : view<1024xi32> -> i32
+      %bounded = scalar.assume %word [range(%word, 0, 15)] : i32
+      %slot = index.cast %bounded : i32 to index
+      // Slot (7 * j + item) mod 16 holds element j; 7 is its own inverse.
+      %biased = index.add %slot, %c64 : index
+      %delta = index.sub %biased, %item : index
+      %scaled = index.mul %delta, %c7 : index
+      %source = index.rem %scaled, %c16 : index
+      %from = index.add %row, %source : index
+      %value = view.load %in[%from] : view<1024xf32> -> f32
+      view.store %value, %out[%at] : f32, view<1024xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @private_f32_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<1024xf32>
+    %indices = check.generate.random.uniform seed(%seed) range(0 to 15) : tensor<1024xi32>
+    %output = check.generate.fill value(0.0) : tensor<1024xf32>
+    check.compare<@private_f32, @private_f32_oracle>(%input, %indices, %output) : (tensor<1024xf32>, tensor<1024xi32>, tensor<1024xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xf32>
+    }
+  }
+  check.return
+}

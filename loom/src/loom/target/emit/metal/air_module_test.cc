@@ -276,6 +276,18 @@ TEST_F(AirModuleTest, InstructionResultTypesAreDerived) {
                                           indices, 2, &element));
   EXPECT_EQ(loom_metal_air_value_type(&module_, element), Pointer(f32, 3));
   IREE_ASSERT_OK(loom_metal_air_build_store(&module_, entry, lane, element, 4));
+  loom_metal_air_value_t local = 0;
+  IREE_ASSERT_OK(
+      loom_metal_air_build_alloca(&module_, entry, array, 16, &local));
+  EXPECT_EQ(loom_metal_air_value_type(&module_, local), Pointer(array, 0));
+  const loom_metal_air_value_t local_indices[] = {ConstInt(i64, 0), index};
+  loom_metal_air_value_t local_element = 0;
+  IREE_ASSERT_OK(loom_metal_air_build_gep(&module_, entry, true, local,
+                                          local_indices, 2, &local_element));
+  EXPECT_EQ(loom_metal_air_value_type(&module_, local_element),
+            Pointer(f32, 0));
+  IREE_ASSERT_OK(
+      loom_metal_air_build_store(&module_, entry, lane, local_element, 4));
   IREE_ASSERT_OK(
       loom_metal_air_build_ret(&module_, entry, LOOM_METAL_AIR_NONE));
 

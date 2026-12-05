@@ -14,6 +14,7 @@ from loom.target.arch.metal.descriptors import (
     INTEGER_PREDICATES,
     METAL_AIR_CORE_DESCRIPTOR_SET,
     REG_DEVICE_POINTER,
+    REG_THREAD_POINTER,
     REG_THREADGROUP_POINTER,
     REG_VALUE,
 )
@@ -26,6 +27,9 @@ _POINTER_CLASSES = {
     "device": REG_DEVICE_POINTER,
     "threadgroup": REG_THREADGROUP_POINTER,
 }
+# Function-private storage addresses through thread pointers and has no
+# atomic or matrix forms.
+_SPACE_POINTER_CLASSES = {**_POINTER_CLASSES, "thread": REG_THREAD_POINTER}
 
 
 def _operand(key: str, field: str):
@@ -45,7 +49,12 @@ def test_keys_are_unique_and_namespaced():
 
 
 def test_every_operand_uses_a_metal_register_class():
-    allowed = {REG_VALUE, REG_DEVICE_POINTER, REG_THREADGROUP_POINTER}
+    allowed = {
+        REG_VALUE,
+        REG_DEVICE_POINTER,
+        REG_THREADGROUP_POINTER,
+        REG_THREAD_POINTER,
+    }
     for descriptor in METAL_AIR_CORE_DESCRIPTOR_SET.descriptors:
         for operand in descriptor.operands:
             for alt in operand.reg_alts:
@@ -69,12 +78,25 @@ def test_float_truncation_is_distinct_from_integer_truncation():
 
 
 def test_memory_descriptors_address_through_their_space_pointer_class():
-    for space, pointer_class in _POINTER_CLASSES.items():
+    for space, pointer_class in _SPACE_POINTER_CLASSES.items():
         assert _classes(f"metal.ptr.offset.{space}", "dst") == {pointer_class}
         assert _classes(f"metal.ptr.offset.{space}", "base") == {pointer_class}
         assert _classes(f"metal.ptr.offset.{space}", "byte_offset") == {REG_VALUE}
         assert _classes(f"metal.load.{space}", "address") == {pointer_class}
         assert _classes(f"metal.store.{space}", "address") == {pointer_class}
+        assert _classes(f"metal.null.{space}", "dst") == {pointer_class}
+        for predicate in ("eq", "ne"):
+            for field in ("lhs", "rhs"):
+                assert _classes(f"metal.icmp.{predicate}.{space}", field) == {
+                    pointer_class
+                }
+            assert _classes(f"metal.icmp.{predicate}.{space}", "dst") == {REG_VALUE}
+        for field in ("dst", "true_value", "false_value"):
+            assert _classes(f"metal.select.{space}", field) == {pointer_class}
+
+
+def test_space_atomics_address_through_their_space_pointer_class():
+    for space, pointer_class in _POINTER_CLASSES.items():
         for operation in (*ATOMIC_OPERATIONS, "cmpxchg"):
             assert _classes(f"metal.atomic.{operation}.{space}", "address") == {
                 pointer_class

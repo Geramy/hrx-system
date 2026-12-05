@@ -1,0 +1,83 @@
+// RUN: emit source-low output=low
+
+// Vector index casts sign-extend narrow lanes to index lanes and zero-extend
+// them to offset lanes; casting back to i32 reinterprets the 32-bit index
+// lanes and truncates the 64-bit offset lanes.
+metal.target<apple9> @target
+
+kernel.def target(@target) @vector_index_casts() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %in = buffer.view %input[%origin] : buffer -> view<4xi16>
+  %out = buffer.view %output[%origin] : buffer -> view<12xi32>
+  %halves = vector.load %in[0] : view<4xi16> -> vector<4xi16>
+  %indices = vector.index_cast %halves : vector<4xi16> to vector<4xindex>
+  %offsets = vector.index_cast %halves : vector<4xi16> to vector<4xoffset>
+  %signed = vector.index_cast %indices : vector<4xindex> to vector<4xi32>
+  %unsigned = vector.index_cast %offsets : vector<4xoffset> to vector<4xi32>
+  vector.store %signed, %out[0] : vector<4xi32>, view<12xi32>
+  vector.store %unsigned, %out[4] : vector<4xi32>, view<12xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @vector_index_casts() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %13 = const 0 : reg<metal.value : offset>
+  %14 = ptr.offset.device %input, %13
+  %halves = load.device %14 {alignment = 2} : reg<metal.value : vector<4xi16>>
+  %indices = sext %halves : reg<metal.value : vector<4xindex>>
+  %offsets = zext %halves : reg<metal.value : vector<4xoffset>>
+  %signed = bitcast %indices : reg<metal.value : vector<4xi32>>
+  %unsigned = trunc %offsets : reg<metal.value : vector<4xi32>>
+  %21 = ptr.offset.device %output, %13
+  store.device %21, %signed {alignment = 4}
+  %22 = const 16 : reg<metal.value : offset>
+  %23 = ptr.offset.device %output, %22
+  store.device %23, %unsigned {alignment = 4}
+  return
+}
+
+// ====
+
+// Integer fused multiply-add is a multiply followed by an add; Metal has no
+// fused integer form.
+metal.target<apple9> @target
+
+kernel.def target(@target) @vector_integer_fma() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %in = buffer.view %input[%origin] : buffer -> view<24xi16>
+  %out = buffer.view %output[%origin] : buffer -> view<8xi16>
+  %a = vector.load %in[0] : view<24xi16> -> vector<8xi16>
+  %b = vector.load %in[8] : view<24xi16> -> vector<8xi16>
+  %c = vector.load %in[16] : view<24xi16> -> vector<8xi16>
+  %result = vector.fmai %a, %b, %c : vector<8xi16>
+  vector.store %result, %out[0] : vector<8xi16>, view<8xi16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @vector_integer_fma() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %12 = const 0 : reg<metal.value : offset>
+  %13 = ptr.offset.device %input, %12
+  %a = load.device %13 {alignment = 2} : reg<metal.value : vector<8xi16>>
+  %15 = const 16 : reg<metal.value : offset>
+  %16 = ptr.offset.device %input, %15
+  %b = load.device %16 {alignment = 2} : reg<metal.value : vector<8xi16>>
+  %18 = const 32 : reg<metal.value : offset>
+  %19 = ptr.offset.device %input, %18
+  %c = load.device %19 {alignment = 2} : reg<metal.value : vector<8xi16>>
+  %21 = mul %a, %b : reg<metal.value : vector<8xi16>>
+  %result = add %21, %c : reg<metal.value : vector<8xi16>>
+  %24 = ptr.offset.device %output, %12
+  store.device %24, %result {alignment = 2}
+  return
+}

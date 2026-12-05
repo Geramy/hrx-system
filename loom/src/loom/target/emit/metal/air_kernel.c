@@ -160,6 +160,7 @@ typedef struct loom_metal_air_kernel_state_t {
   loom_metal_air_type_t i64_type;
   loom_metal_air_type_t device_pointer_type;
   loom_metal_air_type_t threadgroup_pointer_type;
+  loom_metal_air_type_t thread_pointer_type;
   loom_metal_air_type_t push_pointer_type;
   // Number of read-only data globals emitted, for unique names.
   uint32_t rodata_global_count;
@@ -266,6 +267,9 @@ static iree_status_t loom_metal_air_low_value_type(
       return iree_ok_status();
     case METAL_AIR_CORE_REG_CLASS_ID_PTR_THREADGROUP:
       *out_type = state->threadgroup_pointer_type;
+      return iree_ok_status();
+    case METAL_AIR_CORE_REG_CLASS_ID_PTR_THREAD:
+      *out_type = state->thread_pointer_type;
       return iree_ok_status();
     case METAL_AIR_CORE_REG_CLASS_ID_VALUE:
       if (!loom_type_register_has_value_type(type)) {
@@ -590,16 +594,25 @@ static iree_status_t loom_metal_air_load_push(
                                    out_value);
 }
 
+static bool loom_metal_air_is_workgroup_reserve(const loom_module_t* module,
+                                                const loom_op_t* op) {
+  return loom_low_storage_reserve_isa(op) &&
+         loom_type_storage_space(loom_module_value_type(
+             module, loom_low_storage_reserve_storage(op))) ==
+             LOOM_STORAGE_SPACE_WORKGROUP;
+}
+
 // Returns the byte length of one layout of all workgroup reservations in
 // program order, each at its alignment, and their largest alignment.
 static uint64_t loom_metal_air_workgroup_storage_length(
-    const loom_region_t* body, uint64_t* out_max_alignment) {
+    const loom_module_t* module, const loom_region_t* body,
+    uint64_t* out_max_alignment) {
   uint64_t byte_length = 0;
   *out_max_alignment = 1;
   for (uint16_t i = 0; i < body->block_count; ++i) {
     const loom_block_t* block = loom_region_const_block(body, i);
     for (const loom_op_t* op = block->first_op; op; op = op->next_op) {
-      if (!loom_low_storage_reserve_isa(op)) {
+      if (!loom_metal_air_is_workgroup_reserve(module, op)) {
         continue;
       }
       const int64_t alignment = loom_low_storage_reserve_byte_alignment(op);
@@ -620,8 +633,8 @@ static uint64_t loom_metal_air_workgroup_storage_length(
 static void loom_metal_air_plan_workgroup_storage(
     loom_metal_air_kernel_state_t* state) {
   uint64_t max_alignment = 1;
-  const uint64_t byte_length =
-      loom_metal_air_workgroup_storage_length(state->body, &max_alignment);
+  const uint64_t byte_length = loom_metal_air_workgroup_storage_length(
+      state->module, state->body, &max_alignment);
   if (byte_length <= LOOM_METAL_THREADGROUP_MEMORY_BYTE_LIMIT ||
       byte_length > UINT32_MAX / 2) {
     return;
@@ -901,15 +914,10 @@ static iree_status_t loom_metal_air_define_workgroup_storage(
   for (uint16_t i = 0; i < state->body->block_count; ++i) {
     const loom_block_t* block = loom_region_const_block(state->body, i);
     for (const loom_op_t* op = block->first_op; op; op = op->next_op) {
-      if (!loom_low_storage_reserve_isa(op)) {
+      if (!loom_metal_air_is_workgroup_reserve(state->module, op)) {
         continue;
       }
       const loom_value_id_t storage_id = loom_low_storage_reserve_storage(op);
-      if (loom_type_storage_space(loom_module_value_type(
-              state->module, storage_id)) != LOOM_STORAGE_SPACE_WORKGROUP) {
-        return loom_metal_air_reject(state, op,
-                                     "workgroup storage reservations");
-      }
       const int64_t alignment = loom_low_storage_reserve_byte_alignment(op);
       offset = iree_host_align(offset, alignment > 0 ? (uint64_t)alignment : 1);
       loom_metal_air_value_t pointer = slice;
@@ -1373,10 +1381,13 @@ static iree_status_t loom_metal_air_emit_cast(
   const loom_metal_air_type_t input_type =
       loom_metal_air_value_type(state->air, input);
   if (result_type == LOOM_METAL_AIR_NONE) {
-    // Untyped extensions are address arithmetic widened to the 64-bit offset
-    // carrier by the shared memory-address materializer.
+    // Untyped extensions and bitcasts are address terms converted to the
+    // 64-bit offset carrier by the shared memory-address materializer; i64
+    // terms convert by bitcast.
     if (cast_op == LOOM_METAL_AIR_CAST_SEXT ||
-        cast_op == LOOM_METAL_AIR_CAST_ZEXT) {
+        cast_op == LOOM_METAL_AIR_CAST_ZEXT ||
+        (cast_op == LOOM_METAL_AIR_CAST_BITCAST &&
+         input_type == state->i64_type)) {
       result_type = state->i64_type;
     } else {
       return loom_metal_air_reject(state, packet->op,
@@ -2409,7 +2420,9 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_FCMP_TRUE:
       return loom_metal_air_emit_cmp(state, packet, LOOM_METAL_AIR_FCMP_TRUE);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT:
-    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT_DEVICE: {
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT_DEVICE:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_SELECT_THREAD: {
       loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
       IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
           state->air, packet->block, 0, in[0], in[1], in[2], &value));
@@ -2485,17 +2498,36 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_splat(state, packet);
 
     // Memory.
+    case METAL_AIR_CORE_DESCRIPTOR_REF_NULL_DEVICE:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_NULL_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_NULL_THREAD: {
+      loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
+      IREE_RETURN_IF_ERROR(
+          loom_metal_air_const_null(state->air, packet->result_type, &value));
+      return loom_metal_air_finish(state, packet, value);
+    }
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ICMP_EQ_DEVICE:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ICMP_EQ_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ICMP_EQ_THREAD:
+      return loom_metal_air_emit_cmp(state, packet, LOOM_METAL_AIR_ICMP_EQ);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ICMP_NE_DEVICE:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ICMP_NE_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_ICMP_NE_THREAD:
+      return loom_metal_air_emit_cmp(state, packet, LOOM_METAL_AIR_ICMP_NE);
     case METAL_AIR_CORE_DESCRIPTOR_REF_PTR_OFFSET_DEVICE:
     case METAL_AIR_CORE_DESCRIPTOR_REF_PTR_OFFSET_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_PTR_OFFSET_THREAD:
       return loom_metal_air_emit_ptr_offset(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_LOAD_DEVICE:
     case METAL_AIR_CORE_DESCRIPTOR_REF_LOAD_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_LOAD_THREAD:
       return loom_metal_air_emit_load(
           state, packet,
           loom_metal_air_alignment(
               loom_low_optional_immediate_attr(packet->attrs, 0)));
     case METAL_AIR_CORE_DESCRIPTOR_REF_STORE_DEVICE:
     case METAL_AIR_CORE_DESCRIPTOR_REF_STORE_THREADGROUP:
+    case METAL_AIR_CORE_DESCRIPTOR_REF_STORE_THREAD:
       return loom_metal_air_emit_store(
           state, packet,
           loom_metal_air_alignment(
@@ -2757,16 +2789,21 @@ static iree_status_t loom_metal_air_emit_branch(
 }
 
 // Workgroup storage is an internal addrspace(3) byte array, as Apple spells
-// threadgroup arrays.
+// threadgroup arrays. Private storage is a byte array alloca in addrspace(0),
+// as Apple spells thread arrays, at the head of the function's entry block.
 static iree_status_t loom_metal_air_emit_storage_reserve(
     loom_metal_air_kernel_state_t* state, const loom_op_t* op) {
   const loom_value_id_t storage_id = loom_low_storage_reserve_storage(op);
-  if (loom_type_storage_space(loom_module_value_type(
-          state->module, storage_id)) != LOOM_STORAGE_SPACE_WORKGROUP) {
-    return loom_metal_air_reject(state, op, "workgroup storage reservations");
+  const loom_storage_space_t storage_space = loom_type_storage_space(
+      loom_module_value_type(state->module, storage_id));
+  if (storage_space != LOOM_STORAGE_SPACE_WORKGROUP &&
+      storage_space != LOOM_STORAGE_SPACE_PRIVATE) {
+    return loom_metal_air_reject(state, op,
+                                 "workgroup or private storage reservations");
   }
   // The prologue already defined device-memory-backed reservations.
-  if (state->workgroup_storage_bytes != 0) {
+  if (storage_space == LOOM_STORAGE_SPACE_WORKGROUP &&
+      state->workgroup_storage_bytes != 0) {
     return iree_ok_status();
   }
   const int64_t byte_length = loom_low_storage_reserve_byte_length(op);
@@ -2775,6 +2812,14 @@ static iree_status_t loom_metal_air_emit_storage_reserve(
   IREE_RETURN_IF_ERROR(loom_metal_air_type_array(
       state->air, state->i8_type, (uint64_t)iree_max(1, byte_length),
       &array_type));
+  if (storage_space == LOOM_STORAGE_SPACE_PRIVATE) {
+    loom_metal_air_value_t alloca = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_alloca(
+        state->air, state->blocks[0], array_type,
+        byte_alignment > 0 ? (uint32_t)byte_alignment : 1, &alloca));
+    loom_metal_air_define(state, storage_id, alloca);
+    return iree_ok_status();
+  }
   loom_metal_air_value_t initializer = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
       loom_metal_air_const_undef(state->air, array_type, &initializer));
@@ -2798,23 +2843,29 @@ static iree_status_t loom_metal_air_emit_storage_reserve(
   return iree_ok_status();
 }
 
-static iree_status_t loom_metal_air_emit_storage_address(
+// Defines |result_id| as the byte pointer |offset| bytes into storage
+// |storage_id|: a storage address, or the base of a storage view, which shares
+// its root's AIR pointer.
+static iree_status_t loom_metal_air_emit_storage_pointer(
     loom_metal_air_kernel_state_t* state, const loom_op_t* op,
-    loom_metal_air_block_t block) {
-  const loom_metal_air_value_t global =
-      loom_metal_air_lookup(state, loom_low_storage_address_storage(op));
-  if (global == LOOM_METAL_AIR_NONE) {
+    loom_metal_air_block_t block, loom_value_id_t storage_id, int64_t offset,
+    loom_value_id_t result_id) {
+  const loom_metal_air_value_t base = loom_metal_air_lookup(state, storage_id);
+  if (base == LOOM_METAL_AIR_NONE) {
     return loom_metal_air_reject(state, op,
                                  "storage reserved before its addresses");
   }
-  loom_metal_air_value_t pointer = global;
-  if (loom_metal_air_value_type(state->air, global) !=
-      state->threadgroup_pointer_type) {
+  const loom_metal_air_type_t pointer_type =
+      loom_type_storage_space(loom_module_value_type(
+          state->module, storage_id)) == LOOM_STORAGE_SPACE_PRIVATE
+          ? state->thread_pointer_type
+          : state->threadgroup_pointer_type;
+  loom_metal_air_value_t pointer = base;
+  if (loom_metal_air_value_type(state->air, base) != pointer_type) {
     IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
-        state->air, block, LOOM_METAL_AIR_CAST_BITCAST, global,
-        state->threadgroup_pointer_type, &pointer));
+        state->air, block, LOOM_METAL_AIR_CAST_BITCAST, base, pointer_type,
+        &pointer));
   }
-  const int64_t offset = loom_low_storage_address_offset(op);
   if (offset != 0) {
     loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
     IREE_RETURN_IF_ERROR(loom_metal_air_const_int(state->air, state->i64_type,
@@ -2822,7 +2873,7 @@ static iree_status_t loom_metal_air_emit_storage_address(
     IREE_RETURN_IF_ERROR(loom_metal_air_build_gep(
         state->air, block, /*inbounds=*/true, pointer, &index, 1, &pointer));
   }
-  loom_metal_air_define(state, loom_low_storage_address_result(op), pointer);
+  loom_metal_air_define(state, result_id, pointer);
   return iree_ok_status();
 }
 
@@ -2836,7 +2887,15 @@ static iree_status_t loom_metal_air_emit_op(
     return loom_metal_air_emit_storage_reserve(state, op);
   }
   if (loom_low_storage_address_isa(op)) {
-    return loom_metal_air_emit_storage_address(state, op, block);
+    return loom_metal_air_emit_storage_pointer(
+        state, op, block, loom_low_storage_address_storage(op),
+        loom_low_storage_address_offset(op),
+        loom_low_storage_address_result(op));
+  }
+  if (loom_low_storage_view_isa(op)) {
+    return loom_metal_air_emit_storage_pointer(
+        state, op, block, loom_low_storage_view_source(op),
+        loom_low_storage_view_offset(op), loom_low_storage_view_result(op));
   }
   if (loom_low_resource_isa(op)) {
     if (state->binding_table == LOOM_METAL_AIR_NONE) {
@@ -2949,6 +3008,9 @@ static iree_status_t loom_metal_air_initialize_types(
   IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
       state->air, state->i8_type, LOOM_METAL_AIR_ADDRESS_SPACE_THREADGROUP,
       &state->threadgroup_pointer_type));
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      state->air, state->i8_type, LOOM_METAL_AIR_ADDRESS_SPACE_PRIVATE,
+      &state->thread_pointer_type));
   return loom_metal_air_type_pointer(state->air, state->i8_type,
                                      LOOM_METAL_AIR_ADDRESS_SPACE_CONSTANT,
                                      &state->push_pointer_type);

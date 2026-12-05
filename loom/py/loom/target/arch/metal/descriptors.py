@@ -51,6 +51,7 @@ from loom.target.low_descriptors import (
 REG_VALUE = "metal.value"
 REG_DEVICE_POINTER = "metal.ptr.device"
 REG_THREADGROUP_POINTER = "metal.ptr.threadgroup"
+REG_THREAD_POINTER = "metal.ptr.thread"
 
 _RESOURCE_ALU = "metal.alu"
 _RESOURCE_MEMORY = "metal.memory"
@@ -69,6 +70,7 @@ _SCHEDULE_BARRIER = "metal.barrier"
 _VALUE_ALT = (RegClassAlt(REG_VALUE),)
 _DEVICE_POINTER_ALT = (RegClassAlt(REG_DEVICE_POINTER),)
 _THREADGROUP_POINTER_ALT = (RegClassAlt(REG_THREADGROUP_POINTER),)
+_THREAD_POINTER_ALT = (RegClassAlt(REG_THREAD_POINTER),)
 
 CATEGORY_CONSTANT = DescriptorCategory("constant", "Literal constants.")
 CATEGORY_INTEGER = DescriptorCategory("integer", "Integer arithmetic and bitwise.")
@@ -387,23 +389,6 @@ def _compare_descriptors() -> tuple[Descriptor, ...]:
             ("condition", "true_value", "false_value"),
             category=CATEGORY_COMPARE,
         ),
-        Descriptor(
-            key="metal.select.device",
-            mnemonic="select.device",
-            semantic_tag="metal.select.device",
-            operands=(
-                Operand("dst", OperandRole.RESULT, _DEVICE_POINTER_ALT),
-                _operand("condition"),
-                Operand("true_value", OperandRole.OPERAND, _DEVICE_POINTER_ALT),
-                Operand("false_value", OperandRole.OPERAND, _DEVICE_POINTER_ALT),
-            ),
-            asm_forms=_asm(
-                results=("dst",), operands=("condition", "true_value", "false_value")
-            ),
-            schedule_class=_SCHEDULE_ALU,
-            flags=(DescriptorFlag.DEAD_REMOVABLE, DescriptorFlag.SAFE_TO_SPECULATE),
-            category=CATEGORY_COMPARE,
-        ),
     )
 
 
@@ -523,19 +508,18 @@ def _simdgroup_matrix_memory_descriptors(
 
 
 def _memory_descriptors(
-    space_name: str, space: MemorySpace, alternatives: tuple[RegClassAlt, ...]
+    space_name: str,
+    space: MemorySpace,
+    alternatives: tuple[RegClassAlt, ...],
+    *,
+    atomics: bool = True,
 ) -> tuple[Descriptor, ...]:
     address = Operand("address", OperandRole.RESOURCE, alternatives)
-    load_class = (
-        InstructionClass.GLOBAL_LOAD
-        if space is MemorySpace.GLOBAL
-        else InstructionClass.LOCAL_MEMORY
-    )
-    store_class = (
-        InstructionClass.GLOBAL_STORE
-        if space is MemorySpace.GLOBAL
-        else InstructionClass.LOCAL_MEMORY
-    )
+    load_class, store_class = {
+        MemorySpace.GLOBAL: (InstructionClass.GLOBAL_LOAD, InstructionClass.GLOBAL_STORE),
+        MemorySpace.WORKGROUP: (InstructionClass.LOCAL_MEMORY,) * 2,
+        MemorySpace.STACK: (InstructionClass.PRIVATE_MEMORY,) * 2,
+    }[space]
     rows = [
         _pointer_descriptor(f"ptr.offset.{space_name}", alternatives),
         Descriptor(
@@ -566,7 +550,58 @@ def _memory_descriptors(
             instruction_classes=(store_class,),
             category=CATEGORY_MEMORY,
         ),
+        Descriptor(
+            key=f"metal.select.{space_name}",
+            mnemonic=f"select.{space_name}",
+            semantic_tag=f"metal.select.{space_name}",
+            operands=(
+                Operand("dst", OperandRole.RESULT, alternatives),
+                _operand("condition"),
+                Operand("true_value", OperandRole.OPERAND, alternatives),
+                Operand("false_value", OperandRole.OPERAND, alternatives),
+            ),
+            asm_forms=_asm(
+                results=("dst",), operands=("condition", "true_value", "false_value")
+            ),
+            schedule_class=_SCHEDULE_ALU,
+            flags=(DescriptorFlag.DEAD_REMOVABLE, DescriptorFlag.SAFE_TO_SPECULATE),
+            category=CATEGORY_COMPARE,
+        ),
+        # The null pointer of this address space.
+        Descriptor(
+            key=f"metal.null.{space_name}",
+            mnemonic=f"null.{space_name}",
+            semantic_tag=f"metal.null.{space_name}",
+            operands=(Operand("dst", OperandRole.RESULT, alternatives),),
+            asm_forms=_asm(results=("dst",)),
+            schedule_class=_SCHEDULE_CONST,
+            flags=(DescriptorFlag.DEAD_REMOVABLE, DescriptorFlag.SAFE_TO_SPECULATE),
+            category=CATEGORY_MEMORY,
+        ),
+        # Pointer equality within this address space.
+        *(
+            Descriptor(
+                key=f"metal.icmp.{predicate}.{space_name}",
+                mnemonic=f"icmp.{predicate}.{space_name}",
+                semantic_tag=f"metal.icmp.{predicate}.{space_name}",
+                operands=(
+                    _result(),
+                    Operand("lhs", OperandRole.OPERAND, alternatives),
+                    Operand("rhs", OperandRole.OPERAND, alternatives),
+                ),
+                asm_forms=_asm(results=("dst",), operands=("lhs", "rhs")),
+                schedule_class=_SCHEDULE_ALU,
+                flags=(
+                    DescriptorFlag.DEAD_REMOVABLE,
+                    DescriptorFlag.SAFE_TO_SPECULATE,
+                ),
+                category=CATEGORY_COMPARE,
+            )
+            for predicate in ("eq", "ne")
+        ),
     ]
+    if not atomics:
+        return tuple(rows)
     for operation in ATOMIC_OPERATIONS:
         rows.append(
             Descriptor(
@@ -765,6 +800,12 @@ METAL_AIR_CORE_DESCRIPTOR_SET = DescriptorSet(
             SpillSlotSpace.PRIVATE,
             flags=(RegClassFlag.VIRTUAL_ONLY,),
         ),
+        RegClass(
+            REG_THREAD_POINTER,
+            64,
+            SpillSlotSpace.PRIVATE,
+            flags=(RegClassFlag.VIRTUAL_ONLY,),
+        ),
     ),
     resources=(
         Resource(_RESOURCE_ALU, capacity_per_cycle=1, kind=ResourceKind.VECTOR_ALU),
@@ -797,6 +838,10 @@ METAL_AIR_CORE_DESCRIPTOR_SET = DescriptorSet(
         *_memory_descriptors("device", MemorySpace.GLOBAL, _DEVICE_POINTER_ALT),
         *_memory_descriptors(
             "threadgroup", MemorySpace.WORKGROUP, _THREADGROUP_POINTER_ALT
+        ),
+        # Function-private storage: addrspace(0) allocas visible to one thread.
+        *_memory_descriptors(
+            "thread", MemorySpace.STACK, _THREAD_POINTER_ALT, atomics=False
         ),
         *_global_descriptors(),
         *_simdgroup_matrix_memory_descriptors(

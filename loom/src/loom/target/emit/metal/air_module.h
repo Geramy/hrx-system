@@ -662,6 +662,15 @@ iree_status_t loom_metal_air_build_store(loom_metal_air_module_t* module,
                                          loom_metal_air_value_t pointer,
                                          uint32_t alignment);
 
+// Static alloca of one |allocated_type| in addrspace(0) with byte |alignment|,
+// placed after the phis at the head of |entry_block|, which must be the
+// function's entry block. The result points at |allocated_type|.
+iree_status_t loom_metal_air_build_alloca(loom_metal_air_module_t* module,
+                                          loom_metal_air_block_t entry_block,
+                                          loom_metal_air_type_t allocated_type,
+                                          uint32_t alignment,
+                                          loom_metal_air_value_t* out_value);
+
 typedef struct loom_metal_air_call_options_t {
   // Call-site attributes, or NONE.
   loom_metal_air_attribute_list_t attributes;
