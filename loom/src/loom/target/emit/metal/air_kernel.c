@@ -1872,9 +1872,15 @@ static iree_status_t loom_metal_air_emit_splat(
   loom_metal_air_value_t inserted = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_build_insert_element(
       state->air, packet->block, undef, packet->operands[0], zero, &inserted));
-  int32_t mask[16] = {0};
+  // The broadcast mask is all zeros and must cover every result lane; 32-lane
+  // matrix operands overran a 16-entry mask.
+  int32_t mask[64] = {0};
   const uint32_t lane_count =
       (uint32_t)loom_metal_air_type_count(state->air, result_type);
+  if (lane_count > IREE_ARRAYSIZE(mask)) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "vector splats wider than 64 lanes");
+  }
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_build_shuffle_vector(
       state->air, packet->block, inserted, undef, mask, lane_count, &value));
