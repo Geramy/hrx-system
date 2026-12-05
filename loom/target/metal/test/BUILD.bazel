@@ -122,6 +122,13 @@ loom_test(
 )
 
 loom_test(
+    name = "packed_access_tests",
+    srcs = ["packed_access.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "dynamic_lane_tests",
     srcs = ["dynamic_lane.loom"],
     benchmark_smoke = False,

@@ -168,14 +168,12 @@ def test_device_threadgroup_and_thread_accesses_address_from_their_roots():
                 assert memory.memory_spaces == ("private",)
             assert materializer.address.key == f"metal.ptr.offset.{space}"
             # An access states the alignment its rule requires: a power of two
-            # from the element width up to the access width (at most one
-            # 16-byte packet), or one byte for an access proven only
-            # byte-aligned.
+            # up to the access width (at most one 16-byte packet). Tiers below
+            # the element width serve reduced view alignments.
             alignment = emit.immediates["alignment"]
             access_bytes = memory.element_byte_count * memory.vector_lane_count
-            assert alignment == 1 or (
-                alignment >= memory.element_byte_count
-                and alignment <= 16
+            assert (
+                alignment <= 16
                 and alignment & (alignment - 1) == 0
                 and access_bytes % alignment == 0
             )
@@ -229,10 +227,14 @@ def test_vector_accesses_select_their_strongest_proven_alignment():
     for source_op in (vector.vector_load, vector.vector_store):
         for space in ("device", "threadgroup"):
             assert alignments(source_op, space, "i8", 16)[:5] == [16, 8, 4, 2, 1]
-            assert alignments(source_op, space, "f32", 4)[:3] == [16, 8, 4]
-            assert alignments(source_op, space, "bf16", 4)[:3] == [8, 4, 2]
-            assert alignments(source_op, space, "f32", 3)[:2] == [4, 1]
+            assert alignments(source_op, space, "f32", 4)[:5] == [16, 8, 4, 2, 1]
+            assert alignments(source_op, space, "bf16", 4)[:4] == [8, 4, 2, 1]
+            assert alignments(source_op, space, "f32", 3)[:3] == [4, 2, 1]
             assert alignments(source_op, space, "f32", 16)[:3] == [16, 8, 4]
+            # view<4xi32, align(2)> states two bytes instead of collapsing to
+            # one, and view<4xi64, align(4)> states four.
+            assert 2 in alignments(source_op, space, "i32", 4)
+            assert alignments(source_op, space, "i64", 2)[:4] == [16, 8, 4, 2]
 
 
 def test_builtins_cover_every_dimension():

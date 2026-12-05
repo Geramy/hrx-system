@@ -1580,20 +1580,22 @@ def _access_rules(
     # AIR loads and stores carry their proven alignment, strongest first: a
     # vector access proven aligned beyond its element states that alignment (up
     # to the 16-byte packet width), so the Apple compiler issues one wide access
-    # instead of splitting it at element boundaries. An element-aligned access
-    # states the element width, and any other access states one byte, which
-    # the Apple compiler splits as the hardware requires.
+    # instead of splitting it at element boundaries. Every weaker power of two
+    # down to one byte has its own tier, so a reduced view alignment such as
+    # view<4xi32, align(2)> states exactly what is proven. The Apple compiler
+    # executes an access at the address bits its stated alignment leaves, and
+    # splits an access stated below its element width as the hardware requires.
     byte_width = _BYTE_WIDTH[element]
     access_bytes = byte_width * lane_count
     vector_alignment = min(_MAXIMUM_ACCESS_ALIGNMENT, access_bytes & -access_bytes)
     alignments = []
-    alignment = vector_alignment
-    while alignment > byte_width:
+    alignment = max(vector_alignment, byte_width)
+    while alignment >= 1:
         alignments.append(alignment)
         alignment //= 2
     return tuple(
         _access_rule(source_op, operation, space, element, lane_count, alignment)
-        for alignment in dict.fromkeys((*alignments, byte_width, 1))
+        for alignment in alignments
     )
 
 

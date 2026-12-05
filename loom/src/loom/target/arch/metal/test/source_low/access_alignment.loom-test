@@ -1,0 +1,127 @@
+// RUN: emit source-low output=low
+
+// A natural view<4xi32> promises four-byte element alignment, and AIR states
+// it. The Apple compiler then executes the access at the address with its two
+// low bits ignored, so packed 210-byte blocks read through a natural view load
+// the wrong words. The 2-aligned block offset is diagnosed as a warning that
+// names the reduced view alignment the storage needs.
+metal.target<apple10> @target
+
+kernel.def target(@target) @natural_view_on_packed_blocks() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%blocks: buffer, %output: buffer) {
+  %block = kernel.workitem.id<x> : index
+  %block_bytes = index.constant 210 : offset
+  %field = index.constant 16 : offset
+  %block_origin = index.scale %block, %block_bytes : index, offset -> offset
+  %field_origin = index.add %block_origin, %field : offset
+  %words = buffer.view %blocks[%field_origin] : buffer -> view<4xi32>
+  // WARNING@+1: SUBRANGE/028 {view_type="view<4xi32>", required_alignment="4", offset_divisor="2", offset_alignment="2"}
+  %value = vector.load %words[0] : view<4xi32> -> vector<4xi32>
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %output[%origin] : buffer -> view<32x4xi32>
+  vector.store %value, %rows[%block, 0] : vector<4xi32>, view<32x4xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @natural_view_on_packed_blocks() asm {
+  %blocks = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %block = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %block_bytes = const 210 : reg<metal.value : offset>
+  %20 = sext %block : reg<metal.value : offset>
+  %block_origin = mul %20, %block_bytes : reg<metal.value : offset>
+  %22 = const 16 : reg<metal.value : offset>
+  %23 = add %block_origin, %22 : reg<metal.value : offset>
+  %24 = ptr.offset.device %blocks, %23
+  %value = load.device %24 {alignment = 4} : reg<metal.value : vector<4xi32>>
+  %26 = sext %block
+  %27 = const 4 : reg<metal.value : offset>
+  %28 = shl %26, %27
+  %29 = ptr.offset.device %output, %28
+  store.device %29, %value {alignment = 4}
+  return
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// A packed view states the alignment the storage provides. AIR carries exactly
+// that alignment, so the Apple compiler splits the access as the hardware
+// requires and reads the bytes at the authored offset.
+metal.target<apple10> @target
+
+kernel.def target(@target) @packed_view_on_packed_blocks() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%blocks: buffer, %output: buffer) {
+  %block = kernel.workitem.id<x> : index
+  %block_bytes = index.constant 210 : offset
+  %field = index.constant 16 : offset
+  %block_origin = index.scale %block, %block_bytes : index, offset -> offset
+  %field_origin = index.add %block_origin, %field : offset
+  %halves = buffer.view %blocks[%field_origin] : buffer -> view<4xi32, align(2)>
+  %value = vector.load %halves[0] : view<4xi32, align(2)> -> vector<4xi32>
+  %bytes = buffer.view %blocks[%field_origin] : buffer -> view<4xi32, align(1)>
+  %bytewise = vector.load %bytes[0] : view<4xi32, align(1)> -> vector<4xi32>
+  %sum = vector.addi %value, %bytewise : vector<4xi32>
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %output[%origin] : buffer -> view<32x4xi32>
+  vector.store %sum, %rows[%block, 0] : vector<4xi32>, view<32x4xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @packed_view_on_packed_blocks() asm {
+  %blocks = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %block = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %block_bytes = const 210 : reg<metal.value : offset>
+  %23 = sext %block : reg<metal.value : offset>
+  %block_origin = mul %23, %block_bytes : reg<metal.value : offset>
+  %25 = const 16 : reg<metal.value : offset>
+  %26 = add %block_origin, %25 : reg<metal.value : offset>
+  %27 = ptr.offset.device %blocks, %26
+  %value = load.device %27 {alignment = 2} : reg<metal.value : vector<4xi32>>
+  %bytewise = load.device %27 : reg<metal.value : vector<4xi32>>
+  %sum = add %value, %bytewise : reg<metal.value : vector<4xi32>>
+  %34 = sext %block
+  %35 = const 4 : reg<metal.value : offset>
+  %36 = shl %34, %35
+  %37 = ptr.offset.device %output, %36
+  store.device %37, %sum {alignment = 4}
+  return
+}
+
+// ====
+
+// RUN: emit source-low output=none
+
+// An aligned root plus whole 16-byte rows leaves every address six bytes past
+// a row boundary, so no execution of the natural i32 access is aligned.
+metal.target<apple10> @target
+
+kernel.def target(@target) @provably_misaligned() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %row = kernel.workitem.id<x> : index
+  %aligned = buffer.assume.alignment %input {minimum_alignment = 16} : buffer
+  %row_bytes = index.constant 16 : offset
+  %field = index.constant 6 : offset
+  %row_origin = index.scale %row, %row_bytes : index, offset -> offset
+  %field_origin = index.add %row_origin, %field : offset
+  %words = buffer.view %aligned[%field_origin] : buffer -> view<4xi32>
+  // ERROR@+1: SUBRANGE/027 {view_type="view<4xi32>", required_alignment="4", residue="2", address_alignment="2"}
+  %value = vector.load %words[0] : view<4xi32> -> vector<4xi32>
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %output[%origin] : buffer -> view<32x4xi32>
+  vector.store %value, %rows[%row, 0] : vector<4xi32>, view<32x4xi32>
+  kernel.return
+}

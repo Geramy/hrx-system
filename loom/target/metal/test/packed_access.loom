@@ -1,0 +1,110 @@
+// Packed 210-byte blocks put every odd block's words two bytes past a
+// four-byte boundary. A view<4xi32, align(2)> reads those words at their
+// authored byte offsets, and an align(1) view reads them at odd offsets.
+kernel.def @packed_words() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%blocks: buffer, %halves_out: buffer, %bytes_out: buffer) {
+  %block0 = kernel.workitem.id<x> : index
+  %block = index.assume %block0 [range(%block0, 0, 31)] : index
+  %block_bytes = index.constant 210 : offset
+  %field = index.constant 16 : offset
+  %odd_field = index.constant 33 : offset
+  %block_origin = index.scale %block, %block_bytes : index, offset -> offset
+  %halves_origin = index.add %block_origin, %field : offset
+  %bytes_origin = index.add %block_origin, %odd_field : offset
+  %halves = buffer.view %blocks[%halves_origin] : buffer -> view<4xi32, align(2)>
+  %bytes = buffer.view %blocks[%bytes_origin] : buffer -> view<4xi32, align(1)>
+  %halves_words = vector.load %halves[0] : view<4xi32, align(2)> -> vector<4xi32>
+  %bytes_words = vector.load %bytes[0] : view<4xi32, align(1)> -> vector<4xi32>
+  %origin = index.constant 0 : offset
+  %halves_rows = buffer.view %halves_out[%origin] : buffer -> view<32x4xi32>
+  %bytes_rows = buffer.view %bytes_out[%origin] : buffer -> view<32x4xi32>
+  vector.store %halves_words, %halves_rows[%block, 0] : vector<4xi32>, view<32x4xi32>
+  vector.store %bytes_words, %bytes_rows[%block, 0] : vector<4xi32>, view<32x4xi32>
+  kernel.return
+}
+
+// Assembles each little-endian word from its four bytes.
+func.def @packed_words_oracle(%blocks: buffer, %halves_out: buffer, %bytes_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c33 = index.constant 33 : index
+  %c210 = index.constant 210 : index
+  %s8 = scalar.constant 8 : i32
+  %s16 = scalar.constant 16 : i32
+  %s24 = scalar.constant 24 : i32
+  %source = buffer.view %blocks[%origin] : buffer -> view<6720xi8>
+  %halves_rows = buffer.view %halves_out[%origin] : buffer -> view<32x4xi32>
+  %bytes_rows = buffer.view %bytes_out[%origin] : buffer -> view<32x4xi32>
+  scf.for %block = [%c0 to %c32 step %c1] {
+    %block_origin = index.mul %block, %c210 : index
+    scf.for %word = [%c0 to %c4 step %c1] {
+      %word_bytes = index.mul %word, %c4 : index
+      %halves_base0 = index.add %block_origin, %c16 : index
+      %halves_base = index.add %halves_base0, %word_bytes : index
+      %bytes_base0 = index.add %block_origin, %c33 : index
+      %bytes_base = index.add %bytes_base0, %word_bytes : index
+      %h0i = index.add %halves_base, %c0 : index
+      %h1i = index.add %halves_base, %c1 : index
+      %h2i = index.add %halves_base, %c2 : index
+      %h3i = index.add %halves_base, %c3 : index
+      %h0 = view.load %source[%h0i] : view<6720xi8> -> i8
+      %h1 = view.load %source[%h1i] : view<6720xi8> -> i8
+      %h2 = view.load %source[%h2i] : view<6720xi8> -> i8
+      %h3 = view.load %source[%h3i] : view<6720xi8> -> i8
+      %h0w = scalar.extui %h0 : i8 to i32
+      %h1w = scalar.extui %h1 : i8 to i32
+      %h2w = scalar.extui %h2 : i8 to i32
+      %h3w = scalar.extui %h3 : i8 to i32
+      %h1s = scalar.shli %h1w, %s8 : i32
+      %h2s = scalar.shli %h2w, %s16 : i32
+      %h3s = scalar.shli %h3w, %s24 : i32
+      %h01 = scalar.ori %h0w, %h1s : i32
+      %h23 = scalar.ori %h2s, %h3s : i32
+      %halves_word = scalar.ori %h01, %h23 : i32
+      view.store %halves_word, %halves_rows[%block, %word] : i32, view<32x4xi32>
+      %b0i = index.add %bytes_base, %c0 : index
+      %b1i = index.add %bytes_base, %c1 : index
+      %b2i = index.add %bytes_base, %c2 : index
+      %b3i = index.add %bytes_base, %c3 : index
+      %b0 = view.load %source[%b0i] : view<6720xi8> -> i8
+      %b1 = view.load %source[%b1i] : view<6720xi8> -> i8
+      %b2 = view.load %source[%b2i] : view<6720xi8> -> i8
+      %b3 = view.load %source[%b3i] : view<6720xi8> -> i8
+      %b0w = scalar.extui %b0 : i8 to i32
+      %b1w = scalar.extui %b1 : i8 to i32
+      %b2w = scalar.extui %b2 : i8 to i32
+      %b3w = scalar.extui %b3 : i8 to i32
+      %b1s = scalar.shli %b1w, %s8 : i32
+      %b2s = scalar.shli %b2w, %s16 : i32
+      %b3s = scalar.shli %b3w, %s24 : i32
+      %b01 = scalar.ori %b0w, %b1s : i32
+      %b23 = scalar.ori %b2s, %b3s : i32
+      %bytes_word = scalar.ori %b01, %b23 : i32
+      view.store %bytes_word, %bytes_rows[%block, %word] : i32, view<32x4xi32>
+    }
+  }
+  func.return
+}
+
+check.scenario @packed_block_words {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %blocks = check.generate.random.uniform seed(%seed) range(-128 to 127) : tensor<6720xi8>
+    %halves_out = check.generate.fill value(0) : tensor<32x4xi32>
+    %bytes_out = check.generate.fill value(0) : tensor<32x4xi32>
+    check.compare<@packed_words, @packed_words_oracle>(%blocks, %halves_out, %bytes_out) : (tensor<6720xi8>, tensor<32x4xi32>, tensor<32x4xi32>) -> () {
+      check.expect.bitwise actual(%halves_out) expected(%halves_out) : tensor<32x4xi32>
+      check.expect.bitwise actual(%bytes_out) expected(%bytes_out) : tensor<32x4xi32>
+    }
+  }
+  check.return
+}

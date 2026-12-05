@@ -1767,6 +1767,19 @@ iree_status_t loom_low_lower_emit_resolved_descriptor_const(
     loom_named_attr_slice_t attrs, loom_type_t result_type,
     loom_location_id_t location, loom_op_t** out_op);
 
+// Emits ERR_SUBRANGE_027 for a typed access whose every address lies
+// |residue| bytes past a |required_alignment| boundary.
+iree_status_t loom_low_lower_emit_source_memory_misaligned(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_type_t view_type, uint32_t required_alignment, uint32_t residue);
+
+// Emits the ERR_SUBRANGE_028 warning for a typed access whose byte offset
+// from the storage root is a known multiple of |offset_divisor| only, which is
+// not a multiple of |required_alignment|.
+iree_status_t loom_low_lower_emit_source_memory_offset_underaligned(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_type_t view_type, uint32_t required_alignment, int64_t offset_divisor);
+
 // Emits ERR_TARGET_033 for a source value type rejected by the active
 // target-low policy.
 IREE_ATTRIBUTE_NOINLINE iree_status_t

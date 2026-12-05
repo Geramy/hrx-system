@@ -299,64 +299,64 @@ kernel.def @private_payloads() {
   %i16_local = index.constant 25 : offset
   %i16_input = buffer.view %input[%i16_origin] : buffer -> view<8xi16>
   %i16_output = buffer.view %output[%i16_origin] : buffer -> view<8xi16>
-  %i16_private = buffer.view %storage[%i16_local] : buffer -> view<8xi16>
+  %i16_private = buffer.view %storage[%i16_local] : buffer -> view<8xi16, align(1)>
   %i16_packet = vector.load %i16_input[0] : view<8xi16> -> vector<8xi16>
-  vector.store<volatile> %i16_packet, %i16_private[0] : vector<8xi16>, view<8xi16>
-  %i16_observed = vector.load<volatile> %i16_private[0] : view<8xi16> -> vector<8xi16>
+  vector.store<volatile> %i16_packet, %i16_private[0] : vector<8xi16>, view<8xi16, align(1)>
+  %i16_observed = vector.load<volatile> %i16_private[0] : view<8xi16, align(1)> -> vector<8xi16>
   vector.store %i16_observed, %i16_output[0] : vector<8xi16>, view<8xi16>
   %f16_origin = index.constant 40 : offset
   %f16_local = index.constant 41 : offset
   %f16_input = buffer.view %input[%f16_origin] : buffer -> view<8xf16>
   %f16_output = buffer.view %output[%f16_origin] : buffer -> view<8xf16>
-  %f16_private = buffer.view %storage[%f16_local] : buffer -> view<8xf16>
+  %f16_private = buffer.view %storage[%f16_local] : buffer -> view<8xf16, align(1)>
   %f16_packet = vector.load %f16_input[0] : view<8xf16> -> vector<8xf16>
-  vector.store<volatile> %f16_packet, %f16_private[0] : vector<8xf16>, view<8xf16>
-  %f16_observed = vector.load<volatile> %f16_private[0] : view<8xf16> -> vector<8xf16>
+  vector.store<volatile> %f16_packet, %f16_private[0] : vector<8xf16>, view<8xf16, align(1)>
+  %f16_observed = vector.load<volatile> %f16_private[0] : view<8xf16, align(1)> -> vector<8xf16>
   vector.store %f16_observed, %f16_output[0] : vector<8xf16>, view<8xf16>
   %bf16_origin = index.constant 56 : offset
   %bf16_local = index.constant 57 : offset
   %bf16_input = buffer.view %input[%bf16_origin] : buffer -> view<8xbf16>
   %bf16_output = buffer.view %output[%bf16_origin] : buffer -> view<8xbf16>
-  %bf16_private = buffer.view %storage[%bf16_local] : buffer -> view<8xbf16>
+  %bf16_private = buffer.view %storage[%bf16_local] : buffer -> view<8xbf16, align(1)>
   %bf16_packet = vector.load %bf16_input[0] : view<8xbf16> -> vector<8xbf16>
-  vector.store<volatile> %bf16_packet, %bf16_private[0] : vector<8xbf16>, view<8xbf16>
-  %bf16_observed = vector.load<volatile> %bf16_private[0] : view<8xbf16> -> vector<8xbf16>
+  vector.store<volatile> %bf16_packet, %bf16_private[0] : vector<8xbf16>, view<8xbf16, align(1)>
+  %bf16_observed = vector.load<volatile> %bf16_private[0] : view<8xbf16, align(1)> -> vector<8xbf16>
   vector.store %bf16_observed, %bf16_output[0] : vector<8xbf16>, view<8xbf16>
   %i32_origin = index.constant 72 : offset
   %i32_local = index.constant 73 : offset
   %i32_input = buffer.view %input[%i32_origin] : buffer -> view<8xi32>
   %i32_output = buffer.view %output[%i32_origin] : buffer -> view<8xi32>
-  %i32_private = buffer.view %storage[%i32_local] : buffer -> view<8xi32>
+  %i32_private = buffer.view %storage[%i32_local] : buffer -> view<8xi32, align(1)>
   %i32_packet = vector.load %i32_input[0] : view<8xi32> -> vector<8xi32>
-  vector.store<volatile> %i32_packet, %i32_private[0] : vector<8xi32>, view<8xi32>
-  %i32_observed = vector.load<volatile> %i32_private[0] : view<8xi32> -> vector<8xi32>
+  vector.store<volatile> %i32_packet, %i32_private[0] : vector<8xi32>, view<8xi32, align(1)>
+  %i32_observed = vector.load<volatile> %i32_private[0] : view<8xi32, align(1)> -> vector<8xi32>
   vector.store %i32_observed, %i32_output[0] : vector<8xi32>, view<8xi32>
   %f32_origin = index.constant 104 : offset
   %f32_local = index.constant 105 : offset
   %f32_input = buffer.view %input[%f32_origin] : buffer -> view<8xf32>
   %f32_output = buffer.view %output[%f32_origin] : buffer -> view<8xf32>
-  %f32_private = buffer.view %storage[%f32_local] : buffer -> view<8xf32>
+  %f32_private = buffer.view %storage[%f32_local] : buffer -> view<8xf32, align(1)>
   %f32_packet = vector.load %f32_input[0] : view<8xf32> -> vector<8xf32>
-  vector.store<volatile> %f32_packet, %f32_private[0] : vector<8xf32>, view<8xf32>
-  %f32_observed = vector.load<volatile> %f32_private[0] : view<8xf32> -> vector<8xf32>
+  vector.store<volatile> %f32_packet, %f32_private[0] : vector<8xf32>, view<8xf32, align(1)>
+  %f32_observed = vector.load<volatile> %f32_private[0] : view<8xf32, align(1)> -> vector<8xf32>
   vector.store %f32_observed, %f32_output[0] : vector<8xf32>, view<8xf32>
   %i64_origin = index.constant 136 : offset
   %i64_local = index.constant 137 : offset
   %i64_input = buffer.view %input[%i64_origin] : buffer -> view<8xi64>
   %i64_output = buffer.view %output[%i64_origin] : buffer -> view<8xi64>
-  %i64_private = buffer.view %storage[%i64_local] : buffer -> view<8xi64>
+  %i64_private = buffer.view %storage[%i64_local] : buffer -> view<8xi64, align(1)>
   %i64_packet = vector.load %i64_input[0] : view<8xi64> -> vector<8xi64>
-  vector.store<volatile> %i64_packet, %i64_private[0] : vector<8xi64>, view<8xi64>
-  %i64_observed = vector.load<volatile> %i64_private[0] : view<8xi64> -> vector<8xi64>
+  vector.store<volatile> %i64_packet, %i64_private[0] : vector<8xi64>, view<8xi64, align(1)>
+  %i64_observed = vector.load<volatile> %i64_private[0] : view<8xi64, align(1)> -> vector<8xi64>
   vector.store %i64_observed, %i64_output[0] : vector<8xi64>, view<8xi64>
   %f64_origin = index.constant 200 : offset
   %f64_local = index.constant 201 : offset
   %f64_input = buffer.view %input[%f64_origin] : buffer -> view<8xf64>
   %f64_output = buffer.view %output[%f64_origin] : buffer -> view<8xf64>
-  %f64_private = buffer.view %storage[%f64_local] : buffer -> view<8xf64>
+  %f64_private = buffer.view %storage[%f64_local] : buffer -> view<8xf64, align(1)>
   %f64_packet = vector.load %f64_input[0] : view<8xf64> -> vector<8xf64>
-  vector.store<volatile> %f64_packet, %f64_private[0] : vector<8xf64>, view<8xf64>
-  %f64_observed = vector.load<volatile> %f64_private[0] : view<8xf64> -> vector<8xf64>
+  vector.store<volatile> %f64_packet, %f64_private[0] : vector<8xf64>, view<8xf64, align(1)>
+  %f64_observed = vector.load<volatile> %f64_private[0] : view<8xf64, align(1)> -> vector<8xf64>
   vector.store %f64_observed, %f64_output[0] : vector<8xf64>, view<8xf64>
   kernel.return
 }

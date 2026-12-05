@@ -678,6 +678,42 @@ iree_status_t loom_low_lower_source_memory_builder_allocate(
   return iree_ok_status();
 }
 
+// Checks a typed access's address facts against the view's element-access
+// alignment, which lowering assumes for every executed access. An address
+// proven misaligned for every execution is rejected. An offset whose known
+// divisor is not a multiple of the requirement is legal only if the unaligned
+// index values never execute, which the compiler cannot check; packed blocks
+// read through a natural view type look like this, so it is a warning. An
+// offset without divisor facts says nothing and stays silent, as does a
+// constant offset from a root of unknown alignment: it is either always or
+// never aligned, and lanes split from a masked access may never execute it.
+// Inactive masked
+// lanes and per-lane offset vectors make no single-address claim, so they are
+// left to the access contract.
+static iree_status_t loom_low_lower_source_memory_verify_alignment(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_memory_access_t memory_access,
+    const loom_low_source_memory_access_plan_t* access) {
+  const uint32_t required = access->required_alignment;
+  if (required <= 1 ||
+      loom_memory_access_mask(memory_access) != LOOM_VALUE_ID_INVALID ||
+      loom_memory_access_offsets(memory_access) != LOOM_VALUE_ID_INVALID) {
+    return iree_ok_status();
+  }
+  const loom_type_t view_type =
+      loom_module_value_type(context->module, access->view_value_id);
+  const uint32_t residue = loom_low_source_memory_access_misalignment(access);
+  if (residue != 0) {
+    return loom_low_lower_emit_source_memory_misaligned(
+        context, source_op, view_type, required, residue);
+  }
+  if (access->offset_divisor > 1 && access->offset_divisor % required != 0) {
+    return loom_low_lower_emit_source_memory_offset_underaligned(
+        context, source_op, view_type, required, access->offset_divisor);
+  }
+  return iree_ok_status();
+}
+
 iree_status_t loom_low_lower_source_memory_observe(
     loom_low_lower_source_memory_builder_t* builder,
     loom_low_lower_context_t* context, const loom_op_t* source_op) {
@@ -713,6 +749,10 @@ iree_status_t loom_low_lower_source_memory_observe(
   record->available = loom_low_source_memory_access_plan_build(
       view_regions, source_op, axis_byte_strides, &record->access,
       &record->diagnostic);
+  if (record->available && is_memory_access) {
+    IREE_RETURN_IF_ERROR(loom_low_lower_source_memory_verify_alignment(
+        context, source_op, memory_access, &record->access));
+  }
   if (record->available) {
     if (is_memory_access) {
       IREE_RETURN_IF_ERROR(loom_low_lower_memory_origin_plan(

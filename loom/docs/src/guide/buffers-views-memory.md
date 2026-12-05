@@ -160,7 +160,15 @@ Inactive masked lanes have no alignment requirement, and an all-false mask can
 use an empty view at an otherwise unaligned origin. Prefetch hints likewise
 make no semantic access. An active access that violates its declared alignment
 is outside the language contract; it does not request runtime alignment checks
-or automatic fallback.
+or automatic fallback. Targets may execute such an access at a different
+address: Metal issues the natural-width access with the low address bits
+ignored.
+
+The compiler rejects an access whose address facts prove that every execution
+is misaligned. It warns when the byte offset is a known multiple of a smaller
+value only, as when 210-byte packed blocks are read through `view<4xi32>`, and
+names the reduced alignment to declare. An offset with no divisibility facts
+draws no diagnostic.
 
 The qualifier travels through function signatures and subviews. Exact call
 matching distinguishes packed and natural views. An explicit `view.refine`

@@ -280,6 +280,19 @@ typedef struct loom_low_source_memory_access_plan_t {
   // and physical-byte operations use only address facts; this never strengthens
   // the root.
   uint32_t minimum_alignment;
+  // Power-of-two modulus to which the access address is congruent to
+  // |static_byte_offset|: the common alignment of the byte origin, a
+  // materialized base, and every dynamic term. Address facts only; the typed
+  // access requirement never contributes.
+  uint32_t address_modulus;
+  // Known divisor of the byte offset from the source root, excluding the
+  // root's own alignment, or zero when that offset is a compile-time constant.
+  // A constant offset is aligned or not depending only on the root, which
+  // address_modulus covers.
+  int64_t offset_divisor;
+  // Byte alignment the executed typed access requires of its address, or zero
+  // for carriers, prefetch hints, and physical-byte operations.
+  uint32_t required_alignment;
   // Dynamic address terms. The first |dynamic_view_base_term_count| entries
   // belong to the source view base; remaining entries describe indexed access.
   loom_low_source_memory_dynamic_term_t
@@ -420,6 +433,24 @@ static inline bool loom_low_source_memory_value_is_block_argument(
 static inline bool loom_low_source_memory_dynamic_term_fits_unsigned_bit_count(
     const loom_low_source_memory_dynamic_term_t* term, uint8_t bit_count) {
   return loom_value_facts_fit_unsigned_bit_count(term->byte_facts, bit_count);
+}
+
+// Returns the nonzero byte residue of every address |plan| can access modulo
+// its required alignment, or zero when some address may be aligned. A nonzero
+// residue proves that each execution of the typed access violates its
+// declared alignment, independently of dynamic index values.
+static inline uint32_t loom_low_source_memory_access_misalignment(
+    const loom_low_source_memory_access_plan_t* plan) {
+  const uint32_t required = plan->required_alignment;
+  if (required <= 1 || plan->address_modulus % required != 0) {
+    return 0;
+  }
+  // The modulus states the source root's alignment, so the residue excludes
+  // any physical allocation base a target folded into the static offset.
+  const int64_t source_byte_offset =
+      plan->static_byte_offset - plan->physical_root_byte_offset;
+  const int64_t residue = source_byte_offset % (int64_t)required;
+  return (uint32_t)(residue < 0 ? residue + (int64_t)required : residue);
 }
 
 // Returns facts for the complete dynamic byte offset plus

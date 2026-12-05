@@ -149,15 +149,13 @@ static void loom_low_source_memory_access_finalize(
     loom_low_source_memory_access_plan_t* plan) {
   loom_value_fact_uniform_scope_t uniform_scope =
       (loom_value_fact_uniform_scope_t)plan->uniform_scope;
-  uint32_t alignment =
-      plan->root_minimum_alignment == 0 ? 1 : plan->root_minimum_alignment;
+  // Zero means no root-relative byte contribution beyond the static offset.
+  int64_t offset_modulus = 0;
   if (plan->materialized_base_region != NULL) {
-    alignment = loom_low_source_memory_combine_alignment(
-        alignment, plan->materialized_base_region->base_begin_byte_offset.facts
-                       .known_divisor);
+    offset_modulus = iree_math_gcd_i64(
+        offset_modulus, plan->materialized_base_region->base_begin_byte_offset
+                            .facts.known_divisor);
   }
-  alignment = loom_low_source_memory_combine_alignment(
-      alignment, plan->static_byte_offset);
   for (uint8_t i = 0; i < plan->dynamic_term_count; ++i) {
     uniform_scope = iree_min(
         uniform_scope,
@@ -166,8 +164,21 @@ static void loom_low_source_memory_access_finalize(
         plan->dynamic_terms[i].byte_facts.known_divisor > 0
             ? plan->dynamic_terms[i].byte_facts.known_divisor
             : 1;
-    alignment = loom_low_source_memory_combine_alignment(alignment, divisor);
+    offset_modulus = iree_math_gcd_i64(offset_modulus, divisor);
   }
+  plan->offset_divisor =
+      offset_modulus == 0
+          ? 0
+          : (int64_t)iree_math_gcd_i64(
+                offset_modulus,
+                plan->static_byte_offset - plan->physical_root_byte_offset);
+  const uint32_t root_alignment =
+      plan->root_minimum_alignment == 0 ? 1 : plan->root_minimum_alignment;
+  uint32_t alignment =
+      loom_low_source_memory_combine_alignment(root_alignment, offset_modulus);
+  plan->address_modulus = alignment == 0 ? 1 : alignment;
+  alignment = loom_low_source_memory_combine_alignment(
+      plan->address_modulus, plan->static_byte_offset);
   plan->minimum_alignment = alignment == 0 ? 1 : alignment;
   if (plan->axis_byte_strides != NULL) {
     for (uint8_t i = 0; i < plan->view_rank; ++i) {
@@ -635,6 +646,26 @@ static bool loom_low_source_memory_access_append_dynamic_stride_constant(
                                                            diagnostic);
 }
 
+// Combines the known divisor of |other_facts| into |inout_facts| when both
+// describe the same integer value.
+static void loom_low_source_memory_access_strengthen_divisor(
+    loom_value_facts_t other_facts, loom_value_facts_t* inout_facts) {
+  if (loom_value_facts_is_float(other_facts) ||
+      loom_value_facts_is_float(*inout_facts) ||
+      other_facts.known_divisor <= 1) {
+    return;
+  }
+  uint64_t divisor = 0;
+  if (!iree_math_checked_lcm_u64((uint64_t)inout_facts->known_divisor,
+                                 (uint64_t)other_facts.known_divisor,
+                                 &divisor) ||
+      divisor > (uint64_t)INT64_MAX) {
+    return;
+  }
+  inout_facts->known_divisor = (int64_t)divisor;
+  loom_value_facts_refine_divisible_range(inout_facts);
+}
+
 static bool loom_low_source_memory_access_single_term_dynamic_facts(
     const loom_symbolic_expr_t* expression, loom_value_facts_t* out_facts) {
   *out_facts = loom_value_facts_unknown();
@@ -977,6 +1008,16 @@ static bool loom_low_source_memory_access_add_view_region_expression_terms(
     loom_value_facts_t byte_facts = loom_value_facts_unknown();
     if (loom_low_source_memory_access_single_term_dynamic_facts(expression,
                                                                 &byte_facts)) {
+      // Removing the expression constant leaves only the divisor the constant
+      // shares with the complete sum. The term remains a multiple of its own
+      // scaled index, which alignment proofs consume.
+      loom_value_facts_t scaled_byte_facts = loom_value_facts_unknown();
+      loom_low_source_memory_dynamic_term_compute_scaled_byte_facts(
+          fact_table, materialized_value, term.byte_stride,
+          /*stride_values=*/NULL, /*stride_value_count=*/0,
+          &scaled_byte_facts);
+      loom_low_source_memory_access_strengthen_divisor(scaled_byte_facts,
+                                                       &byte_facts);
       if (expression_role ==
           LOOM_LOW_SOURCE_MEMORY_VIEW_EXPRESSION_PROJECTION) {
         loom_low_source_memory_access_refine_projection_term_byte_facts(
@@ -1689,8 +1730,9 @@ static bool loom_low_source_memory_access_plan_from_components(
     // An executed typed access requires its declared element alignment. This
     // does not strengthen root or view-origin facts. Carriers, prefetch hints,
     // and inactive masked lanes have no semantic storage access.
-    out_plan->minimum_alignment = iree_max(out_plan->minimum_alignment,
-                                           loom_type_view_alignment(view_type));
+    out_plan->required_alignment = loom_type_view_alignment(view_type);
+    out_plan->minimum_alignment =
+        iree_max(out_plan->minimum_alignment, out_plan->required_alignment);
   }
   return true;
 }

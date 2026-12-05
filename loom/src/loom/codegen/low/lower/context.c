@@ -132,6 +132,40 @@ static iree_status_t loom_low_lower_emit(loom_low_lower_context_t* context,
 }
 
 IREE_ATTRIBUTE_COLD IREE_ATTRIBUTE_NOINLINE iree_status_t
+loom_low_lower_emit_source_memory_misaligned(loom_low_lower_context_t* context,
+                                             const loom_op_t* source_op,
+                                             loom_type_t view_type,
+                                             uint32_t required_alignment,
+                                             uint32_t residue) {
+  const loom_diagnostic_param_t params[] = {
+      loom_param_string(loom_op_name(context->module, source_op)),
+      loom_param_type(view_type),
+      loom_param_u32(required_alignment),
+      loom_param_u32(residue),
+      loom_param_u32(residue & (~residue + 1)),
+  };
+  return loom_low_lower_emit(context, source_op, LOOM_ERR_SUBRANGE_027, params,
+                             IREE_ARRAYSIZE(params));
+}
+
+IREE_ATTRIBUTE_COLD IREE_ATTRIBUTE_NOINLINE iree_status_t
+loom_low_lower_emit_source_memory_offset_underaligned(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_type_t view_type, uint32_t required_alignment,
+    int64_t offset_divisor) {
+  const uint64_t divisor = (uint64_t)offset_divisor;
+  const loom_diagnostic_param_t params[] = {
+      loom_param_string(loom_op_name(context->module, source_op)),
+      loom_param_type(view_type),
+      loom_param_u32(required_alignment),
+      loom_param_i64(offset_divisor),
+      loom_param_u32((uint32_t)(divisor & (~divisor + 1))),
+  };
+  return loom_low_lower_emit(context, source_op, LOOM_ERR_SUBRANGE_028, params,
+                             IREE_ARRAYSIZE(params));
+}
+
+IREE_ATTRIBUTE_COLD IREE_ATTRIBUTE_NOINLINE iree_status_t
 loom_low_lower_emit_source_type_unsupported(loom_low_lower_context_t* context,
                                             const loom_op_t* source_op,
                                             iree_string_view_t field_name,

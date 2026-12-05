@@ -437,6 +437,56 @@ ERR_SUBRANGE_026 = ErrorDef(
     fix_hint="Prove the access remains within the root or increase the allocation",
 )
 
+# ERR_SUBRANGE_027: Typed memory access address is provably misaligned.
+ERR_SUBRANGE_027 = ErrorDef(
+    domain=ErrorDomain.SUBRANGE,
+    code=27,
+    severity=Severity.ERROR,
+    summary="Typed memory access address is provably misaligned.",
+    message=(
+        "{op_name} accesses {view_type}, which requires "
+        "{required_alignment}-byte alignment, but every address it can "
+        "access lies {residue} bytes past a {required_alignment}-byte boundary"
+    ),
+    params=(
+        ErrorParam("op_name", ParamKind.STRING),
+        ErrorParam("view_type", ParamKind.TYPE),
+        ErrorParam("required_alignment", ParamKind.U32),
+        ErrorParam("residue", ParamKind.U32),
+        ErrorParam("address_alignment", ParamKind.U32),
+    ),
+    fix_hint=(
+        "Declare the packed storage with a reduced view alignment such as "
+        "align({address_alignment}), or correct the byte offset"
+    ),
+)
+
+# ERR_SUBRANGE_028: Typed memory access offset is proven under-aligned.
+ERR_SUBRANGE_028 = ErrorDef(
+    domain=ErrorDomain.SUBRANGE,
+    code=28,
+    severity=Severity.WARNING,
+    summary="Typed memory access offset is proven under-aligned.",
+    message=(
+        "{op_name} accesses {view_type}, which requires "
+        "{required_alignment}-byte alignment, but its byte offset from the "
+        "storage root is only known to be a multiple of {offset_divisor}; an "
+        "execution at an offset that is not a multiple of "
+        "{required_alignment} is outside the access contract"
+    ),
+    params=(
+        ErrorParam("op_name", ParamKind.STRING),
+        ErrorParam("view_type", ParamKind.TYPE),
+        ErrorParam("required_alignment", ParamKind.U32),
+        ErrorParam("offset_divisor", ParamKind.I64),
+        ErrorParam("offset_alignment", ParamKind.U32),
+    ),
+    fix_hint=(
+        "Declare the packed storage with a reduced view alignment such as "
+        "align({offset_alignment})"
+    ),
+)
+
 ALL_SUBRANGE_ERRORS: tuple[ErrorDef, ...] = (
     ERR_SUBRANGE_001,
     ERR_SUBRANGE_002,
@@ -462,4 +512,6 @@ ALL_SUBRANGE_ERRORS: tuple[ErrorDef, ...] = (
     ERR_SUBRANGE_024,
     ERR_SUBRANGE_025,
     ERR_SUBRANGE_026,
+    ERR_SUBRANGE_027,
+    ERR_SUBRANGE_028,
 )
