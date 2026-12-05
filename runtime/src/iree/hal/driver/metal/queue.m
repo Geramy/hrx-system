@@ -459,6 +459,221 @@ static void iree_hal_metal_queue_journal_summarize(
   submission->signal_count = (uint32_t)op->signal_semaphore_list.count;
 }
 
+//===----------------------------------------------------------------------===//
+// Profiling
+//===----------------------------------------------------------------------===//
+
+struct iree_hal_metal_queue_profile_t {
+  // Borrowed from the device for the session lifetime.
+  iree_hal_metal_profile_recorder_t* recorder;
+  iree_hal_metal_profile_stage_mode_t stage_mode;
+  // Retained timestamp counter set sampled at encoder boundaries.
+  id<MTLCounterSet> counter_set;
+  // Guards |free_sample_buffers|.
+  iree_slim_mutex_t mutex;
+  // Resolved sample buffers available for reuse; creating one per submission
+  // would put a driver allocation on every profiled commit.
+  NSMutableArray<id<MTLCounterSampleBuffer>>* free_sample_buffers;
+};
+
+// Returns a new shared-storage sample buffer, or nil with |out_status| set.
+static id<MTLCounterSampleBuffer> iree_hal_metal_queue_profile_new_sample_buffer(
+    iree_hal_metal_queue_t* queue, iree_hal_metal_queue_profile_t* profile,
+    iree_status_t* out_status) {
+  *out_status = iree_ok_status();
+  MTLCounterSampleBufferDescriptor* descriptor =
+      [[MTLCounterSampleBufferDescriptor new] autorelease];
+  descriptor.counterSet = profile->counter_set;
+  descriptor.storageMode = MTLStorageModeShared;
+  descriptor.sampleCount = IREE_HAL_METAL_PROFILE_SAMPLES_PER_BUFFER;
+  descriptor.label = @"iree.hal.metal.profile";
+  NSError* error = nil;
+  id<MTLCounterSampleBuffer> buffer = [queue->device newCounterSampleBufferWithDescriptor:descriptor
+                                                                                    error:&error];
+  if (!buffer) {
+    *out_status = iree_make_status(
+        IREE_STATUS_RESOURCE_EXHAUSTED, "Metal counter sample buffer creation failed: %s",
+        error ? error.localizedDescription.UTF8String : "unknown error");
+  }
+  return buffer;
+}
+
+iree_status_t iree_hal_metal_queue_profiling_begin(iree_hal_metal_queue_t* queue,
+                                                   iree_hal_metal_profile_recorder_t* recorder,
+                                                   iree_hal_metal_profile_stage_mode_t stage_mode) {
+  if (queue->profile) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "Metal queue profiling is already active");
+  }
+  id<MTLCounterSet> counter_set = nil;
+  if (iree_hal_metal_profile_recorder_captures_dispatches(recorder)) {
+    if (![queue->device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                              "Metal device cannot sample counters at encoder boundaries");
+    }
+    for (id<MTLCounterSet> candidate in queue->device.counterSets) {
+      if ([candidate.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+        counter_set = candidate;
+        break;
+      }
+    }
+    if (!counter_set) {
+      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                              "Metal device exposes no timestamp counter set");
+    }
+  }
+  iree_hal_metal_queue_profile_t* profile = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(queue->host_allocator, sizeof(*profile), (void**)&profile));
+  memset(profile, 0, sizeof(*profile));
+  profile->recorder = recorder;
+  profile->stage_mode = stage_mode;
+  profile->counter_set = [counter_set retain];
+  iree_slim_mutex_initialize(&profile->mutex);
+  profile->free_sample_buffers = [NSMutableArray new];
+  iree_status_t status = iree_ok_status();
+  if (counter_set) {
+    // Creating the first buffer up front fails begin instead of the first
+    // profiled submission when the device refuses timestamp sampling.
+    @autoreleasepool {
+      id<MTLCounterSampleBuffer> buffer =
+          iree_hal_metal_queue_profile_new_sample_buffer(queue, profile, &status);
+      if (buffer) {
+        [profile->free_sample_buffers addObject:buffer];
+        [buffer release];
+      }
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    queue->profile = profile;
+  } else {
+    queue->profile = profile;
+    iree_hal_metal_queue_profiling_end(queue);
+  }
+  return status;
+}
+
+void iree_hal_metal_queue_profiling_end(iree_hal_metal_queue_t* queue) {
+  iree_hal_metal_queue_profile_t* profile = queue->profile;
+  if (!profile) {
+    return;
+  }
+  queue->profile = NULL;
+  // Completion handlers of profiled submissions use |profile| until just
+  // before they retire.
+  while (iree_atomic_load(&queue->gpu_inflight_count, iree_memory_order_acquire) != 0) {
+    iree_thread_yield();
+  }
+  [profile->free_sample_buffers release];
+  [profile->counter_set release];
+  iree_slim_mutex_deinitialize(&profile->mutex);
+  iree_allocator_free(queue->host_allocator, profile);
+}
+
+// Appends |count| sample buffers to |out_buffers|, reusing resolved ones.
+static iree_status_t iree_hal_metal_queue_profile_acquire_sample_buffers(
+    iree_hal_metal_queue_t* queue, iree_hal_metal_queue_profile_t* profile, uint32_t count,
+    NSMutableArray<id<MTLCounterSampleBuffer>>* out_buffers) {
+  iree_slim_mutex_lock(&profile->mutex);
+  while (out_buffers.count < count && profile->free_sample_buffers.count) {
+    [out_buffers addObject:profile->free_sample_buffers.lastObject];
+    [profile->free_sample_buffers removeLastObject];
+  }
+  iree_slim_mutex_unlock(&profile->mutex);
+  iree_status_t status = iree_ok_status();
+  while (iree_status_is_ok(status) && out_buffers.count < count) {
+    id<MTLCounterSampleBuffer> buffer =
+        iree_hal_metal_queue_profile_new_sample_buffer(queue, profile, &status);
+    if (buffer) {
+      [out_buffers addObject:buffer];
+      [buffer release];
+    }
+  }
+  return status;
+}
+
+static void iree_hal_metal_queue_profile_release_sample_buffers(
+    iree_hal_metal_queue_profile_t* profile, NSArray<id<MTLCounterSampleBuffer>>* buffers) {
+  iree_slim_mutex_lock(&profile->mutex);
+  [profile->free_sample_buffers addObjectsFromArray:buffers];
+  iree_slim_mutex_unlock(&profile->mutex);
+}
+
+// Writes the executable and command-buffer metadata naming |recording|'s
+// commands. Command-buffer metadata is written once per session; direct queue
+// operations only need their executables.
+static iree_status_t iree_hal_metal_queue_profile_record_metadata(
+    iree_hal_metal_queue_profile_t* profile, iree_hal_metal_queue_op_t* op,
+    const iree_hal_metal_recording_t* recording) {
+  iree_hal_metal_profile_recorder_t* recorder = profile->recorder;
+  if (!iree_hal_metal_profile_recorder_emits_metadata(recorder)) {
+    return iree_ok_status();
+  }
+  iree_hal_command_buffer_t* command_buffer = op->gpu.command_buffer;
+  if (!command_buffer) {
+    return iree_hal_metal_recording_record_profile_executables(recording, recorder);
+  }
+  const uint64_t command_buffer_id = iree_hal_command_buffer_profile_id(command_buffer);
+  if (iree_hal_metal_profile_recorder_has_command_buffer(recorder, command_buffer_id)) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_record_profile_executables(recording, recorder));
+  iree_hal_profile_command_buffer_record_t record =
+      iree_hal_profile_command_buffer_record_default();
+  record.command_buffer_id = command_buffer_id;
+  record.mode = iree_hal_command_buffer_mode(command_buffer);
+  record.command_categories = iree_hal_command_buffer_allowed_categories(command_buffer);
+  record.queue_family_ordinal = 0;
+  record.physical_device_ordinal = 0;
+  iree_host_size_t operation_count = 0;
+  iree_hal_profile_command_operation_record_t* operations = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_metal_recording_profile_operations(
+      recording, command_buffer_id, op->queue->host_allocator, &operation_count, &operations));
+  iree_status_t status = iree_hal_metal_profile_recorder_record_command_buffer(
+      recorder, &record, operation_count, operations);
+  iree_allocator_free(op->queue->host_allocator, operations);
+  return status;
+}
+
+// Resolves the stage timestamps of a completed profiled submission and
+// appends one dispatch event per stage. Returns the sample buffers to the
+// pool. Failures are dropped: profiling never fails the workload.
+static void iree_hal_metal_queue_profile_complete(
+    iree_hal_metal_queue_profile_t* profile, const iree_hal_metal_profile_submission_t* submission,
+    iree_host_size_t stage_count, const iree_hal_metal_profile_stage_t* stages,
+    NSArray<id<MTLCounterSampleBuffer>>* sample_buffers, iree_allocator_t host_allocator,
+    id<MTLCommandBuffer> buffer) {
+  uint64_t* timestamps = NULL;
+  iree_status_t status = iree_ok_status();
+  if (buffer.status == MTLCommandBufferStatusCompleted && stage_count) {
+    status = iree_allocator_malloc_array(host_allocator, stage_count * 2, sizeof(*timestamps),
+                                         (void**)&timestamps);
+  }
+  if (iree_status_is_ok(status) && timestamps) {
+    @autoreleasepool {
+      const uint32_t stages_per_buffer = IREE_HAL_METAL_PROFILE_SAMPLES_PER_BUFFER / 2;
+      for (iree_host_size_t i = 0; i < stage_count; i += stages_per_buffer) {
+        const iree_host_size_t chunk = iree_min(stage_count - i, (iree_host_size_t)stages_per_buffer);
+        const iree_host_size_t buffer_index = i / stages_per_buffer;
+        NSData* data = [sample_buffers[buffer_index] resolveCounterRange:NSMakeRange(0, chunk * 2)];
+        const MTLCounterResultTimestamp* samples =
+            data && data.length >= chunk * 2 * sizeof(MTLCounterResultTimestamp)
+                ? (const MTLCounterResultTimestamp*)data.bytes
+                : NULL;
+        for (iree_host_size_t j = 0; j < chunk * 2; ++j) {
+          // Unresolvable samples read as zero and are dropped as truncation.
+          timestamps[i * 2 + j] = samples ? samples[j].timestamp : 0;
+        }
+      }
+    }
+    status = iree_hal_metal_profile_recorder_append_stages(profile->recorder, submission,
+                                                           stage_count, stages, timestamps);
+  }
+  iree_allocator_free(host_allocator, timestamps);
+  iree_status_ignore(status);
+  iree_hal_metal_queue_profile_release_sample_buffers(profile, sample_buffers);
+}
+
 // Commits slower than this are journaled: commit normally returns in
 // microseconds, and a commit that blocks means the GPU submission path is
 // stalled.
@@ -474,6 +689,22 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
   iree_hal_metal_journal_submission_t journal_submission;
   iree_hal_metal_journal_ticket_t journal_ticket = {0, -1, 0};
   NSString* journal_label = nil;
+  // Profiled submissions time each stage; none of this runs when no session
+  // captures dispatches.
+  iree_hal_metal_queue_profile_t* profile = queue->profile;
+  const bool profiled = profile && recording->command_count &&
+                        iree_hal_metal_profile_recorder_captures_dispatches(profile->recorder);
+  NSMutableArray<id<MTLCounterSampleBuffer>>* profile_sample_buffers = nil;
+  iree_hal_metal_profile_stage_t* profile_stages = NULL;
+  iree_host_size_t profile_stage_count = 0;
+  const iree_hal_metal_profile_submission_t profile_submission = {
+      .submission_id = op->epoch,
+      .command_buffer_id =
+          op->gpu.command_buffer ? iree_hal_command_buffer_profile_id(op->gpu.command_buffer) : 0,
+  };
+  if (profile) {
+    status = iree_hal_metal_queue_profile_record_metadata(profile, op, recording);
+  }
   if (journal) {
     iree_hal_metal_queue_journal_summarize(op, recording, &journal_submission);
     journal_ticket = iree_hal_metal_journal_begin(journal);
@@ -482,7 +713,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     journal_label = [[NSString alloc] initWithUTF8String:label];
   }
   @autoreleasepool {
-    if (recording->staging_length) {
+    if (iree_status_is_ok(status) && recording->staging_length) {
       op->gpu.staging = [queue->device newBufferWithLength:recording->staging_length
                                                    options:MTLResourceStorageModeShared |
                                                            MTLResourceHazardTrackingModeUntracked];
@@ -526,7 +757,51 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
         }
       }
     }
-    if (iree_status_is_ok(status) && recording->command_count) {
+    if (iree_status_is_ok(status) && profiled) {
+      const uint32_t stage_capacity =
+          iree_hal_metal_recording_count_stages(recording, profile->stage_mode);
+      status = iree_arena_allocate_array(&op->arena, stage_capacity, sizeof(*profile_stages),
+                                         (void**)&profile_stages);
+      if (iree_status_is_ok(status)) {
+        profile_sample_buffers = [NSMutableArray new];
+        status = iree_hal_metal_queue_profile_acquire_sample_buffers(
+            queue, profile,
+            iree_hal_metal_profile_sample_buffer_count(stage_capacity,
+                                                       IREE_HAL_METAL_PROFILE_SAMPLES_PER_BUFFER),
+            profile_sample_buffers);
+      }
+      id<MTLFence> fence = nil;
+      if (iree_status_is_ok(status)) {
+        fence = [[queue->device newFence] autorelease];
+        if (!fence) {
+          status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                                    "Metal failed to create a profiling fence");
+        }
+      }
+      if (iree_status_is_ok(status)) {
+        transient_buffers = [NSMutableArray new];
+        const iree_hal_metal_resolver_t resolver = {
+            .slab_provider = queue->slab_provider,
+            .binding_table = op->gpu.binding_table,
+            .device = queue->command_queue.device,
+            .encoder = nil,
+            .transient_buffers = transient_buffers,
+        };
+        const iree_hal_metal_recording_stage_params_t params = {
+            .command_buffer = command_buffer,
+            .mode = profile->stage_mode,
+            .sample_buffers = profile_sample_buffers,
+            .fence = fence,
+            .label = journal_label,
+        };
+        status = iree_hal_metal_recording_encode_stages(
+            recording, &resolver, queue->builtins, op->gpu.staging, 0,
+            iree_hal_metal_journal_debug_groups(journal)
+                ? IREE_HAL_METAL_RECORDING_ENCODE_FLAG_DEBUG_GROUPS
+                : IREE_HAL_METAL_RECORDING_ENCODE_FLAG_NONE,
+            &params, stage_capacity, profile_stages, &profile_stage_count);
+      }
+    } else if (iree_status_is_ok(status) && recording->command_count) {
       id<MTLComputeCommandEncoder> encoder =
           [command_buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
       if (journal_label) {
@@ -577,9 +852,18 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
       const iree_hal_metal_journal_ticket_t completion_ticket = journal_ticket;
       [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         [transient_buffers release];
+        if (profile_sample_buffers) {
+          // Before completion is published, so a flush the caller issues after
+          // observing it sees these events.
+          iree_hal_metal_queue_profile_complete(profile, &profile_submission, profile_stage_count,
+                                                profile_stages, profile_sample_buffers,
+                                                queue->host_allocator, buffer);
+          [profile_sample_buffers release];
+        }
         iree_hal_metal_queue_gpu_completed(op, buffer, journal ? &completion_ticket : NULL);
       }];
       transient_buffers = nil;
+      profile_sample_buffers = nil;
       // Hold the operation across commit: completion may run before the
       // committed signals below are published.
       iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
@@ -609,6 +893,10 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     iree_hal_metal_journal_record_abandon(journal, &journal_ticket, status);
   }
   [transient_buffers release];
+  if (profile_sample_buffers) {
+    iree_hal_metal_queue_profile_release_sample_buffers(profile, profile_sample_buffers);
+    [profile_sample_buffers release];
+  }
   iree_hal_metal_queue_op_complete(op, iree_status_clone(status));
   return status;
 }

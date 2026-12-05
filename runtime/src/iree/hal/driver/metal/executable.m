@@ -24,10 +24,14 @@ typedef struct iree_hal_metal_executable_t {
   iree_hal_metal_pipeline_t* pipelines;
   // Retained; keeps workgroup storage pools resident until destruction.
   iree_hal_slab_provider_t* slab_provider;
+  // Process-unique nonzero id naming this executable in profiles.
+  uint64_t profile_id;
   // + trailing executable data copy
 } iree_hal_metal_executable_t;
 
 static const iree_hal_executable_vtable_t iree_hal_metal_executable_vtable;
+
+static iree_atomic_int64_t iree_hal_metal_executable_next_profile_id = IREE_ATOMIC_VAR_INIT(1);
 
 static iree_hal_metal_executable_t* iree_hal_metal_executable_cast(
     iree_hal_executable_t* base_value) {
@@ -37,6 +41,10 @@ static iree_hal_metal_executable_t* iree_hal_metal_executable_cast(
 
 bool iree_hal_metal_executable_isa(iree_hal_executable_t* executable) {
   return iree_hal_resource_is(executable, &iree_hal_metal_executable_vtable);
+}
+
+uint64_t iree_hal_metal_executable_profile_id(iree_hal_executable_t* executable) {
+  return iree_hal_metal_executable_cast(executable)->profile_id;
 }
 
 static iree_status_t iree_hal_metal_status_from_error(iree_status_code_t code, const char* what,
@@ -210,6 +218,8 @@ iree_status_t iree_hal_metal_executable_create(const iree_hal_metal_executable_d
   iree_hal_executable_initialize(queue_family, &iree_hal_metal_executable_vtable,
                                  &executable->base);
   executable->host_allocator = host_allocator;
+  executable->profile_id = (uint64_t)iree_atomic_fetch_add(
+      &iree_hal_metal_executable_next_profile_id, 1, iree_memory_order_relaxed);
   executable->slab_provider = device->slab_provider;
   iree_hal_slab_provider_retain(executable->slab_provider);
   uint8_t* source_copy = (uint8_t*)executable + sizeof(*executable);

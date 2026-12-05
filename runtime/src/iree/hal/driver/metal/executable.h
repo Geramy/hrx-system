@@ -82,6 +82,9 @@ iree_status_t iree_hal_metal_executable_create(
 // Returns true if |executable| is a Metal executable.
 bool iree_hal_metal_executable_isa(iree_hal_executable_t* executable);
 
+// Returns the process-unique nonzero id naming |executable| in profiles.
+uint64_t iree_hal_metal_executable_profile_id(iree_hal_executable_t* executable);
+
 // Returns the pipeline for |function| or an error if out of range.
 iree_status_t iree_hal_metal_executable_lookup_pipeline(
     iree_hal_executable_t* executable, iree_hal_executable_function_t function,

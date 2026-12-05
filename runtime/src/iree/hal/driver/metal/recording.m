@@ -41,6 +41,11 @@ struct iree_hal_metal_command_t {
   iree_hal_metal_command_type_t type;
   // Orders this command after every prior command in the recording.
   bool barrier_before;
+  // HAL command index: the ordinal of the recording call that produced this
+  // command, counting barriers and statically empty dispatches.
+  uint32_t command_index;
+  // HAL command index of the last barrier folded into |barrier_before|.
+  uint32_t barrier_index;
   union {
     struct {
       iree_hal_buffer_ref_t target_ref;
@@ -63,6 +68,10 @@ struct iree_hal_metal_command_t {
     } copy;
     struct {
       const iree_hal_metal_pipeline_t* pipeline;
+      // Executable owning |pipeline| and the pipeline's function ordinal, for
+      // profile attribution.
+      iree_hal_executable_t* executable;
+      uint32_t function_ordinal;
       uint32_t workgroup_size[3];
       uint32_t workgroup_count[3];
       iree_hal_buffer_ref_t workgroup_count_ref;
@@ -99,6 +108,7 @@ void iree_hal_metal_recording_deinitialize(iree_hal_metal_recording_t* recording
   iree_arena_deinitialize(&recording->arena);
   recording->head = recording->tail = NULL;
   recording->command_count = 0;
+  recording->next_command_index = 0;
   recording->staging_length = 0;
 }
 
@@ -106,6 +116,7 @@ iree_status_t iree_hal_metal_recording_reset(iree_hal_metal_recording_t* recordi
   iree_arena_reset(&recording->arena);
   recording->head = recording->tail = NULL;
   recording->command_count = 0;
+  recording->next_command_index = 0;
   recording->staging_length = 0;
   recording->pending_barrier = false;
   iree_atomic_store(&recording->journal_described, 0, iree_memory_order_relaxed);
@@ -128,6 +139,8 @@ static iree_status_t iree_hal_metal_recording_append(iree_hal_metal_recording_t*
   memset(command, 0, sizeof(*command));
   command->type = type;
   command->barrier_before = recording->pending_barrier;
+  command->barrier_index = recording->pending_barrier_index;
+  command->command_index = recording->next_command_index++;
   recording->pending_barrier = false;
   if (recording->tail) {
     recording->tail->next = command;
@@ -148,8 +161,10 @@ static iree_host_size_t iree_hal_metal_recording_reserve_staging(
 }
 
 void iree_hal_metal_recording_barrier(iree_hal_metal_recording_t* recording) {
+  const uint32_t barrier_index = recording->next_command_index++;
   if (recording->command_count) {
     recording->pending_barrier = true;
+    recording->pending_barrier_index = barrier_index;
   }
 }
 
@@ -263,6 +278,7 @@ iree_status_t iree_hal_metal_recording_dispatch(iree_hal_metal_recording_t* reco
                             "executable was not created by the Metal driver");
   }
   if (iree_hal_dispatch_is_statically_empty(*config, flags)) {
+    ++recording->next_command_index;
     return iree_ok_status();
   }
   const iree_hal_metal_pipeline_t* pipeline = NULL;
@@ -331,6 +347,8 @@ iree_status_t iree_hal_metal_recording_dispatch(iree_hal_metal_recording_t* reco
   IREE_RETURN_IF_ERROR(
       iree_hal_metal_recording_append(recording, IREE_HAL_METAL_COMMAND_DISPATCH, &command));
   command->dispatch.pipeline = pipeline;
+  command->dispatch.executable = executable;
+  command->dispatch.function_ordinal = iree_hal_executable_function_index(function);
   for (int i = 0; i < 3; ++i) {
     command->dispatch.workgroup_size[i] =
         has_workgroup_size ? config->workgroup_size[i] : metadata->workgroup_size[i];
@@ -518,6 +536,27 @@ static iree_status_t iree_hal_metal_encode_command(const iree_hal_metal_command_
                                                    id<MTLComputeCommandEncoder> encoder,
                                                    id<MTLBuffer> staging, uint64_t staging_offset);
 
+// Encodes |command|, wrapped in a debug group named after it when requested.
+static iree_status_t iree_hal_metal_encode_command_grouped(
+    const iree_hal_metal_command_t* command, const iree_hal_metal_resolver_t* resolver,
+    const iree_hal_metal_builtins_t* builtins, id<MTLComputeCommandEncoder> encoder,
+    id<MTLBuffer> staging, uint64_t staging_offset, bool debug_groups) {
+  if (!debug_groups) {
+    return iree_hal_metal_encode_command(command, resolver, builtins, encoder, staging,
+                                         staging_offset);
+  }
+  const iree_string_view_t name = iree_hal_metal_command_name(command);
+  NSString* label = [[NSString alloc] initWithBytes:name.data
+                                             length:name.size
+                                           encoding:NSUTF8StringEncoding];
+  [encoder pushDebugGroup:label ? label : @"loom"];
+  [label release];
+  iree_status_t status =
+      iree_hal_metal_encode_command(command, resolver, builtins, encoder, staging, staging_offset);
+  [encoder popDebugGroup];
+  return status;
+}
+
 iree_status_t iree_hal_metal_recording_encode(const iree_hal_metal_recording_t* recording,
                                               const iree_hal_metal_resolver_t* resolver,
                                               const iree_hal_metal_builtins_t* builtins,
@@ -531,22 +570,243 @@ iree_status_t iree_hal_metal_recording_encode(const iree_hal_metal_recording_t* 
     if (command->barrier_before) {
       [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
-    if (!debug_groups) {
-      IREE_RETURN_IF_ERROR(iree_hal_metal_encode_command(command, resolver, builtins, encoder,
-                                                         staging, staging_offset));
+    IREE_RETURN_IF_ERROR(iree_hal_metal_encode_command_grouped(
+        command, resolver, builtins, encoder, staging, staging_offset, debug_groups));
+  }
+  return iree_ok_status();
+}
+
+//===----------------------------------------------------------------------===//
+// Profiled replay
+//===----------------------------------------------------------------------===//
+
+uint32_t iree_hal_metal_recording_count_stages(const iree_hal_metal_recording_t* recording,
+                                               iree_hal_metal_profile_stage_mode_t mode) {
+  uint32_t stage_count = 0;
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    if (iree_hal_metal_profile_starts_stage(mode, command == recording->head,
+                                            command->barrier_before)) {
+      ++stage_count;
+    }
+  }
+  return stage_count;
+}
+
+// Adds |command| to |stage|; the first dispatch names the stage.
+static void iree_hal_metal_profile_stage_add_command(const iree_hal_metal_command_t* command,
+                                                     iree_hal_metal_profile_stage_t* stage) {
+  ++stage->command_count;
+  if (command->type != IREE_HAL_METAL_COMMAND_DISPATCH) {
+    return;
+  }
+  if (stage->dispatch_count++ != 0) {
+    return;
+  }
+  stage->executable_id = iree_hal_metal_executable_profile_id(command->dispatch.executable);
+  stage->function_ordinal = command->dispatch.function_ordinal;
+  stage->function_name = command->dispatch.pipeline->metadata->name;
+  const bool indirect = iree_hal_dispatch_uses_indirect_parameters(command->dispatch.flags);
+  stage->flags = indirect ? IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_INDIRECT_PARAMETERS
+                          : IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_NONE;
+  for (int i = 0; i < 3; ++i) {
+    stage->workgroup_count[i] = indirect ? 0 : command->dispatch.workgroup_count[i];
+    stage->workgroup_size[i] = command->dispatch.workgroup_size[i];
+  }
+}
+
+iree_status_t iree_hal_metal_recording_encode_stages(
+    const iree_hal_metal_recording_t* recording, const iree_hal_metal_resolver_t* resolver,
+    const iree_hal_metal_builtins_t* builtins, id<MTLBuffer> staging, uint64_t staging_offset,
+    iree_hal_metal_recording_encode_flags_t flags,
+    const iree_hal_metal_recording_stage_params_t* params, iree_host_size_t stage_capacity,
+    iree_hal_metal_profile_stage_t* stages, iree_host_size_t* out_stage_count) {
+  *out_stage_count = 0;
+  const bool debug_groups =
+      iree_any_bit_set(flags, IREE_HAL_METAL_RECORDING_ENCODE_FLAG_DEBUG_GROUPS);
+  iree_hal_metal_resolver_t stage_resolver = *resolver;
+  id<MTLComputeCommandEncoder> encoder = nil;
+  iree_host_size_t stage_count = 0;
+  iree_status_t status = iree_ok_status();
+  for (const iree_hal_metal_command_t* command = recording->head;
+       command && iree_status_is_ok(status); command = command->next) {
+    if (iree_hal_metal_profile_starts_stage(params->mode, command == recording->head,
+                                            command->barrier_before)) {
+      if (IREE_UNLIKELY(stage_count >= stage_capacity)) {
+        status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                  "Metal profiled recording has more stages than planned");
+        break;
+      }
+      if (encoder) {
+        // Every buffer is untracked, so Metal orders nothing between encoders
+        // on its own: the fence carries the barrier the new stage replaces.
+        [encoder updateFence:params->fence];
+        [encoder endEncoding];
+      }
+      const iree_hal_metal_profile_sample_location_t location =
+          iree_hal_metal_profile_stage_samples((uint32_t)stage_count,
+                                               IREE_HAL_METAL_PROFILE_SAMPLES_PER_BUFFER);
+      MTLComputePassDescriptor* descriptor = [MTLComputePassDescriptor computePassDescriptor];
+      descriptor.dispatchType = MTLDispatchTypeConcurrent;
+      MTLComputePassSampleBufferAttachmentDescriptor* attachment =
+          descriptor.sampleBufferAttachments[0];
+      attachment.sampleBuffer = params->sample_buffers[location.buffer_index];
+      attachment.startOfEncoderSampleIndex = location.start_sample;
+      attachment.endOfEncoderSampleIndex = location.end_sample;
+      encoder = [params->command_buffer computeCommandEncoderWithDescriptor:descriptor];
+      if (!encoder) {
+        status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                                  "Metal failed to create a profiled compute encoder");
+        break;
+      }
+      if (stage_count != 0) {
+        [encoder waitForFence:params->fence];
+      }
+      if (params->label) {
+        encoder.label = params->label;
+      }
+      if (staging) {
+        [encoder useResource:staging usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      stage_resolver.encoder = encoder;
+      stages[stage_count] = iree_hal_metal_profile_stage_default();
+      stages[stage_count].command_index = command->command_index;
+      ++stage_count;
+    }
+    iree_hal_metal_profile_stage_add_command(command, &stages[stage_count - 1]);
+    status = iree_hal_metal_encode_command_grouped(command, &stage_resolver, builtins, encoder,
+                                                   staging, staging_offset, debug_groups);
+  }
+  if (encoder) {
+    [encoder endEncoding];
+  }
+  *out_stage_count = stage_count;
+  return status;
+}
+
+//===----------------------------------------------------------------------===//
+// Profile metadata
+//===----------------------------------------------------------------------===//
+
+iree_status_t iree_hal_metal_recording_record_profile_executables(
+    const iree_hal_metal_recording_t* recording, iree_hal_metal_profile_recorder_t* recorder) {
+  const iree_hal_executable_t* previous = NULL;
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    if (command->type != IREE_HAL_METAL_COMMAND_DISPATCH ||
+        command->dispatch.executable == previous) {
       continue;
     }
-    const iree_string_view_t name = iree_hal_metal_command_name(command);
-    NSString* label = [[NSString alloc] initWithBytes:name.data
-                                               length:name.size
-                                             encoding:NSUTF8StringEncoding];
-    [encoder pushDebugGroup:label ? label : @"loom"];
-    [label release];
-    iree_status_t status = iree_hal_metal_encode_command(command, resolver, builtins, encoder,
-                                                         staging, staging_offset);
-    [encoder popDebugGroup];
-    IREE_RETURN_IF_ERROR(status);
+    previous = command->dispatch.executable;
+    IREE_RETURN_IF_ERROR(iree_hal_metal_profile_recorder_record_executable(
+        recorder, command->dispatch.executable,
+        iree_hal_metal_executable_profile_id(command->dispatch.executable)));
   }
+  return iree_ok_status();
+}
+
+static iree_hal_profile_command_operation_flags_t iree_hal_metal_profile_binding_flags(
+    const iree_hal_buffer_ref_t* refs, iree_host_size_t count) {
+  iree_hal_profile_command_operation_flags_t flags = IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_NONE;
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    flags |= refs[i].buffer ? IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_STATIC_BINDINGS
+                            : IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_DYNAMIC_BINDINGS;
+  }
+  return flags;
+}
+
+static void iree_hal_metal_profile_operation_from_command(
+    const iree_hal_metal_command_t* command, uint64_t command_buffer_id,
+    iree_hal_profile_command_operation_record_t* out_record) {
+  iree_hal_profile_command_operation_record_t record =
+      iree_hal_profile_command_operation_record_default();
+  record.command_index = command->command_index;
+  record.command_buffer_id = command_buffer_id;
+  switch (command->type) {
+    case IREE_HAL_METAL_COMMAND_FILL: {
+      record.type = IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_FILL;
+      record.flags = iree_hal_metal_profile_binding_flags(&command->fill.target_ref, 1);
+      record.target_offset = command->fill.target_ref.offset;
+      record.length = command->fill.region.row_length == IREE_HAL_WHOLE_BUFFER
+                          ? 0
+                          : command->fill.region.row_length * command->fill.region.row_count *
+                                command->fill.region.slice_count;
+      break;
+    }
+    case IREE_HAL_METAL_COMMAND_UPDATE: {
+      record.type = IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_UPDATE;
+      record.flags = iree_hal_metal_profile_binding_flags(&command->update.target_ref, 1);
+      record.target_offset = command->update.target_ref.offset;
+      record.length = command->update.length;
+      break;
+    }
+    case IREE_HAL_METAL_COMMAND_COPY: {
+      record.type = IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_COPY;
+      const iree_hal_buffer_ref_t refs[2] = {command->copy.source_ref, command->copy.target_ref};
+      record.flags = iree_hal_metal_profile_binding_flags(refs, 2);
+      record.source_offset = command->copy.source_ref.offset;
+      record.target_offset = command->copy.target_ref.offset;
+      record.length = iree_hal_transfer_region_length(&command->copy.region);
+      break;
+    }
+    case IREE_HAL_METAL_COMMAND_DISPATCH: {
+      record.type = IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_DISPATCH;
+      record.flags = iree_hal_metal_profile_binding_flags(command->dispatch.bindings,
+                                                          command->dispatch.binding_count);
+      const bool indirect = iree_hal_dispatch_uses_indirect_parameters(command->dispatch.flags);
+      if (indirect) {
+        record.flags |= IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_INDIRECT_PARAMETERS;
+      }
+      record.executable_id = iree_hal_metal_executable_profile_id(command->dispatch.executable);
+      record.function_ordinal = command->dispatch.function_ordinal;
+      record.binding_count = command->dispatch.binding_count;
+      for (int i = 0; i < 3; ++i) {
+        record.workgroup_count[i] = indirect ? 0 : command->dispatch.workgroup_count[i];
+        record.workgroup_size[i] = command->dispatch.workgroup_size[i];
+      }
+      break;
+    }
+  }
+  *out_record = record;
+}
+
+iree_status_t iree_hal_metal_recording_profile_operations(
+    const iree_hal_metal_recording_t* recording, uint64_t command_buffer_id,
+    iree_allocator_t host_allocator, iree_host_size_t* out_operation_count,
+    iree_hal_profile_command_operation_record_t** out_operations) {
+  *out_operation_count = 0;
+  *out_operations = NULL;
+  // One record per command plus one per barrier folded into a command.
+  iree_host_size_t capacity = 0;
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    capacity += command->barrier_before ? 2 : 1;
+  }
+  if (!capacity) {
+    return iree_ok_status();
+  }
+  iree_hal_profile_command_operation_record_t* operations = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(host_allocator, capacity, sizeof(*operations),
+                                                   (void**)&operations));
+  iree_host_size_t count = 0;
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    if (command->barrier_before) {
+      // The recording folds barriers into the command after them; consecutive
+      // barriers collapse into the last one.
+      iree_hal_profile_command_operation_record_t barrier =
+          iree_hal_profile_command_operation_record_default();
+      barrier.type = IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_BARRIER;
+      barrier.flags = IREE_HAL_PROFILE_COMMAND_OPERATION_FLAG_EXECUTION_BARRIER;
+      barrier.command_index = command->barrier_index;
+      barrier.command_buffer_id = command_buffer_id;
+      operations[count++] = barrier;
+    }
+    iree_hal_metal_profile_operation_from_command(command, command_buffer_id,
+                                                  &operations[count++]);
+  }
+  *out_operation_count = count;
+  *out_operations = operations;
   return iree_ok_status();
 }
 

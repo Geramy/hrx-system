@@ -7,7 +7,10 @@
 #include "iree/hal/driver/metal/device.h"
 
 #import <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "iree/async/frontier_tracker.h"
 #include "iree/async/notification.h"
@@ -15,6 +18,7 @@
 #include "iree/hal/driver/metal/builtins.h"
 #include "iree/hal/driver/metal/command_buffer.h"
 #include "iree/hal/driver/metal/executable.h"
+#include "iree/hal/driver/metal/profile.h"
 #include "iree/hal/driver/metal/queue.h"
 #include "iree/hal/driver/metal/semaphore.h"
 #include "iree/hal/driver/metal/slab_provider.h"
@@ -58,6 +62,11 @@ typedef struct iree_hal_metal_device_t {
   // Submission journal enabled by LOOM_METAL_JOURNAL, or NULL. Outlives the
   // queue, whose teardown drains completion handlers that write to it.
   iree_hal_metal_journal_t* journal;
+
+  // Active profiling session, or NULL; see iree_hal_device_profiling_begin.
+  iree_hal_metal_profile_recorder_t* profile_recorder;
+  // Last clock-correlation sample id written in the session.
+  uint64_t profile_clock_sample_id;
 
   iree_host_size_t queue_count;
   iree_hal_metal_queue_t queue;
@@ -480,6 +489,12 @@ static void iree_hal_metal_device_destroy(iree_hal_device_t* base_device) {
 
   iree_hal_allocator_release(device->device_allocator);
   iree_hal_metal_device_clear_topology_info(device);
+  if (device->profile_recorder) {
+    iree_hal_metal_queue_profiling_end(&device->queue);
+    iree_status_ignore(iree_hal_metal_profile_recorder_end(device->profile_recorder));
+    iree_hal_metal_profile_recorder_free(device->profile_recorder);
+    device->profile_recorder = NULL;
+  }
   if (device->queue_count != 0) {
     iree_atomic_ref_count_abort_if_uses(&device->queue.base.resource.ref_count);
     iree_hal_queue_release(&device->queue.base);
@@ -674,18 +689,139 @@ static iree_hal_semaphore_compatibility_t iree_hal_metal_device_query_semaphore_
   return IREE_HAL_SEMAPHORE_COMPATIBILITY_ALL;
 }
 
+// Samples the GPU timestamp domain against the host clocks.
+//
+// sampleTimestamps: documents its CPU value only as "the timestamp on the
+// CPU"; it is classified per sample as mach ticks or nanoseconds of the same
+// uptime clock by whichever host reading it is nearer to, so the record is
+// right on hosts where the two scales differ (24 MHz ticks on Apple silicon).
+static void iree_hal_metal_device_sample_clock(
+    iree_hal_metal_device_t* device, iree_hal_profile_clock_correlation_record_t* out_record) {
+  mach_timebase_info_data_t timebase = {0, 0};
+  mach_timebase_info(&timebase);
+  if (timebase.numer == 0 || timebase.denom == 0) {
+    timebase.numer = timebase.denom = 1;
+  }
+  MTLTimestamp cpu_timestamp = 0;
+  MTLTimestamp gpu_timestamp = 0;
+  const iree_time_t host_time_begin = iree_time_now();
+  const uint64_t ticks_before = mach_absolute_time();
+  [device->device sampleTimestamps:&cpu_timestamp gpuTimestamp:&gpu_timestamp];
+  const uint64_t ticks_after = mach_absolute_time();
+  const iree_time_t host_time_end = iree_time_now();
+  const uint64_t ticks_mid = ticks_before + (ticks_after - ticks_before) / 2;
+  const uint64_t ns_mid = ticks_mid * timebase.numer / timebase.denom;
+  const uint64_t tick_distance =
+      cpu_timestamp > ticks_mid ? cpu_timestamp - ticks_mid : ticks_mid - cpu_timestamp;
+  const uint64_t ns_distance =
+      cpu_timestamp > ns_mid ? cpu_timestamp - ns_mid : ns_mid - cpu_timestamp;
+  const bool cpu_in_ticks = tick_distance <= ns_distance;
+  const uint64_t cpu_ticks =
+      cpu_in_ticks ? cpu_timestamp : cpu_timestamp * timebase.denom / timebase.numer;
+
+  iree_hal_profile_clock_correlation_record_t record =
+      iree_hal_profile_clock_correlation_record_default();
+  record.physical_device_ordinal = 0;
+  record.sample_id = ++device->profile_clock_sample_id;
+  record.flags = IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_CPU_TIMESTAMP |
+                 IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_SYSTEM_TIMESTAMP |
+                 IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_HOST_TIME_BRACKET;
+  if (gpu_timestamp != 0) {
+    record.flags |= IREE_HAL_PROFILE_CLOCK_CORRELATION_FLAG_DEVICE_TICK;
+    record.device_tick = gpu_timestamp;
+  }
+  record.host_cpu_timestamp_ns = cpu_ticks * timebase.numer / timebase.denom;
+  record.host_system_timestamp = cpu_ticks;
+  record.host_system_frequency_hz = 1000000000ull * timebase.denom / timebase.numer;
+  record.host_time_begin_ns = host_time_begin;
+  record.host_time_end_ns = host_time_end;
+  *out_record = record;
+}
+
+static iree_status_t iree_hal_metal_device_write_clock_correlation(
+    iree_hal_metal_device_t* device) {
+  iree_hal_profile_clock_correlation_record_t record;
+  iree_hal_metal_device_sample_clock(device, &record);
+  return iree_hal_metal_profile_recorder_write_clock_correlations(device->profile_recorder, 1,
+                                                                  &record);
+}
+
+// Stage granularity of profiled submissions, from LOOM_METAL_PROFILE_STAGE:
+// "barrier" (default) times each barrier-separated wave with its concurrency
+// intact; "command" times each command alone, serializing waves.
+static iree_status_t iree_hal_metal_device_profile_stage_mode(
+    iree_hal_metal_profile_stage_mode_t* out_mode) {
+  const char* value = getenv("LOOM_METAL_PROFILE_STAGE");
+  return iree_hal_metal_profile_stage_mode_parse(
+      value ? iree_make_cstring_view(value) : iree_string_view_empty(), out_mode);
+}
+
 static iree_status_t iree_hal_metal_device_profiling_begin(
     iree_hal_device_t* base_device, const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id) {
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED, "Metal device profiling is not implemented");
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  if (device->profile_recorder) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "Metal device profiling is already active");
+  }
+  iree_hal_metal_profile_stage_mode_t stage_mode = IREE_HAL_METAL_PROFILE_STAGE_MODE_BARRIER;
+  IREE_RETURN_IF_ERROR(iree_hal_metal_device_profile_stage_mode(&stage_mode));
+
+  iree_hal_metal_profile_recorder_options_t recorder_options;
+  memset(&recorder_options, 0, sizeof(recorder_options));
+  recorder_options.session_id = session_id;
+  recorder_options.device_record = iree_hal_profile_device_record_default();
+  recorder_options.device_record.physical_device_ordinal = 0;
+  recorder_options.device_record.queue_count = (uint32_t)device->queue_count;
+  // Metal reports no GPU timestamp frequency; tools scale ticks by fitting
+  // the clock correlations written at begin, flush, and end.
+  recorder_options.queue_record = iree_hal_profile_queue_record_default();
+  recorder_options.queue_record.physical_device_ordinal = 0;
+  recorder_options.queue_record.queue_ordinal = 0;
+  recorder_options.queue_record.stream_id = 1;
+
+  iree_hal_metal_profile_recorder_t* recorder = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_metal_profile_recorder_allocate(
+      &recorder_options, options, device->host_allocator, &recorder));
+  if (!recorder) {
+    return iree_ok_status();
+  }
+  device->profile_recorder = recorder;
+  device->profile_clock_sample_id = 0;
+  iree_status_t status = iree_hal_metal_queue_profiling_begin(&device->queue, recorder, stage_mode);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_metal_device_write_clock_correlation(device);
+  }
+  if (!iree_status_is_ok(status)) {
+    iree_hal_metal_queue_profiling_end(&device->queue);
+    status = iree_status_join(status, iree_hal_metal_profile_recorder_end(recorder));
+    iree_hal_metal_profile_recorder_free(recorder);
+    device->profile_recorder = NULL;
+  }
+  return status;
 }
 
 static iree_status_t iree_hal_metal_device_profiling_flush(iree_hal_device_t* base_device) {
-  return iree_ok_status();
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  if (!device->profile_recorder) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_metal_device_write_clock_correlation(device));
+  return iree_hal_metal_profile_recorder_flush(device->profile_recorder);
 }
 
 static iree_status_t iree_hal_metal_device_profiling_end(iree_hal_device_t* base_device) {
-  return iree_ok_status();
+  iree_hal_metal_device_t* device = iree_hal_metal_device_cast(base_device);
+  iree_hal_metal_profile_recorder_t* recorder = device->profile_recorder;
+  if (!recorder) {
+    return iree_ok_status();
+  }
+  iree_hal_metal_queue_profiling_end(&device->queue);
+  iree_status_t status = iree_hal_metal_device_write_clock_correlation(device);
+  status = iree_status_join(status, iree_hal_metal_profile_recorder_end(recorder));
+  iree_hal_metal_profile_recorder_free(recorder);
+  device->profile_recorder = NULL;
+  return status;
 }
 
 static const iree_hal_device_vtable_t iree_hal_metal_device_vtable = {

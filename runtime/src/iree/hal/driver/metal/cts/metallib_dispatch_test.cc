@@ -10,9 +10,11 @@
 // GPU-ordered queue chains, and host-deferred waits.
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#include "iree/hal/cts/util/profile_test_util.h"
 #include "iree/hal/cts/util/test_base.h"
 #include "iree/hal/driver/metal/cts/metallib_testdata.h"
 
@@ -426,6 +428,163 @@ TEST_P(MetalMetallibDispatchTest, CommandBufferFillCopyDispatch) {
   const int32_t word = 0x01020102;
   ExpectOutput(output_buffer_, {word, word, word, word});
   ExpectOutput(input_buffer_, {word, word, 30, 400});
+}
+
+// Records two concurrent copies (input->a, input->b), a barrier, a->c, a
+// barrier, and c->d: HAL command indices 0, 1, [2], 3, [4], 5.
+static void RecordProfiledChain(iree_hal_command_buffer_t* command_buffer,
+                                iree_hal_executable_t* executable,
+                                iree_hal_buffer_t* input, iree_hal_buffer_t* a,
+                                iree_hal_buffer_t* b, iree_hal_buffer_t* c,
+                                iree_hal_buffer_t* d,
+                                iree_device_size_t length) {
+  auto dispatch = [&](iree_hal_buffer_t* source, iree_hal_buffer_t* target) {
+    const iree_hal_buffer_ref_t refs[2] = {
+        iree_hal_make_buffer_ref(source, 0, length),
+        iree_hal_make_buffer_ref(target, 0, length),
+    };
+    IREE_ASSERT_OK(iree_hal_command_buffer_dispatch(
+        command_buffer, executable, iree_hal_executable_function_from_index(0),
+        iree_hal_make_static_dispatch_config(1, 1, 1),
+        iree_const_byte_span_empty(), {2, refs}, IREE_HAL_DISPATCH_FLAG_NONE));
+  };
+  IREE_ASSERT_OK(iree_hal_command_buffer_begin(command_buffer));
+  dispatch(input, a);
+  dispatch(input, b);
+  IREE_ASSERT_OK(
+      iree_hal_command_buffer_barrier(command_buffer, &kExecutionBarrier));
+  dispatch(a, c);
+  IREE_ASSERT_OK(
+      iree_hal_command_buffer_barrier(command_buffer, &kExecutionBarrier));
+  dispatch(c, d);
+  IREE_ASSERT_OK(iree_hal_command_buffer_end(command_buffer));
+}
+
+// Timestamps each barrier-separated wave: the two concurrent copies share a
+// stage, and each stage starts no earlier than the previous one ended, which
+// proves the fence replacing the barrier orders the split encoders.
+TEST_P(MetalMetallibDispatchTest, DispatchProfilingTimesBarrierWaves) {
+  Ref<iree_hal_buffer_t> a, b, c, d;
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, a.out()));
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, b.out()));
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, c.out()));
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, d.out()));
+  Ref<iree_hal_command_buffer_t> command_buffer;
+  IREE_ASSERT_OK(CreateCommandBuffer(
+      IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA,
+      IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0,
+      command_buffer.out()));
+  RecordProfiledChain(command_buffer, executable_, input_buffer_, a, b, c, d,
+                      kByteLength);
+
+  TestProfileSink sink = {};
+  TestProfileSinkInitialize(&sink);
+  sink.expected_dispatch_flags =
+      IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER;
+  sink.expected_dispatch_command_indices = {0, 3, 5};
+  DeviceProfilingScope profiling(device_);
+  IREE_ASSERT_OK(profiling.Begin(IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS,
+                                 TestProfileSinkAsBase(&sink)));
+  IREE_ASSERT_OK(SubmitCommandBufferAndWait(command_buffer));
+  IREE_ASSERT_OK(iree_hal_device_profiling_flush(device_));
+  IREE_ASSERT_OK(profiling.End());
+
+  ExpectOutput(b);
+  ExpectOutput(d);
+  EXPECT_EQ(1, sink.begin_count);
+  EXPECT_EQ(1, sink.end_count);
+  EXPECT_GE(sink.executable_metadata_count, 1);
+  EXPECT_GE(sink.command_buffer_metadata_count, 1);
+  ASSERT_EQ(3u, sink.dispatch_events.size());
+  for (size_t i = 0; i < sink.dispatch_events.size(); ++i) {
+    const iree_hal_profile_dispatch_event_t& event = sink.dispatch_events[i];
+    EXPECT_LE(event.start_tick, event.end_tick);
+    EXPECT_EQ(sink.dispatch_events[0].submission_id, event.submission_id);
+    if (i > 0) {
+      EXPECT_GE(event.start_tick, sink.dispatch_events[i - 1].end_tick)
+          << "stage " << i << " overlapped the stage before its barrier";
+    }
+  }
+  // Every command and both barriers are described for wave reconstruction.
+  std::vector<uint32_t> dispatch_indices;
+  std::vector<uint32_t> barrier_indices;
+  for (const auto& operation : sink.command_operations) {
+    if (operation.type == IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_DISPATCH) {
+      dispatch_indices.push_back(operation.command_index);
+    } else if (operation.type ==
+               IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_BARRIER) {
+      barrier_indices.push_back(operation.command_index);
+    }
+  }
+  EXPECT_THAT(dispatch_indices, ContainerEq(std::vector<uint32_t>{0, 1, 3, 5}));
+  EXPECT_THAT(barrier_indices, ContainerEq(std::vector<uint32_t>{2, 4}));
+  EXPECT_FALSE(sink.write_after_end);
+  ExpectDispatchEventsHaveClockMetadata(sink);
+}
+
+// LOOM_METAL_PROFILE_STAGE=command times every command in its own stage.
+TEST_P(MetalMetallibDispatchTest, DispatchProfilingCommandStagesTimeEachKernel) {
+  Ref<iree_hal_buffer_t> a, b, c, d;
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, a.out()));
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, b.out()));
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, c.out()));
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(kByteLength, d.out()));
+  Ref<iree_hal_command_buffer_t> command_buffer;
+  IREE_ASSERT_OK(CreateCommandBuffer(
+      IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA,
+      IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0,
+      command_buffer.out()));
+  RecordProfiledChain(command_buffer, executable_, input_buffer_, a, b, c, d,
+                      kByteLength);
+
+  TestProfileSink sink = {};
+  TestProfileSinkInitialize(&sink);
+  sink.expected_dispatch_flags =
+      IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER;
+  sink.expected_dispatch_command_indices = {0, 1, 3, 5};
+  setenv("LOOM_METAL_PROFILE_STAGE", "command", /*overwrite=*/1);
+  DeviceProfilingScope profiling(device_);
+  iree_status_t status =
+      profiling.Begin(IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS,
+                      TestProfileSinkAsBase(&sink));
+  unsetenv("LOOM_METAL_PROFILE_STAGE");
+  IREE_ASSERT_OK(status);
+  IREE_ASSERT_OK(SubmitCommandBufferAndWait(command_buffer));
+  IREE_ASSERT_OK(profiling.End());
+
+  ExpectOutput(b);
+  ExpectOutput(d);
+  ASSERT_EQ(4u, sink.dispatch_events.size());
+  for (size_t i = 1; i < sink.dispatch_events.size(); ++i) {
+    EXPECT_GE(sink.dispatch_events[i].start_tick,
+              sink.dispatch_events[i - 1].end_tick);
+  }
+}
+
+// Unprofiled submissions after a session ends encode one encoder again and
+// still produce correct results.
+TEST_P(MetalMetallibDispatchTest, DispatchProfilingEndRestoresPlainEncoding) {
+  TestProfileSink sink = {};
+  TestProfileSinkInitialize(&sink);
+  {
+    DeviceProfilingScope profiling(device_);
+    IREE_ASSERT_OK(
+        profiling.Begin(IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS,
+                        TestProfileSinkAsBase(&sink)));
+    IREE_ASSERT_OK(profiling.End());
+  }
+  EXPECT_EQ(0u, sink.dispatch_events.size());
+  SemaphoreList signal(device_, {0}, {1});
+  IREE_ASSERT_OK(iree_hal_queue_dispatch(
+      queue_, iree_hal_semaphore_list_empty(), signal, executable_,
+      iree_hal_executable_function_from_index(0),
+      iree_hal_make_static_dispatch_config(1, 1, 1),
+      iree_const_byte_span_empty(),
+      DirectBindings(input_buffer_, output_buffer_), /*barriers=*/nullptr,
+      IREE_HAL_DISPATCH_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(signal, iree_infinite_timeout(),
+                                              IREE_ASYNC_WAIT_FLAG_NONE));
+  ExpectOutput(output_buffer_);
 }
 
 CTS_REGISTER_TEST_SUITE_WITH_TAGS(MetalMetallibDispatchTest, {"metal"}, {});

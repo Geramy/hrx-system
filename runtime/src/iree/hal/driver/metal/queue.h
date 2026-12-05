@@ -16,9 +16,11 @@
 #include "iree/hal/api.h"
 #include "iree/hal/driver/metal/builtins.h"
 #include "iree/hal/driver/metal/journal.h"
+#include "iree/hal/driver/metal/profile.h"
 
 typedef struct iree_async_proactor_t iree_async_proactor_t;
 typedef struct iree_async_frontier_tracker_t iree_async_frontier_tracker_t;
+typedef struct iree_hal_metal_queue_profile_t iree_hal_metal_queue_profile_t;
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,6 +66,9 @@ typedef struct iree_hal_metal_queue_t {
   // Orders commit with committed-signal publication so a later submission
   // never encodes a GPU wait ahead of its producer.
   iree_slim_mutex_t commit_mutex;
+  // Active profiling session, or NULL. Installed and removed while no work is
+  // in flight (the HAL profiling contract), so submission reads it unlocked.
+  iree_hal_metal_queue_profile_t* profile;
 } iree_hal_metal_queue_t;
 
 iree_status_t iree_hal_metal_queue_initialize(
@@ -75,6 +80,17 @@ iree_status_t iree_hal_metal_queue_initialize(
     iree_hal_metal_queue_t* out_queue);
 
 void iree_hal_metal_queue_deinitialize(iree_hal_metal_queue_t* queue);
+
+// Starts timing submissions for |recorder|, which the device owns and keeps
+// alive until iree_hal_metal_queue_profiling_end. Fails with UNIMPLEMENTED when
+// the device cannot sample timestamps at encoder boundaries.
+iree_status_t iree_hal_metal_queue_profiling_begin(
+    iree_hal_metal_queue_t* queue, iree_hal_metal_profile_recorder_t* recorder,
+    iree_hal_metal_profile_stage_mode_t stage_mode);
+
+// Stops timing submissions and releases session resources. No profiled work
+// may be in flight.
+void iree_hal_metal_queue_profiling_end(iree_hal_metal_queue_t* queue);
 
 // Exposed for the device to create command buffers sharing queue storage.
 static inline iree_arena_block_pool_t* iree_hal_metal_queue_block_pool(

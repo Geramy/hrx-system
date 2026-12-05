@@ -14,6 +14,7 @@
 #include "iree/hal/api.h"
 #include "iree/hal/driver/metal/builtins.h"
 #include "iree/hal/driver/metal/journal.h"
+#include "iree/hal/driver/metal/profile.h"
 #include "iree/hal/utils/resource_set.h"
 
 #ifdef __cplusplus
@@ -47,6 +48,10 @@ typedef struct iree_hal_metal_recording_t {
   bool pending_barrier;
   // Set once the journal has received this recording's kernel histogram.
   iree_atomic_int32_t journal_described;
+  // HAL command index of the barrier behind |pending_barrier|.
+  uint32_t pending_barrier_index;
+  // HAL command index assigned to the next recording call.
+  uint32_t next_command_index;
 } iree_hal_metal_recording_t;
 
 // Initializes an empty recording drawing storage from |block_pool|. When
@@ -126,6 +131,53 @@ iree_status_t iree_hal_metal_recording_encode(
     const iree_hal_metal_builtins_t* builtins,
     id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> staging,
     uint64_t staging_offset, iree_hal_metal_recording_encode_flags_t flags);
+
+// Returns the number of timestamped stages |recording| encodes under |mode|.
+uint32_t iree_hal_metal_recording_count_stages(
+    const iree_hal_metal_recording_t* recording,
+    iree_hal_metal_profile_stage_mode_t mode);
+
+// Resources for a profiled replay that times each stage.
+typedef struct iree_hal_metal_recording_stage_params_t {
+  // Command buffer receiving one compute encoder per stage.
+  id<MTLCommandBuffer> command_buffer;
+  iree_hal_metal_profile_stage_mode_t mode;
+  // Timestamp sample buffers of IREE_HAL_METAL_PROFILE_SAMPLES_PER_BUFFER
+  // samples, enough for every stage (see
+  // iree_hal_metal_profile_sample_buffer_count).
+  NSArray<id<MTLCounterSampleBuffer>>* sample_buffers;
+  // Orders each stage after the previous one, replacing the barrier.
+  id<MTLFence> fence;
+  // Label applied to every encoder, or nil.
+  NSString* label;
+} iree_hal_metal_recording_stage_params_t;
+
+// Encodes |recording| into |params->command_buffer| with one compute encoder
+// per stage, each bracketed by start/end timestamp samples, and fills
+// |stages| with what each stage holds. |stage_capacity| must be at least
+// iree_hal_metal_recording_count_stages(). |resolver->encoder| is replaced by
+// each stage's encoder. Every encoder is ended on return.
+iree_status_t iree_hal_metal_recording_encode_stages(
+    const iree_hal_metal_recording_t* recording,
+    const iree_hal_metal_resolver_t* resolver,
+    const iree_hal_metal_builtins_t* builtins, id<MTLBuffer> staging,
+    uint64_t staging_offset, iree_hal_metal_recording_encode_flags_t flags,
+    const iree_hal_metal_recording_stage_params_t* params,
+    iree_host_size_t stage_capacity, iree_hal_metal_profile_stage_t* stages,
+    iree_host_size_t* out_stage_count);
+
+// Writes executable metadata for every executable |recording| dispatches.
+iree_status_t iree_hal_metal_recording_record_profile_executables(
+    const iree_hal_metal_recording_t* recording,
+    iree_hal_metal_profile_recorder_t* recorder);
+
+// Builds one command-operation record per recorded command, plus a barrier
+// record for each barrier folded into a command. The caller frees
+// |out_operations| with |host_allocator|.
+iree_status_t iree_hal_metal_recording_profile_operations(
+    const iree_hal_metal_recording_t* recording, uint64_t command_buffer_id,
+    iree_allocator_t host_allocator, iree_host_size_t* out_operation_count,
+    iree_hal_profile_command_operation_record_t** out_operations);
 
 // Adds the commands of |recording| to |submission|: dispatches by kernel with
 // their grids, transfer and barrier counts, and the bytes bound to dispatches,
