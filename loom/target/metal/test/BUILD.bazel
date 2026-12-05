@@ -101,6 +101,13 @@ loom_test(
 )
 
 loom_test(
+    name = "wave32_halves_tests",
+    srcs = ["wave32_halves.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "wide_vector_tests",
     srcs = ["wide_vector.loom"],
     execution_profiles = [METAL_HARDWARE_PROFILE],

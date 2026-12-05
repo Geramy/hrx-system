@@ -407,8 +407,15 @@ static iree_status_t loom_metal_forward_fragment_data(
 // A 16x16x16 wave32 product is four 8x8 output tiles, each two native 8x8x8
 // steps over K. Apple's 8x8 fragment gives lane l row r(l) = (l/2)%4 + 4*(l/16)
 // and columns 2*q(l) and 2*q(l)+1 with q(l) = l%2 + 2*((l/8)%2). Operands move
-// between the two layouts with SIMD-group shuffles. Lanes L and L+16 hold the
-// same wave32 row or column, so one shuffle serves two destination groups.
+// between the two layouts with SIMD-group shuffles.
+//
+// Wave32 lanes 16h..16h+15 compute the result rows of parity h from their own
+// lhs and rhs copies, which need not match the other half's. Output tile
+// (h, j) therefore holds the rows of parity h and columns 8j..8j+7, and reads
+// its operands only from half h: native row r of tile h is wave32 row
+// 2*((r + 4h) % 8) + h. Rotating tile 1 by four rows places the two halves'
+// copies of a result element in opposite native halves, so one shuffle per
+// element serves both.
 
 typedef struct loom_metal_wave32_mma_lanes_t {
   // i1: lane / 16 == 0.
@@ -417,21 +424,17 @@ typedef struct loom_metal_wave32_mma_lanes_t {
   loom_value_id_t even;
   // i1: (lane / 8) % 2 == 1, the result tile column of a wave32 lane.
   loom_value_id_t high_column_tile;
-  // i1: (lane / 2) % 4 == s, the native row within a half of the tile.
+  // i1: (lane / 2) % 4 == t, the native row within a half of the tile.
   loom_value_id_t row_round[4];
-  // i1: native row / 2 == s, the wave32 accumulator element of the row.
-  loom_value_id_t row_pair[4];
-  // i32 source lanes for lhs tiles of row block i: 8*i + r + 16*((lane/8)%2).
+  // i1: q == u, the native column pair.
+  loom_value_id_t column_pair[4];
+  // i32 wave32 lane holding the lhs row of this lane's native row in tile h.
   loom_value_id_t lhs_source[2];
-  // i32 source lanes for rhs column 8*j + 2*q + e, from the lane half whose
-  // K window holds this lane's native row.
-  loom_value_id_t rhs_source[2][2];
-  // i32 source lanes for accumulator column 8*j + 2*q + e at the parity of
-  // this lane's native row.
-  loom_value_id_t init_source[2][2];
-  // i32 native lane holding wave32 result row 2*s + lane/16 of this lane's
-  // column, for s in [0, 4).
-  loom_value_id_t result_source[4];
+  // i32 wave32 lane 16*h + 8*j + 2*q + e holding rhs and accumulator column
+  // 8*j + 2*q + e of half h.
+  loom_value_id_t column_source[2][2][2];
+  // i32 native lane holding wave32 result element r of this lane.
+  loom_value_id_t result_source[8];
 } loom_metal_wave32_mma_lanes_t;
 
 typedef struct loom_metal_mma_builder_t {
@@ -553,67 +556,56 @@ static iree_status_t loom_metal_mma_lanes(loom_metal_mma_builder_t* b,
   IREE_RETURN_IF_ERROR(
       loom_metal_mma_equals(b, column_tile, 1, &out->high_column_tile));
 
-  // Native row r = round + 4*half and column pair q = bit0 + 2*column_tile.
-  loom_value_id_t half4 = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t row = LOOM_VALUE_ID_INVALID;
+  // Column pair q = bit0 + 2*column_tile; the native row is round + 4*half.
   loom_value_id_t pair = LOOM_VALUE_ID_INVALID;
   loom_value_id_t column_tile2 = LOOM_VALUE_ID_INVALID;
-  IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, half, 4, &half4));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, round, half4, &row));
   IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, column_tile, 2, &column_tile2));
   IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, bit0, column_tile2, &pair));
-
-  loom_value_id_t row_pair = LOOM_VALUE_ID_INVALID;
-  IREE_RETURN_IF_ERROR(loom_metal_mma_digit(b, row, 2, 0, &row_pair));
-  for (int64_t s = 0; s < 4; ++s) {
+  for (int64_t t = 0; t < 4; ++t) {
     IREE_RETURN_IF_ERROR(
-        loom_metal_mma_equals(b, round, s, &out->row_round[s]));
+        loom_metal_mma_equals(b, round, t, &out->row_round[t]));
     IREE_RETURN_IF_ERROR(
-        loom_metal_mma_equals(b, row_pair, s, &out->row_pair[s]));
+        loom_metal_mma_equals(b, pair, t, &out->column_pair[t]));
   }
 
-  loom_value_id_t lhs_base = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t column_tile16 = LOOM_VALUE_ID_INVALID;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_mma_scale(b, column_tile, 16, &column_tile16));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, row, column_tile16, &lhs_base));
-  for (int64_t i = 0; i < 2; ++i) {
+  // Native row r of tile h is wave32 row 2*((r + 4h) % 8) + h, held by wave32
+  // lane 16*h plus that row: 2*round + 8*half for h = 0 and
+  // 2*round + 8*(1 - half) + 17 for h = 1.
+  loom_value_id_t other_half = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_metal_mma_add_constant(b, half, 1, &other_half));
+  IREE_RETURN_IF_ERROR(loom_metal_mma_digit(b, other_half, 1, 2, &other_half));
+  loom_value_id_t round2 = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, round, 2, &round2));
+  const loom_value_id_t halves[2] = {half, other_half};
+  for (int64_t h = 0; h < 2; ++h) {
+    loom_value_id_t half8 = LOOM_VALUE_ID_INVALID;
     loom_value_id_t source = LOOM_VALUE_ID_INVALID;
+    IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, halves[h], 8, &half8));
+    IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, round2, half8, &source));
+    IREE_RETURN_IF_ERROR(loom_metal_mma_add_constant(b, source, 17 * h, &source));
     IREE_RETURN_IF_ERROR(
-        loom_metal_mma_add_constant(b, lhs_base, 8 * i, &source));
-    IREE_RETURN_IF_ERROR(
-        loom_metal_mma_lane_i32(b, source, &out->lhs_source[i]));
+        loom_metal_mma_lane_i32(b, source, &out->lhs_source[h]));
   }
 
   loom_value_id_t column = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t half16 = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t parity = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t parity16 = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t rhs_base = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t init_base = LOOM_VALUE_ID_INVALID;
   IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, pair, 2, &column));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, half, 16, &half16));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_digit(b, round, 1, 2, &parity));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, parity, 16, &parity16));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, column, half16, &rhs_base));
-  IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, column, parity16, &init_base));
-  for (int64_t j = 0; j < 2; ++j) {
-    for (int64_t e = 0; e < 2; ++e) {
-      loom_value_id_t source = LOOM_VALUE_ID_INVALID;
-      IREE_RETURN_IF_ERROR(
-          loom_metal_mma_add_constant(b, rhs_base, 8 * j + e, &source));
-      IREE_RETURN_IF_ERROR(
-          loom_metal_mma_lane_i32(b, source, &out->rhs_source[j][e]));
-      IREE_RETURN_IF_ERROR(
-          loom_metal_mma_add_constant(b, init_base, 8 * j + e, &source));
-      IREE_RETURN_IF_ERROR(
-          loom_metal_mma_lane_i32(b, source, &out->init_source[j][e]));
+  for (int64_t h = 0; h < 2; ++h) {
+    for (int64_t j = 0; j < 2; ++j) {
+      for (int64_t e = 0; e < 2; ++e) {
+        loom_value_id_t source = LOOM_VALUE_ID_INVALID;
+        IREE_RETURN_IF_ERROR(loom_metal_mma_add_constant(
+            b, column, 16 * h + 8 * j + e, &source));
+        IREE_RETURN_IF_ERROR(
+            loom_metal_mma_lane_i32(b, source, &out->column_source[h][j][e]));
+      }
     }
   }
 
-  // The native lane holding row rn and column pair qn is
-  // qn%2 + 2*(rn%4) + 8*(qn/2) + 16*(rn/4). A wave32 lane's result column
-  // L%16 has column pair (L/2)%4, which is |round|.
+  // Wave32 result element r of a lane in half p is native row (r + 4p) % 8 of
+  // tile p, at the lane's column pair (lane/2)%4 = |round|. The native lane
+  // holding row rn and column pair qn is qn%2 + 2*(rn%4) + 8*(qn/2) +
+  // 16*(rn/4), so the source is round%2 + 8*(round/2) + 2*(r%4) +
+  // 16*((r/4) xor p).
   loom_value_id_t round_low = LOOM_VALUE_ID_INVALID;
   loom_value_id_t round_high = LOOM_VALUE_ID_INVALID;
   loom_value_id_t round_base = LOOM_VALUE_ID_INVALID;
@@ -622,21 +614,15 @@ static iree_status_t loom_metal_mma_lanes(loom_metal_mma_builder_t* b,
   IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, round_high, 8, &round_high));
   IREE_RETURN_IF_ERROR(
       loom_metal_mma_add(b, round_low, round_high, &round_base));
-  for (int64_t s = 0; s < 4; ++s) {
-    loom_value_id_t result_row = LOOM_VALUE_ID_INVALID;
-    IREE_RETURN_IF_ERROR(
-        loom_metal_mma_add_constant(b, half, 2 * s, &result_row));
-    loom_value_id_t row_low = LOOM_VALUE_ID_INVALID;
-    loom_value_id_t row_high = LOOM_VALUE_ID_INVALID;
-    IREE_RETURN_IF_ERROR(loom_metal_mma_digit(b, result_row, 1, 4, &row_low));
-    IREE_RETURN_IF_ERROR(loom_metal_mma_digit(b, result_row, 4, 0, &row_high));
-    IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, row_low, 2, &row_low));
-    IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, row_high, 16, &row_high));
+  for (int64_t r = 0; r < 8; ++r) {
+    loom_value_id_t half16 = LOOM_VALUE_ID_INVALID;
     loom_value_id_t source = LOOM_VALUE_ID_INVALID;
-    IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, round_base, row_low, &source));
-    IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, source, row_high, &source));
+    IREE_RETURN_IF_ERROR(loom_metal_mma_scale(b, halves[r / 4], 16, &half16));
+    IREE_RETURN_IF_ERROR(loom_metal_mma_add(b, round_base, half16, &source));
     IREE_RETURN_IF_ERROR(
-        loom_metal_mma_lane_i32(b, source, &out->result_source[s]));
+        loom_metal_mma_add_constant(b, source, 2 * (r % 4), &source));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_mma_lane_i32(b, source, &out->result_source[r]));
   }
   return iree_ok_status();
 }
@@ -758,6 +744,8 @@ static iree_status_t loom_metal_rewrite_wave32_mma(loom_rewriter_t* rewriter,
   const loom_type_t f32 = loom_type_scalar(LOOM_SCALAR_TYPE_F32);
   const loom_type_t f16x2 =
       loom_type_shaped_1d(LOOM_TYPE_VECTOR, LOOM_SCALAR_TYPE_F16, 2, 0);
+  const loom_type_t f16x4 =
+      loom_type_shaped_1d(LOOM_TYPE_VECTOR, LOOM_SCALAR_TYPE_F16, 4, 0);
   const loom_type_t f32x2 =
       loom_type_shaped_1d(LOOM_TYPE_VECTOR, LOOM_SCALAR_TYPE_F32, 2, 0);
   const loom_type_t f32x4 =
@@ -780,75 +768,86 @@ static iree_status_t loom_metal_rewrite_wave32_mma(loom_rewriter_t* rewriter,
         loom_metal_mma_extract(&b, loom_vector_mma_rhs(op), k, f16, &rhs[k]));
   }
 
-  // lhs tile (i, p): the lane needs K = 8p + 2q and 8p + 2q + 1 of wave32 row
-  // 8i + r. With q = 2*h + u, the row holder in half h provides K = 8p + 4h +
-  // 2u and 8p + 4h + 2u + 1 in round u.
+  // lhs tile (h, s): the lane needs K = 8s + 2q and 8s + 2q + 1 of its native
+  // row's wave32 row in half h. In round u every lane offers K = 2u, 2u + 1,
+  // 8 + 2u and 8 + 2u + 1, covering both K steps.
+  loom_value_id_t lhs_holder[4];
+  for (int64_t u = 0; u < 4; ++u) {
+    const loom_value_id_t values[4] = {lhs[2 * u], lhs[2 * u + 1],
+                                       lhs[8 + 2 * u], lhs[8 + 2 * u + 1]};
+    IREE_RETURN_IF_ERROR(
+        loom_metal_mma_pack(&b, values, 4, f16x4, &lhs_holder[u]));
+  }
   loom_value_id_t lhs_tiles[2][2];
-  for (int64_t p = 0; p < 2; ++p) {
-    loom_value_id_t holder[2];
-    for (int64_t u = 0; u < 2; ++u) {
-      loom_value_id_t pair[2];
-      for (int64_t e = 0; e < 2; ++e) {
-        IREE_RETURN_IF_ERROR(loom_metal_mma_half_element(
-            &b, &lanes, lhs, 8 * p + 2 * u + e, 4, f16, &pair[e]));
-      }
-      IREE_RETURN_IF_ERROR(loom_metal_mma_pack(&b, pair, 2, f16x2, &holder[u]));
+  for (int64_t h = 0; h < 2; ++h) {
+    loom_value_id_t rounds[4];
+    for (int64_t u = 0; u < 4; ++u) {
+      IREE_RETURN_IF_ERROR(loom_metal_mma_shuffle(
+          &b, lhs_holder[u], lanes.lhs_source[h], f16x4, &rounds[u]));
     }
-    for (int64_t i = 0; i < 2; ++i) {
-      loom_value_id_t round[2];
-      for (int64_t u = 0; u < 2; ++u) {
-        IREE_RETURN_IF_ERROR(loom_metal_mma_shuffle(
-            &b, holder[u], lanes.lhs_source[i], f16x2, &round[u]));
-      }
-      loom_value_id_t tile = LOOM_VALUE_ID_INVALID;
-      IREE_RETURN_IF_ERROR(loom_metal_mma_select(&b, lanes.even, round[0],
-                                                 round[1], f16x2, &tile));
-      IREE_RETURN_IF_ERROR(loom_metal_mma_fragment(
-          &b, LOOM_VECTOR_ROLE_LHS, tile, eight, f16x2, &lhs_tiles[i][p]));
-    }
-  }
-
-  // rhs tile (p, j): the lane needs K = 8p + r of columns 8j + 2q + e. In
-  // round s the column holder in half h provides (K = s + 4h, K = 8 + s + 4h),
-  // so the lane reads half r/4 in round r%4 and gets both K tiles at once.
-  loom_value_id_t rhs_holder[4];
-  for (int64_t s = 0; s < 4; ++s) {
-    loom_value_id_t pair[2];
+    loom_value_id_t row = LOOM_VALUE_ID_INVALID;
     IREE_RETURN_IF_ERROR(
-        loom_metal_mma_half_element(&b, &lanes, rhs, s, 4, f16, &pair[0]));
-    IREE_RETURN_IF_ERROR(
-        loom_metal_mma_half_element(&b, &lanes, rhs, 8 + s, 4, f16, &pair[1]));
-    IREE_RETURN_IF_ERROR(
-        loom_metal_mma_pack(&b, pair, 2, f16x2, &rhs_holder[s]));
-  }
-  loom_value_id_t rhs_tiles[2][2];
-  for (int64_t j = 0; j < 2; ++j) {
-    loom_value_id_t columns[2];
-    for (int64_t e = 0; e < 2; ++e) {
-      loom_value_id_t rounds[4];
-      for (int64_t s = 0; s < 4; ++s) {
-        IREE_RETURN_IF_ERROR(loom_metal_mma_shuffle(
-            &b, rhs_holder[s], lanes.rhs_source[j][e], f16x2, &rounds[s]));
-      }
-      IREE_RETURN_IF_ERROR(loom_metal_mma_select4(&b, lanes.row_round, rounds,
-                                                  f16x2, &columns[e]));
-    }
-    for (int64_t p = 0; p < 2; ++p) {
+        loom_metal_mma_select4(&b, lanes.column_pair, rounds, f16x4, &row));
+    for (int64_t s = 0; s < 2; ++s) {
       loom_value_id_t pair[2];
       for (int64_t e = 0; e < 2; ++e) {
         IREE_RETURN_IF_ERROR(
-            loom_metal_mma_extract(&b, columns[e], p, f16, &pair[e]));
+            loom_metal_mma_extract(&b, row, 2 * s + e, f16, &pair[e]));
       }
       loom_value_id_t tile = LOOM_VALUE_ID_INVALID;
       IREE_RETURN_IF_ERROR(loom_metal_mma_pack(&b, pair, 2, f16x2, &tile));
       IREE_RETURN_IF_ERROR(loom_metal_mma_fragment(
-          &b, LOOM_VECTOR_ROLE_RHS, tile, eight, f16x2, &rhs_tiles[p][j]));
+          &b, LOOM_VECTOR_ROLE_LHS, tile, eight, f16x2, &lhs_tiles[h][s]));
     }
   }
 
-  // Accumulator tile (i, j): the lane needs row 8i + r of columns 8j + 2q + e.
-  // Wave32 holds that row in half r%2 at element 4i + r/2. In round s each
-  // holder provides elements (s, 4 + s), covering both row blocks.
+  // rhs tile (h, s, j): the lane needs K = 8s + r of columns 8j + 2q + e of
+  // half h, with native row r = round + 4*(lane/16). In round t every lane
+  // offers K = t, 4 + t, 8 + t and 12 + t.
+  loom_value_id_t rhs_holder[4];
+  for (int64_t t = 0; t < 4; ++t) {
+    const loom_value_id_t values[4] = {rhs[t], rhs[4 + t], rhs[8 + t],
+                                       rhs[12 + t]};
+    IREE_RETURN_IF_ERROR(
+        loom_metal_mma_pack(&b, values, 4, f16x4, &rhs_holder[t]));
+  }
+  loom_value_id_t rhs_tiles[2][2][2];
+  for (int64_t h = 0; h < 2; ++h) {
+    for (int64_t j = 0; j < 2; ++j) {
+      loom_value_id_t columns[2][2];
+      for (int64_t e = 0; e < 2; ++e) {
+        loom_value_id_t rounds[4];
+        for (int64_t t = 0; t < 4; ++t) {
+          IREE_RETURN_IF_ERROR(loom_metal_mma_shuffle(
+              &b, rhs_holder[t], lanes.column_source[h][j][e], f16x4,
+              &rounds[t]));
+        }
+        loom_value_id_t column = LOOM_VALUE_ID_INVALID;
+        IREE_RETURN_IF_ERROR(loom_metal_mma_select4(&b, lanes.row_round, rounds,
+                                                    f16x4, &column));
+        loom_value_id_t elements[4];
+        for (int64_t v = 0; v < 4; ++v) {
+          IREE_RETURN_IF_ERROR(
+              loom_metal_mma_extract(&b, column, v, f16, &elements[v]));
+        }
+        for (int64_t s = 0; s < 2; ++s) {
+          IREE_RETURN_IF_ERROR(loom_metal_mma_half_element(
+              &b, &lanes, elements, 2 * s, 1, f16, &columns[s][e]));
+        }
+      }
+      for (int64_t s = 0; s < 2; ++s) {
+        loom_value_id_t tile = LOOM_VALUE_ID_INVALID;
+        IREE_RETURN_IF_ERROR(
+            loom_metal_mma_pack(&b, columns[s], 2, f16x2, &tile));
+        IREE_RETURN_IF_ERROR(loom_metal_mma_fragment(
+            &b, LOOM_VECTOR_ROLE_RHS, tile, eight, f16x2, &rhs_tiles[h][s][j]));
+      }
+    }
+  }
+
+  // Accumulator tile (h, j): the lane needs columns 8j + 2q + e of half h at
+  // wave32 element (r + 4h) % 8 = round + 4*((lane/16) xor h). In round t
+  // every lane offers elements t and 4 + t.
   loom_value_id_t init_tiles[2][2];
   if (loom_metal_mma_init_is_splat(module, init)) {
     loom_value_id_t scalar = LOOM_VALUE_ID_INVALID;
@@ -856,79 +855,90 @@ static iree_status_t loom_metal_rewrite_wave32_mma(loom_rewriter_t* rewriter,
     const loom_value_id_t pair[2] = {scalar, scalar};
     loom_value_id_t tile = LOOM_VALUE_ID_INVALID;
     IREE_RETURN_IF_ERROR(loom_metal_mma_pack(&b, pair, 2, f32x2, &tile));
-    for (int64_t i = 0; i < 2; ++i) {
+    for (int64_t h = 0; h < 2; ++h) {
       for (int64_t j = 0; j < 2; ++j) {
         IREE_RETURN_IF_ERROR(loom_metal_mma_fragment(
-            &b, LOOM_VECTOR_ROLE_INIT, tile, eight, f32x2, &init_tiles[i][j]));
+            &b, LOOM_VECTOR_ROLE_INIT, tile, eight, f32x2, &init_tiles[h][j]));
       }
     }
   } else {
     loom_value_id_t init_holder[4];
-    for (int64_t s = 0; s < 4; ++s) {
+    for (int64_t t = 0; t < 4; ++t) {
       loom_value_id_t pair[2];
-      IREE_RETURN_IF_ERROR(loom_metal_mma_extract(&b, init, s, f32, &pair[0]));
+      IREE_RETURN_IF_ERROR(loom_metal_mma_extract(&b, init, t, f32, &pair[0]));
       IREE_RETURN_IF_ERROR(
-          loom_metal_mma_extract(&b, init, 4 + s, f32, &pair[1]));
+          loom_metal_mma_extract(&b, init, 4 + t, f32, &pair[1]));
       IREE_RETURN_IF_ERROR(
-          loom_metal_mma_pack(&b, pair, 2, f32x2, &init_holder[s]));
+          loom_metal_mma_pack(&b, pair, 2, f32x2, &init_holder[t]));
     }
-    loom_value_id_t columns[2][2];
-    for (int64_t j = 0; j < 2; ++j) {
-      for (int64_t e = 0; e < 2; ++e) {
-        loom_value_id_t rounds[4];
-        for (int64_t s = 0; s < 4; ++s) {
-          IREE_RETURN_IF_ERROR(loom_metal_mma_shuffle(
-              &b, init_holder[s], lanes.init_source[j][e], f32x2, &rounds[s]));
-        }
-        IREE_RETURN_IF_ERROR(loom_metal_mma_select4(&b, lanes.row_pair, rounds,
-                                                    f32x2, &columns[j][e]));
-      }
-    }
-    for (int64_t i = 0; i < 2; ++i) {
+    for (int64_t h = 0; h < 2; ++h) {
       for (int64_t j = 0; j < 2; ++j) {
         loom_value_id_t pair[2];
         for (int64_t e = 0; e < 2; ++e) {
-          IREE_RETURN_IF_ERROR(
-              loom_metal_mma_extract(&b, columns[j][e], i, f32, &pair[e]));
+          loom_value_id_t rounds[4];
+          for (int64_t t = 0; t < 4; ++t) {
+            IREE_RETURN_IF_ERROR(loom_metal_mma_shuffle(
+                &b, init_holder[t], lanes.column_source[h][j][e], f32x2,
+                &rounds[t]));
+          }
+          loom_value_id_t column = LOOM_VALUE_ID_INVALID;
+          IREE_RETURN_IF_ERROR(loom_metal_mma_select4(
+              &b, lanes.row_round, rounds, f32x2, &column));
+          loom_value_id_t elements[2];
+          for (int64_t v = 0; v < 2; ++v) {
+            IREE_RETURN_IF_ERROR(
+                loom_metal_mma_extract(&b, column, v, f32, &elements[v]));
+          }
+          IREE_RETURN_IF_ERROR(loom_metal_mma_select(
+              &b, lanes.low_half, elements[h], elements[1 - h], f32,
+              &pair[e]));
         }
         loom_value_id_t tile = LOOM_VALUE_ID_INVALID;
         IREE_RETURN_IF_ERROR(loom_metal_mma_pack(&b, pair, 2, f32x2, &tile));
         IREE_RETURN_IF_ERROR(loom_metal_mma_fragment(
-            &b, LOOM_VECTOR_ROLE_INIT, tile, eight, f32x2, &init_tiles[i][j]));
+            &b, LOOM_VECTOR_ROLE_INIT, tile, eight, f32x2, &init_tiles[h][j]));
       }
     }
   }
 
   // Two native steps per output tile, in increasing K.
   loom_value_id_t result_tiles[2][2];
-  for (int64_t i = 0; i < 2; ++i) {
+  for (int64_t h = 0; h < 2; ++h) {
     for (int64_t j = 0; j < 2; ++j) {
-      loom_value_id_t accumulator = init_tiles[i][j];
-      for (int64_t p = 0; p < 2; ++p) {
+      loom_value_id_t accumulator = init_tiles[h][j];
+      for (int64_t s = 0; s < 2; ++s) {
         loom_op_t* mma = NULL;
         IREE_RETURN_IF_ERROR(loom_vector_mma_build(
-            b.builder, 0, lhs_tiles[i][p], rhs_tiles[p][j], accumulator, f32x2,
-            b.location, &mma));
+            b.builder, 0, lhs_tiles[h][s], rhs_tiles[h][s][j], accumulator,
+            f32x2, b.location, &mma));
         accumulator = loom_vector_mma_result(mma);
       }
-      result_tiles[i][j] = accumulator;
+      result_tiles[h][j] = accumulator;
     }
   }
 
-  // Wave32 result element e of lane L is row 2e + L/16 of column L%16: tile
-  // (e/4, (L/8)%2) at native element L%2, held by result_source[e%4]. Each
-  // holder offers both column tiles of row block e/4.
-  loom_value_id_t result_holder[2];
-  for (int64_t i = 0; i < 2; ++i) {
+  // Wave32 result element r of lane L is tile (L/16, (L/8)%2) at native
+  // element L%2 of lane result_source[r]. Elements r < 4 of half p come from
+  // native half p and elements r >= 4 from native half 1 - p, so a native
+  // lane offers tile h = (lane/16) xor (r/4); each holder carries both column
+  // tiles.
+  loom_value_id_t tile_holder[2];
+  for (int64_t h = 0; h < 2; ++h) {
     loom_value_id_t values[4];
     for (int64_t j = 0; j < 2; ++j) {
       for (int64_t e = 0; e < 2; ++e) {
-        IREE_RETURN_IF_ERROR(loom_metal_mma_extract(&b, result_tiles[i][j], e,
+        IREE_RETURN_IF_ERROR(loom_metal_mma_extract(&b, result_tiles[h][j], e,
                                                     f32, &values[2 * j + e]));
       }
     }
     IREE_RETURN_IF_ERROR(
-        loom_metal_mma_pack(&b, values, 4, f32x4, &result_holder[i]));
+        loom_metal_mma_pack(&b, values, 4, f32x4, &tile_holder[h]));
+  }
+  loom_value_id_t result_holder[2];
+  for (int64_t block = 0; block < 2; ++block) {
+    IREE_RETURN_IF_ERROR(loom_metal_mma_select(
+        &b, lanes.low_half, tile_holder[block], tile_holder[1 - block], f32x4,
+        &result_holder[block]));
   }
   loom_value_id_t result[LOOM_METAL_WAVE32_RESULT_ELEMENTS];
   for (int64_t element = 0; element < LOOM_METAL_WAVE32_RESULT_ELEMENTS;
@@ -936,7 +946,7 @@ static iree_status_t loom_metal_rewrite_wave32_mma(loom_rewriter_t* rewriter,
     loom_value_id_t row = LOOM_VALUE_ID_INVALID;
     IREE_RETURN_IF_ERROR(
         loom_metal_mma_shuffle(&b, result_holder[element / 4],
-                               lanes.result_source[element % 4], f32x4, &row));
+                               lanes.result_source[element], f32x4, &row));
     loom_value_id_t values[4];
     for (int64_t v = 0; v < 4; ++v) {
       IREE_RETURN_IF_ERROR(loom_metal_mma_extract(&b, row, v, f32, &values[v]));

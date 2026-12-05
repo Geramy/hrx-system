@@ -1394,9 +1394,25 @@ iree_status_t loom_vector_to_scalar_build_result_fragment_coordinate_terms(
   return iree_ok_status();
 }
 
+// Number of distinct lanes holding a source role whose logical extent is
+// |logical_element_count|, or zero when the role does not cover a whole
+// number of lanes or packs a compressed reduction axis.
+static uint32_t loom_vector_to_scalar_mma_source_participant_count(
+    const loom_matrix_fragment_role_layout_t* role_layout,
+    uint32_t logical_element_count) {
+  if (role_layout->coordinate_element_count == 0 ||
+      role_layout->reduction_group.storage_element_count !=
+          role_layout->reduction_group.logical_element_count ||
+      logical_element_count % role_layout->coordinate_element_count != 0) {
+    return 0;
+  }
+  return logical_element_count / role_layout->coordinate_element_count;
+}
+
 static iree_status_t loom_vector_to_scalar_mma_build_reduction_source_element(
     loom_vector_to_scalar_state_t* state,
     const loom_matrix_fragment_role_layout_t* role_layout,
+    uint32_t participant_count, loom_vector_to_scalar_index_term_t lane_id,
     loom_vector_to_scalar_index_term_t block,
     loom_vector_to_scalar_index_term_t row,
     loom_vector_to_scalar_index_term_t column, uint16_t reduction,
@@ -1410,9 +1426,32 @@ static iree_status_t loom_vector_to_scalar_mma_build_reduction_source_element(
           [LOOM_MATRIX_FRAGMENT_COORDINATE_DIMENSION_REDUCTION] =
               loom_vector_to_scalar_static_term(reduction),
       };
-  return loom_vector_to_scalar_mma_build_inverse_coordinate_terms(
+  IREE_RETURN_IF_ERROR(loom_vector_to_scalar_mma_build_inverse_coordinate_terms(
       state, role_layout, coordinates, out_source_lane,
-      out_payload_element_index);
+      out_payload_element_index));
+  // A source role held by fewer lanes than the wave repeats in each group of
+  // |participant_count| lanes, and each group computes its own result lanes
+  // from its own copy (RDNA3 wave32 WMMA: lanes 16-31 produce the odd result
+  // rows from their own lhs/rhs). Kernels may place different data in each
+  // copy, so a result lane reads the copy in its own group.
+  const uint32_t wave_size = state->matrix_fragment_layout->wave_size;
+  if (participant_count == 0 || participant_count >= wave_size ||
+      wave_size % participant_count != 0) {
+    return iree_ok_status();
+  }
+  const loom_vector_to_scalar_index_term_t participants =
+      loom_vector_to_scalar_static_term(participant_count);
+  loom_vector_to_scalar_index_term_t group = {0};
+  IREE_RETURN_IF_ERROR(loom_vector_to_scalar_build_term_binary(
+      state, LOOM_VECTOR_TO_SCALAR_INDEX_BINARY_DIV, lane_id, participants,
+      &group));
+  loom_vector_to_scalar_index_term_t group_base = {0};
+  IREE_RETURN_IF_ERROR(loom_vector_to_scalar_build_term_binary(
+      state, LOOM_VECTOR_TO_SCALAR_INDEX_BINARY_MUL, group, participants,
+      &group_base));
+  return loom_vector_to_scalar_build_term_binary(
+      state, LOOM_VECTOR_TO_SCALAR_INDEX_BINARY_ADD, *out_source_lane,
+      group_base, out_source_lane);
 }
 
 static iree_status_t loom_vector_to_scalar_mma_broadcast_physical_lane(
@@ -1485,19 +1524,30 @@ static iree_status_t loom_vector_to_scalar_mma_build_distributed_lane(
 
   const loom_scalar_type_t accumulator_element_type =
       loom_type_element_type(accumulator_type);
+  const loom_matrix_fragment_tile_shape_t tile = layout->tile_shape;
+  const uint32_t lhs_participants =
+      loom_vector_to_scalar_mma_source_participant_count(
+          layout->lhs, (uint32_t)tile.block_count * tile.result_row_count *
+                           tile.reduction_count);
+  const uint32_t rhs_participants =
+      loom_vector_to_scalar_mma_source_participant_count(
+          layout->rhs, (uint32_t)tile.block_count * tile.reduction_count *
+                           tile.result_column_count);
   for (int64_t reduction = 0; reduction < k; ++reduction) {
     loom_vector_to_scalar_index_term_t lhs_source_lane = {0};
     loom_vector_to_scalar_index_term_t lhs_payload_element_index = {0};
     IREE_RETURN_IF_ERROR(
         loom_vector_to_scalar_mma_build_reduction_source_element(
-            state, layout->lhs, block, row, column, (uint16_t)reduction,
-            &lhs_source_lane, &lhs_payload_element_index));
+            state, layout->lhs, lhs_participants, lane_id, block, row, column,
+            (uint16_t)reduction, &lhs_source_lane,
+            &lhs_payload_element_index));
     loom_vector_to_scalar_index_term_t rhs_source_lane = {0};
     loom_vector_to_scalar_index_term_t rhs_payload_element_index = {0};
     IREE_RETURN_IF_ERROR(
         loom_vector_to_scalar_mma_build_reduction_source_element(
-            state, layout->rhs, block, row, column, (uint16_t)reduction,
-            &rhs_source_lane, &rhs_payload_element_index));
+            state, layout->rhs, rhs_participants, lane_id, block, row, column,
+            (uint16_t)reduction, &rhs_source_lane,
+            &rhs_payload_element_index));
 
     loom_value_id_t lhs_lane = LOOM_VALUE_ID_INVALID;
     loom_value_id_t rhs_lane = LOOM_VALUE_ID_INVALID;
