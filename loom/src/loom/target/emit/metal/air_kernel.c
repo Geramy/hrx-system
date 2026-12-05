@@ -1210,16 +1210,26 @@ typedef struct loom_metal_air_packet_t {
   bool bfloat_operands;
   // True when the bf16 result was computed in float and rounds back to i16.
   bool narrow_bfloat_result;
+  // True when every float result is exactly representable in bf16, so the
+  // narrowing keeps the upper half of the float encoding without rounding.
+  bool exact_bfloat_result;
 } loom_metal_air_packet_t;
 
 static iree_status_t loom_metal_air_bfloat_narrow(
     loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
     loom_metal_air_value_t value, loom_metal_air_value_t* out_value);
 
+static iree_status_t loom_metal_air_bfloat_truncate(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t value, loom_metal_air_value_t* out_value);
+
 static iree_status_t loom_metal_air_finish(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     loom_metal_air_value_t value) {
-  if (packet->narrow_bfloat_result) {
+  if (packet->exact_bfloat_result) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_bfloat_truncate(state, packet->block, value, &value));
+  } else if (packet->narrow_bfloat_result) {
     IREE_RETURN_IF_ERROR(
         loom_metal_air_bfloat_narrow(state, packet->block, value, &value));
   }
@@ -1383,6 +1393,54 @@ static iree_status_t loom_metal_air_bfloat_narrow(
       air, block, LOOM_METAL_AIR_BINOP_LSHR, 0, chosen, half_shift, &chosen));
   return loom_metal_air_build_cast(air, block, LOOM_METAL_AIR_CAST_TRUNC,
                                    chosen, bits_type, out_value);
+}
+
+// Returns the i16 encoding of a float value known to be exactly representable
+// in bf16: its low 16 encoding bits are zero, so no rounding is needed.
+static iree_status_t loom_metal_air_bfloat_truncate(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t value, loom_metal_air_value_t* out_value) {
+  loom_metal_air_module_t* air = state->air;
+  const loom_metal_air_type_t type = loom_metal_air_value_type(air, value);
+  loom_metal_air_type_t word_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t bits_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_like(state, type, state->i32_type, &word_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_like(state, type, state->i16_type, &bits_type));
+  loom_metal_air_value_t half_shift = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int_like(state, word_type, 16u, &half_shift));
+  loom_metal_air_value_t bits = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      air, block, LOOM_METAL_AIR_CAST_BITCAST, value, word_type, &bits));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(
+      air, block, LOOM_METAL_AIR_BINOP_LSHR, 0, bits, half_shift, &bits));
+  return loom_metal_air_build_cast(air, block, LOOM_METAL_AIR_CAST_TRUNC, bits,
+                                   bits_type, out_value);
+}
+
+// True when |packet| converts integers that bf16 represents exactly: every
+// value of an integer of at most 8 bits fits the 8-bit bf16 significand.
+static bool loom_metal_air_converts_bfloat_exact_integer(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet) {
+  if (packet->ref != METAL_AIR_CORE_DESCRIPTOR_REF_SITOFP &&
+      packet->ref != METAL_AIR_CORE_DESCRIPTOR_REF_UITOFP) {
+    return false;
+  }
+  const loom_type_t type = loom_module_value_type(
+      state->module, loom_op_const_operands(packet->op)[0]);
+  if (!loom_type_is_register(type)) {
+    return false;
+  }
+  const loom_type_t* value_type = loom_type_register_value_type(type);
+  if (value_type == NULL ||
+      !(loom_type_is_scalar(*value_type) || loom_type_is_vector(*value_type))) {
+    return false;
+  }
+  const int32_t bit_width =
+      loom_scalar_type_bitwidth(loom_type_element_type(*value_type));
+  return bit_width > 0 && bit_width <= 8;
 }
 
 // Number minimum or maximum of two i16-carried bf16 operands, computed on
@@ -4182,6 +4240,8 @@ static iree_status_t loom_metal_air_widen_bfloat_operands(
     IREE_RETURN_IF_ERROR(loom_metal_air_type_like(
         state, packet->result_type, float_element, &packet->result_type));
     packet->narrow_bfloat_result = true;
+    packet->exact_bfloat_result =
+        loom_metal_air_converts_bfloat_exact_integer(state, packet);
   }
   return iree_ok_status();
 }
