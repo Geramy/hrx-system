@@ -108,6 +108,7 @@ iree_status_t iree_hal_metal_recording_reset(iree_hal_metal_recording_t* recordi
   recording->command_count = 0;
   recording->staging_length = 0;
   recording->pending_barrier = false;
+  iree_atomic_store(&recording->journal_described, 0, iree_memory_order_relaxed);
   return iree_ok_status();
 }
 
@@ -657,6 +658,48 @@ static uint64_t iree_hal_metal_bound_length(iree_hal_buffer_ref_t ref,
   }
   const iree_device_size_t byte_length = iree_hal_buffer_byte_length(buffer);
   return byte_length > offset ? byte_length - offset : 0;
+}
+
+iree_status_t iree_hal_metal_recording_journal_kernels(
+    iree_hal_metal_recording_t* recording, iree_hal_metal_journal_t* journal,
+    uint64_t sequence, iree_allocator_t host_allocator) {
+  int32_t expected = 0;
+  if (!iree_atomic_compare_exchange_strong(&recording->journal_described, &expected, 1,
+                                           iree_memory_order_relaxed,
+                                           iree_memory_order_relaxed)) {
+    return iree_ok_status();
+  }
+  iree_host_size_t dispatch_count = 0;
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    dispatch_count += command->type == IREE_HAL_METAL_COMMAND_DISPATCH;
+  }
+  if (!dispatch_count) {
+    return iree_ok_status();
+  }
+  iree_hal_metal_journal_kernel_count_t* kernels = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(host_allocator, dispatch_count * sizeof(*kernels), (void**)&kernels));
+  iree_host_size_t kernel_count = 0;
+  for (const iree_hal_metal_command_t* command = recording->head; command;
+       command = command->next) {
+    if (command->type != IREE_HAL_METAL_COMMAND_DISPATCH) {
+      continue;
+    }
+    const iree_string_view_t name = iree_hal_metal_command_name(command);
+    iree_host_size_t i = 0;
+    while (i < kernel_count && !iree_string_view_equal(kernels[i].name, name)) {
+      ++i;
+    }
+    if (i == kernel_count) {
+      kernels[kernel_count++] = (iree_hal_metal_journal_kernel_count_t){.name = name, .count = 0};
+    }
+    ++kernels[i].count;
+  }
+  iree_hal_metal_journal_record_kernels(journal, sequence, (uint32_t)dispatch_count, kernel_count,
+                                        kernels);
+  iree_allocator_free(host_allocator, kernels);
+  return iree_ok_status();
 }
 
 void iree_hal_metal_recording_summarize(const iree_hal_metal_recording_t* recording,

@@ -395,6 +395,47 @@ TEST(MetalJournalTest, TruncatesOversizedRecords) {
   std::remove(path.c_str());
 }
 
+// The full histogram splits across records without breaking an entry, and
+// every entry appears exactly once in first-dispatch order.
+TEST(MetalJournalTest, KernelHistogramSplitsAcrossRecords) {
+  const std::string path = TempPath("kernel_histogram");
+  iree_hal_metal_journal_options_t options = Options(path, 0, 0);
+  iree_hal_metal_journal_t* journal = nullptr;
+  IREE_ASSERT_OK(iree_hal_metal_journal_create(
+      &options, iree_allocator_system(), &journal));
+  std::vector<std::string> names;
+  std::vector<iree_hal_metal_journal_kernel_count_t> kernels;
+  for (int i = 0; i < 120; ++i) {
+    names.push_back("flash_next_kernel_with_a_long_name_" + std::to_string(i));
+  }
+  for (int i = 0; i < 120; ++i) {
+    kernels.push_back({iree_make_string_view(names[i].data(), names[i].size()),
+                       static_cast<uint32_t>(i + 1)});
+  }
+  iree_hal_metal_journal_record_kernels(journal, 7, 7260, kernels.size(),
+                                        kernels.data());
+  iree_hal_metal_journal_destroy(journal);
+
+  const auto records = LinesWithEvent(ReadLines(path), "kernels");
+  ASSERT_GT(records.size(), 1u);
+  std::string joined;
+  for (size_t i = 0; i < records.size(); ++i) {
+    EXPECT_THAT(records[i], HasSubstr(" seq=7 part=" + std::to_string(i) +
+                                      " dispatches=7260 distinct=120 list="));
+    EXPECT_LE(records[i].size(),
+              static_cast<size_t>(IREE_HAL_METAL_JOURNAL_MAX_RECORD_LENGTH));
+    EXPECT_EQ(records[i].find(" truncated=1"), std::string::npos);
+    const size_t list = records[i].find(" list=") + 6;
+    joined += (joined.empty() ? "" : ",") + records[i].substr(list);
+  }
+  std::string expected;
+  for (int i = 0; i < 120; ++i) {
+    expected += (i ? "," : "") + names[i] + "*" + std::to_string(i + 1);
+  }
+  EXPECT_EQ(joined, expected);
+  std::remove(path.c_str());
+}
+
 // Drives the watchdog policy with explicit times; the 60 s threshold keeps
 // the watchdog thread itself from reporting during the test.
 TEST(MetalJournalTest, WatchdogReportsAndRepeats) {

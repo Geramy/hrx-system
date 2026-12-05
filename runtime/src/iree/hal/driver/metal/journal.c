@@ -934,6 +934,41 @@ void iree_hal_metal_journal_record_commit(
 #endif  // __APPLE__
 }
 
+void iree_hal_metal_journal_record_kernels(
+    iree_hal_metal_journal_t* journal, uint64_t sequence,
+    uint32_t dispatch_count, iree_host_size_t kernel_count,
+    const iree_hal_metal_journal_kernel_count_t* kernels) {
+  iree_host_size_t next = 0;
+  uint32_t part = 0;
+  do {
+    iree_hal_metal_journal_line_t line;
+    iree_hal_metal_journal_line_begin(journal, "kernels", &line);
+    iree_hal_metal_journal_line_append_u64(&line, "seq", sequence);
+    iree_hal_metal_journal_line_append_u64(&line, "part", part++);
+    iree_hal_metal_journal_line_append_u64(&line, "dispatches", dispatch_count);
+    iree_hal_metal_journal_line_append_u64(&line, "distinct", kernel_count);
+    iree_hal_metal_journal_line_append(&line, " list=", 6);
+    // Entries never split across records; 24 bytes covers "*count" and ",".
+    bool first = true;
+    while (next < kernel_count) {
+      const iree_string_view_t name = kernels[next].name;
+      if (line.length + name.size + 24 > iree_hal_metal_journal_line_capacity() &&
+          !first) {
+        break;
+      }
+      if (!first) {
+        iree_hal_metal_journal_line_append_char(&line, ',');
+      }
+      iree_hal_metal_journal_line_append(&line, name.data, name.size);
+      iree_hal_metal_journal_line_appendf(&line, "*%u", kernels[next].count);
+      first = false;
+      ++next;
+    }
+    iree_hal_metal_journal_emit(journal, &line, IREE_HAL_METAL_JOURNAL_SYNC_NONE,
+                                IREE_HAL_METAL_JOURNAL_SEVERITY_INFO);
+  } while (next < kernel_count);
+}
+
 void iree_hal_metal_journal_record_commit_slow(
     iree_hal_metal_journal_t* journal,
     const iree_hal_metal_journal_ticket_t* ticket, iree_duration_t duration) {

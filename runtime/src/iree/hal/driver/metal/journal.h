@@ -241,6 +241,15 @@ void iree_hal_metal_journal_submission_initialize(
 
 // Counts one dispatch of |name|, deduplicating by name, and records its grid
 // while fewer than IREE_HAL_METAL_JOURNAL_MAX_GRIDS have been recorded.
+// Writes the complete dispatch-kernel histogram of the submission with
+// sequence |sequence| as one or more "kernels" records (part=i), each holding
+// "name*count" entries in first-dispatch order. Emitted once per recording so
+// replays cost nothing; the commit record names only the first kernels.
+void iree_hal_metal_journal_record_kernels(
+    iree_hal_metal_journal_t* journal, uint64_t sequence,
+    uint32_t dispatch_count, iree_host_size_t kernel_count,
+    const iree_hal_metal_journal_kernel_count_t* kernels);
+
 void iree_hal_metal_journal_submission_add_dispatch(
     iree_hal_metal_journal_submission_t* submission, iree_string_view_t name,
     const uint32_t workgroup_count[3], const uint32_t workgroup_size[3],

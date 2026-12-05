@@ -45,6 +45,8 @@ typedef struct iree_hal_metal_recording_t {
   // Set when a barrier was recorded since the last command; consumed by the
   // next command.
   bool pending_barrier;
+  // Set once the journal has received this recording's kernel histogram.
+  iree_atomic_int32_t journal_described;
 } iree_hal_metal_recording_t;
 
 // Initializes an empty recording drawing storage from |block_pool|. When
@@ -129,6 +131,12 @@ iree_status_t iree_hal_metal_recording_encode(
 // their grids, transfer and barrier counts, and the bytes bound to dispatches,
 // resolving binding-table references through |binding_table|. Kernel names
 // are borrowed from executables the recording retains.
+// Writes the recording's full kernel histogram to |journal| the first time it
+// is called for this recording (until the next reset); later calls do nothing.
+iree_status_t iree_hal_metal_recording_journal_kernels(
+    iree_hal_metal_recording_t* recording, iree_hal_metal_journal_t* journal,
+    uint64_t sequence, iree_allocator_t host_allocator);
+
 void iree_hal_metal_recording_summarize(
     const iree_hal_metal_recording_t* recording,
     iree_hal_buffer_binding_table_t binding_table,

@@ -565,6 +565,13 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
         journal_submission.inflight_count =
             iree_atomic_load(&queue->gpu_inflight_count, iree_memory_order_relaxed);
         iree_hal_metal_journal_record_commit(journal, &journal_ticket, &journal_submission);
+        if (journal_submission.kernel_count > IREE_HAL_METAL_JOURNAL_MAX_KERNELS - 1 ||
+            journal_submission.overflow_dispatch_count) {
+          // The histogram is diagnostic; failing to record it never fails work.
+          iree_status_ignore(iree_hal_metal_recording_journal_kernels(
+              (iree_hal_metal_recording_t*)recording, journal, journal_ticket.sequence,
+              queue->host_allocator));
+        }
         commit_start_time = iree_time_now();
       }
       const iree_hal_metal_journal_ticket_t completion_ticket = journal_ticket;
