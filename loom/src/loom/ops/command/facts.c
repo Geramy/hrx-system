@@ -8,6 +8,7 @@
 
 #include "loom/ir/module.h"
 #include "loom/ops/command/ops.h"
+#include "loom/ops/command/parameter.h"
 #include "loom/ops/view/reference.h"
 
 iree_status_t loom_command_parameter_facts(
@@ -18,7 +19,7 @@ iree_status_t loom_command_parameter_facts(
       loom_module_value_type(module, loom_command_parameter_result(op));
   return loom_view_reference_make_unplaced_view(
       context, module, loom_command_parameter_result(op), operand_facts[0],
-      result_type, &result_facts[0]);
+      result_type, LOOM_COMMAND_PARAMETER_MINIMUM_ALIGNMENT, &result_facts[0]);
 }
 
 iree_status_t loom_command_parameter_base_facts(

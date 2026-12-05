@@ -14,6 +14,7 @@
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
 #include "loom/runtime/command/format.h"
+#include "loom/runtime/command/hal_command_buffer.h"
 
 namespace loom {
 namespace {
@@ -451,6 +452,28 @@ TEST(CmdProgramTest, ParsesCanonicalProgram) {
   EXPECT_EQ(parameter.byte_offset, 256u);
   EXPECT_EQ(parameter.byte_length, 128u);
   EXPECT_EQ(parameter.minimum_alignment, 256u);
+}
+
+// Kernels compiled against the program assume every parameter starts at its
+// recorded alignment. A parameter root bound below it is rejected before any
+// command is recorded.
+TEST(CmdProgramTest, CommandBufferRejectsMisalignedParameterRoot) {
+  const std::vector<uint8_t> data = BuildValidProgram();
+  loom_cmd_program_t program = {};
+  IREE_ASSERT_OK(loom_cmd_program_parse(AsByteSpan(data), &program));
+  ASSERT_EQ(program.requirements.fixed_buffer_count, 1u);
+  const iree_hal_buffer_binding_t fixed_bindings[1] = {
+      {/*buffer=*/nullptr, /*offset=*/64, /*length=*/512},
+  };
+  iree_hal_command_buffer_t* command_buffer = nullptr;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_cmd_program_hal_command_buffer_create(
+          /*queue_family=*/nullptr, IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT,
+          &program, /*range=*/nullptr, IREE_ARRAYSIZE(fixed_bindings),
+          fixed_bindings, program.requirements.entry_count,
+          /*entries=*/nullptr, iree_allocator_system(), &command_buffer));
+  EXPECT_EQ(command_buffer, nullptr);
 }
 
 TEST(CmdProgramTest, IteratesCanonicalBarrierWavesOnce) {

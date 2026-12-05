@@ -14,14 +14,9 @@
 #include "loom/ir/facts.h"
 #include "loom/ir/module.h"
 #include "loom/ops/command/ops.h"
+#include "loom/ops/command/parameter.h"
 #include "loom/util/adaptive_sort.h"
 #include "loom/util/walk.h"
-
-enum {
-  // Parameter starts use a deterministic source-order layout with enough
-  // alignment for wide device loads and direct transfer operations.
-  LOOM_CMD_PARAMETER_DEFAULT_ALIGNMENT = 256,
-};
 
 typedef struct loom_cmd_parameter_source_row_t {
   // command.parameter result mapped by the resulting placement row.
@@ -378,7 +373,7 @@ static iree_status_t loom_cmd_parameter_visit(
       .required_byte_length = (uint64_t)exact_byte_length,
       .minimum_alignment =
           iree_max(view_reference.minimum_alignment,
-                   (uint64_t)LOOM_CMD_PARAMETER_DEFAULT_ALIGNMENT),
+                   (uint64_t)LOOM_COMMAND_PARAMETER_MINIMUM_ALIGNMENT),
   };
   loom_module_value_ordinal_scratch_set(
       build->module, result_value,
@@ -608,7 +603,7 @@ iree_status_t loom_cmd_parameter_layout_build(
         (loom_cmd_program_parameter_root_t){
             .fixed_buffer_index = fixed_buffer_index,
             .required_byte_length = 0,
-            .minimum_alignment = LOOM_CMD_PARAMETER_DEFAULT_ALIGNMENT,
+            .minimum_alignment = LOOM_COMMAND_PARAMETER_MINIMUM_ALIGNMENT,
         };
   }
 

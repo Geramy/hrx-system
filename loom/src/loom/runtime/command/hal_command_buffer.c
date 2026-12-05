@@ -442,6 +442,32 @@ static iree_status_t loom_cmd_program_hal_record(
   return status;
 }
 
+// Rejects a fixed parameter root bound at an offset its parameters' recorded
+// alignment does not divide. The allocation base comes from a pool reservation
+// of at least that alignment, so the offset decides the device address.
+static iree_status_t loom_cmd_program_hal_check_parameter_roots(
+    const loom_cmd_program_t* program,
+    const iree_hal_buffer_binding_t* fixed_bindings) {
+  for (uint32_t i = 0; i < program->parameter_roots.count; ++i) {
+    const loom_cmd_program_parameter_root_t root =
+        loom_cmd_program_parameter_root_at(program, i);
+    const iree_hal_buffer_binding_t* binding =
+        &fixed_bindings[root.fixed_buffer_index];
+    iree_device_size_t offset = binding->offset;
+    if (binding->buffer != NULL) {
+      offset += iree_hal_buffer_byte_offset(binding->buffer);
+    }
+    if ((offset & (root.minimum_alignment - 1)) != 0) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "parameter root %u in fixed buffer %u is bound at offset %" PRIdsz
+          ", which breaks its %" PRIu64 "-byte alignment",
+          i, root.fixed_buffer_index, offset, root.minimum_alignment);
+    }
+  }
+  return iree_ok_status();
+}
+
 iree_status_t loom_cmd_program_hal_command_buffer_create(
     const iree_hal_queue_family_t* queue_family,
     iree_hal_command_buffer_mode_t mode, const loom_cmd_program_t* program,
@@ -457,6 +483,8 @@ iree_status_t loom_cmd_program_hal_command_buffer_create(
         IREE_STATUS_INVALID_ARGUMENT,
         "command resource counts do not match requirements");
   }
+  IREE_RETURN_IF_ERROR(
+      loom_cmd_program_hal_check_parameter_roots(program, fixed_bindings));
   IREE_TRACE_ZONE_BEGIN(z0);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, entry_count);
   loom_cmd_program_hal_layout_t* layouts = NULL;

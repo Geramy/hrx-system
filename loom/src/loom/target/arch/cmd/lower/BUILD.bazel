@@ -122,6 +122,7 @@ loom_cc_library(
         "//loom/src/loom/ir",
         "//loom/src/loom/ir:facts",
         "//loom/src/loom/ops/command",
+        "//loom/src/loom/ops/command:parameter",
         "//loom/src/loom/runtime/command:program",
         "//loom/src/loom/target/arch/cmd:abi_layout",
         "//loom/src/loom/util:adaptive_sort",

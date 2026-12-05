@@ -40,6 +40,11 @@ loom_cc_library(
 )
 
 loom_cc_library(
+    name = "parameter",
+    hdrs = ["parameter.h"],
+)
+
+loom_cc_library(
     name = "canonicalize",
     srcs = ["canonicalize.c"],
     deps = [
@@ -72,6 +77,7 @@ loom_generated_cc_library(
     deps = [
         ":builders",
         ":canonicalize",
+        ":parameter",
         "//loom/src/loom/error:emitter",
         "//loom/src/loom/error:error_defs",
         "//loom/src/loom/error:parameter",

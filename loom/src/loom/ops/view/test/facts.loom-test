@@ -854,8 +854,9 @@ func.def @finite_storage_or_zero(%condition: i1, %buffer: buffer) -> (i1) {
 // ====
 
 // Named parameters retain source storage properties without claiming a known
-// position or absolute alignment inside that storage. Derived offsets are
-// exact relative to the parameter result, including through view refinement.
+// position inside that storage. They start at the parameter alignment the
+// command program places every parameter at. Derived offsets are exact
+// relative to the parameter result, including through view refinement.
 kernel.entry.decl @observe(%root: i1, %scope: i1, %space: i64, %alignment: i64, %offset_lo: i64, %offset_hi: i64, %length: i64)
 
 command.def @parameter_reference() launch(%parameters: buffer) {
@@ -884,7 +885,7 @@ command.def @parameter_reference() launch(%parameters: buffer) {
   %root = scalar.constant true : i1
   %scope = scalar.constant true : i1
   %space = scalar.constant 1 : i64
-  %root_alignment = scalar.constant 1 : i64
+  %root_alignment = scalar.constant 256 : i64
   %offset_lo = scalar.constant 40 : i64
   %offset_hi = scalar.constant 40 : i64
   %length = scalar.constant 8 : i64

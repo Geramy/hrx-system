@@ -103,3 +103,121 @@ kernel.def retain @copy_rows() {
   vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
   kernel.return
 }
+
+// ====
+
+// Every command.parameter view starts at the parameter alignment the command
+// program places it at. A weight passed whole, or as a subview at a multiple of
+// that alignment, keeps it in the published kernel.
+// RUN: emit command-program @weights kernels
+
+kernel.def @scale_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%weight_arg: buffer, %output_arg: buffer) {
+  %origin = index.constant 0 : offset
+  %weight = buffer.view %weight_arg[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %weight[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+command.def public @weights() launch(%parameters: buffer, %output: buffer) {
+  %first = command.parameter %parameters, "blk.0.weight" : view<64xi16>
+  %stacked = command.parameter %parameters, "blk.1.weight" : view<4x64xi16>
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %row = view.subview %stacked[%c2, %c0] : view<4x64xi16> -> view<1x64xi16>
+  kernel.launch @scale_rows(%first, %output) : (view<64xi16>, buffer)
+  kernel.launch @scale_rows(%row, %output) : (view<1x64xi16>, buffer)
+  command.return
+}
+
+// ----
+low.func.def public retain target<cmd.core> abi(command_program) abi_layout({entry_count = 1, executable_count = 1, fixed_buffer_count = 1, rebindable_binding_count = 1}) @weights() asm {
+  %22 = resource<command_input> {index = 0, source_type = buffer} : reg<cmd.buffer>
+  %23 = resource<command_input> {index = 0, source_type = buffer} : reg<cmd.binding>
+  %24 = resource<command_input> {index = 0, source_type = index} : reg<cmd.executable>
+  %25 = resource<command_input> {index = 0, source_type = index} : reg<cmd.entry>
+  %26 = cmd.constant.u64 0
+  %27 = cmd.constant.u64 -1
+  %28 = cmd.constant.u64 512
+  %29 = cmd.constant.u64 128
+  %30 = cmd.constant.u64 256
+  %31 = cmd.constant.u32 1
+  cmd.dispatch.direct<%24, %25>[%31, %31, %31](%22, %26, %29, %23, %26, %27)
+  cmd.dispatch.direct.barrier<%24, %25>[%31, %31, %31](%22, %28, %29, %23, %26, %27)
+  return
+}
+kernel.def retain @scale_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%weight_arg: buffer, %output_arg: buffer) {
+  %3 = buffer.assume.alignment %weight_arg {minimum_alignment = 256} : buffer
+  %origin = index.constant 0 : offset
+  %weight = buffer.view %3[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %weight[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+// ====
+
+// A subview one 128-byte row into a parameter keeps only the alignment of its
+// offset.
+// RUN: emit command-program @offset_weights kernels
+
+kernel.def @scale_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%weight_arg: buffer, %output_arg: buffer) {
+  %origin = index.constant 0 : offset
+  %weight = buffer.view %weight_arg[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %weight[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}
+
+command.def public @offset_weights() launch(%parameters: buffer, %output: buffer) {
+  %first = command.parameter %parameters, "blk.0.weight" : view<64xi16>
+  %stacked = command.parameter %parameters, "blk.1.weight" : view<4x64xi16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %row = view.subview %stacked[%c1, %c0] : view<4x64xi16> -> view<1x64xi16>
+  kernel.launch @scale_rows(%first, %output) : (view<64xi16>, buffer)
+  kernel.launch @scale_rows(%row, %output) : (view<1x64xi16>, buffer)
+  command.return
+}
+
+// ----
+low.func.def public retain target<cmd.core> abi(command_program) abi_layout({entry_count = 1, executable_count = 1, fixed_buffer_count = 1, rebindable_binding_count = 1}) @offset_weights() asm {
+  %22 = resource<command_input> {index = 0, source_type = buffer} : reg<cmd.buffer>
+  %23 = resource<command_input> {index = 0, source_type = buffer} : reg<cmd.binding>
+  %24 = resource<command_input> {index = 0, source_type = index} : reg<cmd.executable>
+  %25 = resource<command_input> {index = 0, source_type = index} : reg<cmd.entry>
+  %26 = cmd.constant.u64 0
+  %27 = cmd.constant.u64 -1
+  %28 = cmd.constant.u64 384
+  %29 = cmd.constant.u64 128
+  %30 = cmd.constant.u64 256
+  %31 = cmd.constant.u64 512
+  %32 = cmd.constant.u32 1
+  cmd.dispatch.direct<%24, %25>[%32, %32, %32](%22, %26, %29, %23, %26, %27)
+  cmd.dispatch.direct.barrier<%24, %25>[%32, %32, %32](%22, %28, %29, %23, %26, %27)
+  return
+}
+kernel.def retain @scale_rows() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%weight_arg: buffer, %output_arg: buffer) {
+  %3 = buffer.assume.alignment %weight_arg {minimum_alignment = 128} : buffer
+  %origin = index.constant 0 : offset
+  %weight = buffer.view %3[%origin] : buffer -> view<64xi16>
+  %output = buffer.view %output_arg[%origin] : buffer -> view<64xi16>
+  %value = vector.load %weight[0] : view<64xi16> -> vector<8xi16>
+  vector.store %value, %output[0] : vector<8xi16>, view<64xi16>
+  kernel.return
+}

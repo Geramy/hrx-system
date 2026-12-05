@@ -719,7 +719,9 @@ iree_status_t loom_view_reference_make_buffer_view(
 iree_status_t loom_view_reference_make_unplaced_view(
     loom_fact_context_t* context, const loom_module_t* module,
     loom_value_id_t result_value_id, loom_value_facts_t buffer_facts,
-    loom_type_t result_type, loom_value_facts_t* out) {
+    loom_type_t result_type, uint64_t minimum_alignment,
+    loom_value_facts_t* out) {
+  IREE_ASSERT(iree_is_power_of_two_uint64(minimum_alignment));
   loom_value_fact_buffer_reference_t buffer_reference =
       loom_view_default_buffer_reference(LOOM_VALUE_ID_INVALID);
   (void)loom_value_facts_query_buffer_reference(context, buffer_facts,
@@ -729,6 +731,9 @@ iree_status_t loom_view_reference_make_unplaced_view(
   view_reference.footprint_byte_length = loom_view_footprint_facts(
       context, module, result_type, view_reference.static_element_byte_count,
       /*address_layout=*/NULL);
+  view_reference.minimum_alignment = minimum_alignment;
+  view_reference.root_minimum_alignment_log2 =
+      (uint8_t)iree_math_count_trailing_zeros_u64(minimum_alignment);
   view_reference.memory_space = buffer_reference.memory_space;
   view_reference.alias_scope_id = buffer_reference.alias_scope_id;
   view_reference.restrict_access = buffer_reference.restrict_access;

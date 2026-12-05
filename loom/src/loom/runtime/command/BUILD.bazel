@@ -49,6 +49,7 @@ loom_cc_test(
     name = "program_test",
     srcs = ["program_test.cc"],
     deps = [
+        ":hal_command_buffer",
         ":program",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base:core_headers",
