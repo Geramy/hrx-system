@@ -221,18 +221,16 @@ static bool loom_metal_matrix_is_index_constant(const loom_module_t* module,
   return attr.kind == LOOM_ATTR_I64 && attr.i64 == expected;
 }
 
-// True when |value_id| is a 16-element f16 payload whose fragment facts name
-// |role| over a 16x16 matrix. The shuffle realization would also take bf16,
-// but loses to the reference path on decode kernels whose accumulators are
-// carried between products (bd-28z.8.21.9), so bf16 stays on the reference
-// path until accumulators stay in the native layout.
+// True when |value_id| is a 16-element f16 or bf16 payload whose fragment
+// facts name |role| over a 16x16 matrix.
 static bool loom_metal_matrix_is_wave32_source(
     const loom_module_t* module, const loom_value_fact_table_t* fact_table,
     loom_value_id_t value_id, loom_vector_fragment_role_flags_t role) {
   const loom_type_t type = loom_module_value_type(module, value_id);
   uint64_t count = 0;
+  const loom_scalar_type_t element = loom_type_element_type(type);
   if (!loom_type_is_vector(type) ||
-      loom_type_element_type(type) != LOOM_SCALAR_TYPE_F16 ||
+      (element != LOOM_SCALAR_TYPE_F16 && element != LOOM_SCALAR_TYPE_BF16) ||
       !loom_type_static_element_count(type, &count) || count != 16) {
     return false;
   }
@@ -263,7 +261,11 @@ static bool loom_metal_matrix_is_wave32_accumulator(const loom_module_t* module,
 bool loom_metal_matrix_is_wave32_mma(const loom_module_t* module,
                                      const loom_value_fact_table_t* fact_table,
                                      const loom_op_t* op) {
-  if (!loom_vector_mma_isa(op) || fact_table == NULL) {
+  if (!loom_vector_mma_isa(op) || fact_table == NULL ||
+      loom_type_element_type(
+          loom_module_value_type(module, loom_vector_mma_lhs(op))) !=
+          loom_type_element_type(
+              loom_module_value_type(module, loom_vector_mma_rhs(op)))) {
     return false;
   }
   return loom_metal_matrix_is_wave32_accumulator(module,

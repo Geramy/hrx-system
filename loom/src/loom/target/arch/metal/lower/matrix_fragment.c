@@ -375,6 +375,11 @@ typedef enum loom_metal_matrix_type_e {
   LOOM_METAL_MATRIX_TYPE_F32X8,
   LOOM_METAL_MATRIX_TYPE_I32X4,
   LOOM_METAL_MATRIX_TYPE_F16X16,
+  LOOM_METAL_MATRIX_TYPE_BF16,
+  LOOM_METAL_MATRIX_TYPE_BF16X2,
+  LOOM_METAL_MATRIX_TYPE_BF16X4,
+  LOOM_METAL_MATRIX_TYPE_BF16X8,
+  LOOM_METAL_MATRIX_TYPE_BF16X16,
   LOOM_METAL_MATRIX_TYPE_COUNT_,
 } loom_metal_matrix_type_t;
 
@@ -419,6 +424,11 @@ static iree_status_t loom_metal_matrix_emitter_initialize(
       [LOOM_METAL_MATRIX_TYPE_F32X8] = {LOOM_SCALAR_TYPE_F32, 8},
       [LOOM_METAL_MATRIX_TYPE_I32X4] = {LOOM_SCALAR_TYPE_I32, 4},
       [LOOM_METAL_MATRIX_TYPE_F16X16] = {LOOM_SCALAR_TYPE_F16, 16},
+      [LOOM_METAL_MATRIX_TYPE_BF16] = {LOOM_SCALAR_TYPE_BF16, 0},
+      [LOOM_METAL_MATRIX_TYPE_BF16X2] = {LOOM_SCALAR_TYPE_BF16, 2},
+      [LOOM_METAL_MATRIX_TYPE_BF16X4] = {LOOM_SCALAR_TYPE_BF16, 4},
+      [LOOM_METAL_MATRIX_TYPE_BF16X8] = {LOOM_SCALAR_TYPE_BF16, 8},
+      [LOOM_METAL_MATRIX_TYPE_BF16X16] = {LOOM_SCALAR_TYPE_BF16, 16},
   };
   for (int i = 0; i < LOOM_METAL_MATRIX_TYPE_COUNT_; ++i) {
     const loom_type_t value_type =
@@ -809,17 +819,49 @@ static iree_status_t loom_metal_matrix_gather_columns(
   return iree_ok_status();
 }
 
+// Element types of an lhs or rhs source: f16 or bf16. Conversions move
+// 16-bit elements in pairs, so both share one layout and one conversion.
+typedef struct loom_metal_matrix_source_types_t {
+  loom_metal_matrix_type_t scalar;
+  loom_metal_matrix_type_t pair;
+  loom_metal_matrix_type_t quad;
+  loom_metal_matrix_type_t octet;
+  loom_metal_matrix_type_t sixteen;
+} loom_metal_matrix_source_types_t;
+
+static const loom_metal_matrix_source_types_t kMetalMatrixSourceF16Types = {
+    .scalar = LOOM_METAL_MATRIX_TYPE_F16,
+    .pair = LOOM_METAL_MATRIX_TYPE_F16X2,
+    .quad = LOOM_METAL_MATRIX_TYPE_F16X4,
+    .octet = LOOM_METAL_MATRIX_TYPE_F16X8,
+    .sixteen = LOOM_METAL_MATRIX_TYPE_F16X16,
+};
+static const loom_metal_matrix_source_types_t kMetalMatrixSourceBF16Types = {
+    .scalar = LOOM_METAL_MATRIX_TYPE_BF16,
+    .pair = LOOM_METAL_MATRIX_TYPE_BF16X2,
+    .quad = LOOM_METAL_MATRIX_TYPE_BF16X4,
+    .octet = LOOM_METAL_MATRIX_TYPE_BF16X8,
+    .sixteen = LOOM_METAL_MATRIX_TYPE_BF16X16,
+};
+
+// Returns the source element types of lhs or rhs element type |element|.
+static loom_metal_matrix_source_types_t loom_metal_matrix_source_types(
+    loom_scalar_type_t element) {
+  return element == LOOM_SCALAR_TYPE_BF16 ? kMetalMatrixSourceBF16Types
+                                          : kMetalMatrixSourceF16Types;
+}
+
 // lhs: native lane l needs K = 8kb + 2q + c of row 2r + p of A_p, held by
 // wave32 lane 16p + 2r + p. Holder u of a source offers K = 8kb + 2u + c at
 // element 2kb + c. Round t reads half 0 when q == t and half 1 when
 // q == t ^ 2, so a source of half p offers holder t ^ 2p. Four shuffles.
 static iree_status_t loom_metal_matrix_convert_lhs(
-    loom_metal_matrix_emitter_t* e, loom_value_id_t wave32,
-    loom_value_id_t* out_native) {
+    loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
+    loom_value_id_t wave32, loom_value_id_t* out_native) {
   loom_value_id_t elements[16];
   for (int64_t k = 0; k < 16; ++k) {
-    IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
-        e, wave32, k, LOOM_METAL_MATRIX_TYPE_F16, &elements[k]));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_extract(e, wave32, k, types.scalar, &elements[k]));
   }
   loom_value_id_t holders[4];
   for (int64_t u = 0; u < 4; ++u) {
@@ -829,8 +871,8 @@ static iree_status_t loom_metal_matrix_convert_lhs(
         values[2 * kb + c] = elements[8 * kb + 2 * u + c];
       }
     }
-    IREE_RETURN_IF_ERROR(loom_metal_matrix_pack(
-        e, values, 4, LOOM_METAL_MATRIX_TYPE_F16X4, &holders[u]));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_pack(e, values, 4, types.quad, &holders[u]));
   }
   loom_value_id_t high_half = LOOM_VALUE_ID_INVALID;
   IREE_RETURN_IF_ERROR(
@@ -850,10 +892,9 @@ static iree_status_t loom_metal_matrix_convert_lhs(
   for (int64_t t = 0; t < 4; ++t) {
     loom_value_id_t offered = LOOM_VALUE_ID_INVALID;
     IREE_RETURN_IF_ERROR(loom_metal_matrix_select(
-        e, high_half, holders[t ^ 2], holders[t], LOOM_METAL_MATRIX_TYPE_F16X4,
-        &offered));
+        e, high_half, holders[t ^ 2], holders[t], types.quad, &offered));
     IREE_RETURN_IF_ERROR(loom_metal_matrix_shuffle(
-        e, offered, sources[t >> 1], LOOM_METAL_MATRIX_TYPE_F16X4, &rounds[t]));
+        e, offered, sources[t >> 1], types.quad, &rounds[t]));
   }
   loom_value_id_t pair_bit0 = LOOM_VALUE_ID_INVALID;
   loom_value_id_t pair_bit1 = LOOM_VALUE_ID_INVALID;
@@ -869,30 +910,28 @@ static iree_status_t loom_metal_matrix_convert_lhs(
     };
     loom_value_id_t tile_pair = LOOM_VALUE_ID_INVALID;
     IREE_RETURN_IF_ERROR(loom_metal_matrix_select4(
-        e, pair_bit0, pair_bit1, ordered, LOOM_METAL_MATRIX_TYPE_F16X4,
-        &tile_pair));
+        e, pair_bit0, pair_bit1, ordered, types.quad, &tile_pair));
     for (int64_t kb = 0; kb < 2; ++kb) {
       for (int64_t c = 0; c < 2; ++c) {
         IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
-            e, tile_pair, 2 * kb + c, LOOM_METAL_MATRIX_TYPE_F16,
+            e, tile_pair, 2 * kb + c, types.scalar,
             &native[loom_metal_matrix_lhs_element(p, kb) + c]));
       }
     }
   }
-  return loom_metal_matrix_pack(e, native, 8, LOOM_METAL_MATRIX_TYPE_F16X8,
-                                out_native);
+  return loom_metal_matrix_pack(e, native, 8, types.octet, out_native);
 }
 
 // rhs: native lane l needs K = 8kb + r of column 8j + 2q + c of B_p. Holder
 // h of a source offers K = 8kb + 4h + s at element 4kb + s, shuffled as four
 // 32-bit words. Eight shuffles.
 static iree_status_t loom_metal_matrix_convert_rhs(
-    loom_metal_matrix_emitter_t* e, loom_value_id_t wave32,
-    loom_value_id_t* out_native) {
+    loom_metal_matrix_emitter_t* e, loom_metal_matrix_source_types_t types,
+    loom_value_id_t wave32, loom_value_id_t* out_native) {
   loom_value_id_t elements[16];
   for (int64_t k = 0; k < 16; ++k) {
-    IREE_RETURN_IF_ERROR(loom_metal_matrix_extract(
-        e, wave32, k, LOOM_METAL_MATRIX_TYPE_F16, &elements[k]));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_extract(e, wave32, k, types.scalar, &elements[k]));
   }
   loom_value_id_t holders[2];
   for (int64_t h = 0; h < 2; ++h) {
@@ -902,16 +941,16 @@ static iree_status_t loom_metal_matrix_convert_rhs(
         values[4 * kb + s] = elements[8 * kb + 4 * h + s];
       }
     }
-    IREE_RETURN_IF_ERROR(loom_metal_matrix_pack(
-        e, values, 8, LOOM_METAL_MATRIX_TYPE_F16X8, &holders[h]));
+    IREE_RETURN_IF_ERROR(
+        loom_metal_matrix_pack(e, values, 8, types.octet, &holders[h]));
     IREE_RETURN_IF_ERROR(loom_metal_matrix_emit(
         e, METAL_AIR_CORE_DESCRIPTOR_REF_BITCAST, &holders[h], 1, NULL,
         LOOM_METAL_MATRIX_TYPE_I32X4, &holders[h]));
   }
   loom_value_id_t values[2][8];
   IREE_RETURN_IF_ERROR(loom_metal_matrix_gather_columns(
-      e, holders, LOOM_METAL_MATRIX_TYPE_I32X4, LOOM_METAL_MATRIX_TYPE_F16X8,
-      LOOM_METAL_MATRIX_TYPE_F16, 2, values));
+      e, holders, LOOM_METAL_MATRIX_TYPE_I32X4, types.octet, types.scalar, 2,
+      values));
   loom_value_id_t native[16];
   for (int64_t kb = 0; kb < 2; ++kb) {
     for (int64_t p = 0; p < 2; ++p) {
@@ -923,8 +962,7 @@ static iree_status_t loom_metal_matrix_convert_rhs(
       }
     }
   }
-  return loom_metal_matrix_pack(e, native, 16, LOOM_METAL_MATRIX_TYPE_F16X16,
-                                out_native);
+  return loom_metal_matrix_pack(e, native, 16, types.sixteen, out_native);
 }
 
 // Element types of an accumulator-layout value: the f32 products and their
@@ -948,15 +986,11 @@ static const loom_metal_matrix_accumulator_types_t
         .vector = LOOM_METAL_MATRIX_TYPE_F16X8,
 };
 
-// Returns the accumulator element types of source value |value_id|.
-static loom_metal_matrix_accumulator_types_t
-loom_metal_matrix_accumulator_types(loom_low_lower_context_t* context,
-                                    loom_value_id_t value_id) {
-  const loom_type_t type =
-      loom_module_value_type(loom_low_lower_context_module(context), value_id);
-  return loom_type_element_type(type) == LOOM_SCALAR_TYPE_F16
-             ? kMetalMatrixAccumulatorF16Types
-             : kMetalMatrixAccumulatorF32Types;
+// Returns the element type of source value |value_id|.
+static loom_scalar_type_t loom_metal_matrix_value_element(
+    loom_low_lower_context_t* context, loom_value_id_t value_id) {
+  return loom_type_element_type(
+      loom_module_value_type(loom_low_lower_context_module(context), value_id));
 }
 
 // Accumulator to native: tile (p, j) needs row 2r + p of column 8j + 2q + c,
@@ -1103,13 +1137,18 @@ typedef struct loom_metal_matrix_plan_t {
 
 static iree_status_t loom_metal_matrix_convert(
     loom_metal_matrix_emitter_t* e, loom_metal_matrix_conversion_t conversion,
-    loom_metal_matrix_accumulator_types_t types, loom_value_id_t value,
+    loom_scalar_type_t element, loom_value_id_t value,
     loom_value_id_t* out_value) {
+  const loom_metal_matrix_source_types_t source_types =
+      loom_metal_matrix_source_types(element);
+  const loom_metal_matrix_accumulator_types_t types =
+      element == LOOM_SCALAR_TYPE_F16 ? kMetalMatrixAccumulatorF16Types
+                                      : kMetalMatrixAccumulatorF32Types;
   switch (conversion) {
     case LOOM_METAL_MATRIX_CONVERSION_LHS:
-      return loom_metal_matrix_convert_lhs(e, value, out_value);
+      return loom_metal_matrix_convert_lhs(e, source_types, value, out_value);
     case LOOM_METAL_MATRIX_CONVERSION_RHS:
-      return loom_metal_matrix_convert_rhs(e, value, out_value);
+      return loom_metal_matrix_convert_rhs(e, source_types, value, out_value);
     case LOOM_METAL_MATRIX_CONVERSION_ACCUMULATOR_TO_NATIVE:
       return loom_metal_matrix_convert_accumulator_to_native(e, types, value,
                                                              out_value);
@@ -1134,7 +1173,7 @@ static iree_status_t loom_metal_matrix_initialize_conversion(
       loom_metal_matrix_emitter_initialize(context, source_op->location, &e));
   return loom_metal_matrix_convert(
       &e, operand->conversion,
-      loom_metal_matrix_accumulator_types(context, operand->value),
+      loom_metal_matrix_value_element(context, operand->value),
       loom_low_lower_lookup_value(context, operand->value), out_value);
 }
 
@@ -1145,11 +1184,7 @@ static iree_status_t loom_metal_matrix_request_conversion(
     return iree_ok_status();
   }
   const loom_scalar_type_t element =
-      operand->conversion == LOOM_METAL_MATRIX_CONVERSION_LHS ||
-              operand->conversion == LOOM_METAL_MATRIX_CONVERSION_RHS
-          ? LOOM_SCALAR_TYPE_F16
-          : loom_type_element_type(loom_module_value_type(
-                loom_low_lower_context_module(context), operand->value));
+      loom_metal_matrix_value_element(context, operand->value);
   // Native rhs holds eight tiles: each half-wave multiplies its own B.
   const uint64_t count =
       operand->conversion == LOOM_METAL_MATRIX_CONVERSION_RHS ? 16 : 8;
@@ -1201,7 +1236,7 @@ static iree_status_t loom_metal_matrix_operand_value(
   if (operand->kind == LOOM_METAL_MATRIX_OPERAND_CONVERT) {
     return loom_metal_matrix_convert(
         e, operand->conversion,
-        loom_metal_matrix_accumulator_types(e->context, operand->value), value,
+        loom_metal_matrix_value_element(e->context, operand->value), value,
         out_value);
   }
   *out_value = value;
@@ -1436,14 +1471,17 @@ static iree_status_t loom_metal_matrix_emit_mma(
     IREE_RETURN_IF_ERROR(
         loom_metal_matrix_operand_value(&e, &plan->operands[i], &values[i]));
   }
-  static const loom_metal_matrix_type_t kElementTypes[3] = {
-      LOOM_METAL_MATRIX_TYPE_F16,
-      LOOM_METAL_MATRIX_TYPE_F16,
+  const loom_metal_matrix_source_types_t source_types =
+      loom_metal_matrix_source_types(loom_metal_matrix_value_element(
+          context, loom_vector_mma_lhs(source_op)));
+  const loom_metal_matrix_type_t kElementTypes[3] = {
+      source_types.scalar,
+      source_types.scalar,
       LOOM_METAL_MATRIX_TYPE_F32,
   };
-  static const loom_metal_matrix_type_t kPairTypes[3] = {
-      LOOM_METAL_MATRIX_TYPE_F16X2,
-      LOOM_METAL_MATRIX_TYPE_F16X2,
+  const loom_metal_matrix_type_t kPairTypes[3] = {
+      source_types.pair,
+      source_types.pair,
       LOOM_METAL_MATRIX_TYPE_F32X2,
   };
   loom_value_id_t invariant_pairs[3] = {
