@@ -1368,6 +1368,8 @@ def _dot4_rules() -> tuple[DescriptorRule, ...]:
 # SIMD-group collectives and barriers
 # ============================================================================
 
+# Lane exchanges move bits: the AIR writer carries i64 lanes as two i32 lanes
+# and bf16 lanes as i16, the types SIMD-group functions accept.
 _COLLECTIVE_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32")
 _COLLECTIVE_VALUE_TYPES = (
     Scalar(_COLLECTIVE_ELEMENTS),
@@ -1381,20 +1383,25 @@ _SHUFFLE_MODES = (
     ("index", "metal.simd.shuffle"),
 )
 
+# MSL SIMD-group reductions and scans accept 8- to 32-bit integers, half and
+# float; long and bfloat have no simd_* overloads. Wider and bf16 reductions
+# stay in shared legalization, which builds them from lane exchanges.
+_SIMD_INTEGER_ELEMENTS = ("i8", "i16", "i32")
+_SIMD_FLOAT_ELEMENTS = ("f16", "f32")
 _SUBGROUP_REDUCTIONS = (
-    ("addi", "sum", _INTEGER_ELEMENTS),
-    ("addf", "sum", _FLOAT_ELEMENTS),
-    ("muli", "product", _INTEGER_ELEMENTS),
-    ("mulf", "product", _FLOAT_ELEMENTS),
-    ("minsi", "min", _INTEGER_ELEMENTS),
-    ("maxsi", "max", _INTEGER_ELEMENTS),
-    ("minui", "umin", _INTEGER_ELEMENTS),
-    ("maxui", "umax", _INTEGER_ELEMENTS),
-    ("minnumf", "min", _FLOAT_ELEMENTS),
-    ("maxnumf", "max", _FLOAT_ELEMENTS),
-    ("andi", "and", _INTEGER_ELEMENTS),
-    ("ori", "or", _INTEGER_ELEMENTS),
-    ("xori", "xor", _INTEGER_ELEMENTS),
+    ("addi", "sum", _SIMD_INTEGER_ELEMENTS),
+    ("addf", "sum", _SIMD_FLOAT_ELEMENTS),
+    ("muli", "product", _SIMD_INTEGER_ELEMENTS),
+    ("mulf", "product", _SIMD_FLOAT_ELEMENTS),
+    ("minsi", "min", _SIMD_INTEGER_ELEMENTS),
+    ("maxsi", "max", _SIMD_INTEGER_ELEMENTS),
+    ("minui", "umin", _SIMD_INTEGER_ELEMENTS),
+    ("maxui", "umax", _SIMD_INTEGER_ELEMENTS),
+    ("minnumf", "min", _SIMD_FLOAT_ELEMENTS),
+    ("maxnumf", "max", _SIMD_FLOAT_ELEMENTS),
+    ("andi", "and", _SIMD_INTEGER_ELEMENTS),
+    ("ori", "or", _SIMD_INTEGER_ELEMENTS),
+    ("xori", "xor", _SIMD_INTEGER_ELEMENTS),
 )
 
 
@@ -1482,7 +1489,10 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                     ),
                 )
             )
-    for kind, elements in (("addi", _INTEGER_ELEMENTS), ("addf", _FLOAT_ELEMENTS)):
+    for kind, elements in (
+        ("addi", _SIMD_INTEGER_ELEMENTS),
+        ("addf", _SIMD_FLOAT_ELEMENTS),
+    ):
         for mode, operation in (
             ("exclusive", "prefix_exclusive_sum"),
             ("inclusive", "prefix_inclusive_sum"),

@@ -1314,27 +1314,86 @@ static iree_status_t loom_metal_air_emit_simd(
       state, packet, base, is_signed, 1, LOOM_METAL_AIR_ATTRS_CONVERGENT);
 }
 
-// SIMD-group lane exchange: air.simd_<op>[.s].<T>(value, i16 lane).
-static iree_status_t loom_metal_air_emit_simd_lane(
+// Metal SIMD-group functions accept 8- to 32-bit integers, half and float
+// (MSL rejects long and bfloat). Lane exchanges only move bits, so i64 lanes
+// travel as two i32 lanes and bfloat lanes as i16. Returns |type| when it is
+// accepted as is.
+static iree_status_t loom_metal_air_simd_bit_carrier(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_type_t type,
+    loom_metal_air_type_t* out_carrier) {
+  *out_carrier = type;
+  const bool is_vector =
+      loom_metal_air_type_kind(state->air, type) == LOOM_METAL_AIR_TYPE_VECTOR;
+  const loom_metal_air_type_t element =
+      is_vector ? loom_metal_air_type_element(state->air, type) : type;
+  uint32_t count =
+      is_vector ? (uint32_t)loom_metal_air_type_count(state->air, type) : 1u;
+  loom_metal_air_type_t carrier_element = LOOM_METAL_AIR_NONE;
+  if (element == state->i64_type) {
+    carrier_element = state->i32_type;
+    count *= 2u;
+  } else if (loom_metal_air_type_kind(state->air, element) ==
+             LOOM_METAL_AIR_TYPE_BFLOAT) {
+    carrier_element = state->i16_type;
+  } else {
+    return iree_ok_status();
+  }
+  if (count == 1u) {
+    *out_carrier = carrier_element;
+    return iree_ok_status();
+  }
+  return loom_metal_air_type_vector(state->air, carrier_element, count,
+                                    out_carrier);
+}
+
+// air.simd_<op>[.s].<T>(value[, i16 lane]) with the value carried in a type
+// SIMD-group functions accept.
+static iree_status_t loom_metal_air_emit_simd_bits(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
-    const char* operation) {
-  loom_metal_air_value_t args[2] = {packet->operands[0], packet->operands[1]};
-  if (loom_metal_air_value_type(state->air, args[1]) != state->i16_type) {
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
-        state->air, packet->block, LOOM_METAL_AIR_CAST_TRUNC, args[1],
-        state->i16_type, &args[1]));
+    const char* operation, bool has_lane) {
+  const loom_metal_air_block_t block = packet->block;
+  loom_metal_air_value_t args[2] = {packet->operands[0], LOOM_METAL_AIR_NONE};
+  const loom_metal_air_type_t value_type =
+      loom_metal_air_value_type(state->air, args[0]);
+  loom_metal_air_type_t carrier = value_type;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_simd_bit_carrier(state, value_type, &carrier));
+  if (carrier != value_type) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, block,
+                                                   LOOM_METAL_AIR_CAST_BITCAST,
+                                                   args[0], carrier, &args[0]));
+  }
+  if (has_lane) {
+    args[1] = packet->operands[1];
+    if (loom_metal_air_value_type(state->air, args[1]) != state->i16_type) {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+          state->air, block, LOOM_METAL_AIR_CAST_TRUNC, args[1],
+          state->i16_type, &args[1]));
+    }
   }
   char prefix[64];
   char base[64];
   snprintf(base, sizeof(base), "air.simd_%s", operation);
-  loom_metal_air_prefix(state, base,
-                        loom_metal_air_value_type(state->air, args[0]),
-                        /*is_signed=*/true, prefix, sizeof(prefix));
+  loom_metal_air_prefix(state, base, carrier, /*is_signed=*/true, prefix,
+                        sizeof(prefix));
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_call_overloaded(state, packet->block, prefix, args, 2,
-                                     LOOM_METAL_AIR_ATTRS_CONVERGENT, &value));
+  IREE_RETURN_IF_ERROR(loom_metal_air_call_overloaded(
+      state, block, prefix, args, has_lane ? 2 : 1,
+      LOOM_METAL_AIR_ATTRS_CONVERGENT, &value));
+  if (carrier != value_type) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, block,
+                                                   LOOM_METAL_AIR_CAST_BITCAST,
+                                                   value, value_type, &value));
+  }
   return loom_metal_air_finish(state, packet, value);
+}
+
+// SIMD-group lane exchange: air.simd_<op>[.s].<T>(value, i16 lane).
+static iree_status_t loom_metal_air_emit_simd_lane(
+    loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
+    const char* operation) {
+  return loom_metal_air_emit_simd_bits(state, packet, operation,
+                                       /*has_lane=*/true);
 }
 
 static iree_status_t loom_metal_air_emit_simd_predicate(
@@ -2231,7 +2290,8 @@ static iree_status_t loom_metal_air_emit_packet(
       // SIMD-group-uniform lane, simd_shuffle does not.
       return loom_metal_air_emit_simd_lane(state, packet, "shuffle");
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BROADCAST_FIRST:
-      return loom_metal_air_emit_simd(state, packet, "broadcast_first", true);
+      return loom_metal_air_emit_simd_bits(state, packet, "broadcast_first",
+                                           /*has_lane=*/false);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SIMD_BALLOT:
       return loom_metal_air_emit_ballot(state, packet,
                                         /*is_active_mask=*/false);
