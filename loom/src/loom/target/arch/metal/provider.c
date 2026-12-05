@@ -26,42 +26,55 @@
 #include "loom/transforms/vector/shape_legalization.h"
 #include "loom/transforms/vector/to_scalar.h"
 
+// A Metal profile names its target row. Profile refinement (for example a
+// deployment execution-unit count) copies the profile storage but replaces
+// the bundle, so the row cannot be recovered from the bundle pointer.
+typedef struct loom_metal_target_profile_t {
+  loom_target_profile_t base;
+  loom_metal_target_kind_t kind;
+} loom_metal_target_profile_t;
+
 static iree_status_t loom_metal_profile_project_facts(
     const loom_target_profile_t* profile, iree_arena_allocator_t* arena,
     loom_target_facts_t* out_facts) {
   (void)arena;
-  out_facts->selector =
-      profile->target_bundle == &loom_metal_low_target_bundle_apple10
-          ? LOOM_METAL_TARGET_KIND_APPLE10
-          : LOOM_METAL_TARGET_KIND_APPLE9;
+  out_facts->selector = ((const loom_metal_target_profile_t*)profile)->kind;
   return iree_ok_status();
 }
 
 static const loom_target_profile_type_t kProfileType = {
     .name = IREE_SVL("metal"),
-    .storage_size = sizeof(loom_target_profile_t),
+    .storage_size = sizeof(loom_metal_target_profile_t),
     .fact_type = &loom_metal_target_fact_type,
     .project_facts = loom_metal_profile_project_facts,
     .equal = loom_target_profile_equal_common,
 };
 
-static const loom_target_profile_t kApple9Profile = {
-    .type = &kProfileType,
-    .target_bundle = &loom_metal_low_target_bundle_apple9,
+static const loom_metal_target_profile_t kApple9Profile = {
+    .base =
+        {
+            .type = &kProfileType,
+            .target_bundle = &loom_metal_low_target_bundle_apple9,
+        },
+    .kind = LOOM_METAL_TARGET_KIND_APPLE9,
 };
 
-static const loom_target_profile_t kApple10Profile = {
-    .type = &kProfileType,
-    .target_bundle = &loom_metal_low_target_bundle_apple10,
+static const loom_metal_target_profile_t kApple10Profile = {
+    .base =
+        {
+            .type = &kProfileType,
+            .target_bundle = &loom_metal_low_target_bundle_apple10,
+        },
+    .kind = LOOM_METAL_TARGET_KIND_APPLE10,
 };
 
 static iree_status_t loom_metal_select_profile(
     iree_string_view_t selector, const loom_target_profile_t** out_profile) {
   *out_profile = NULL;
   if (iree_string_view_equal(selector, IREE_SV("apple9"))) {
-    *out_profile = &kApple9Profile;
+    *out_profile = &kApple9Profile.base;
   } else if (iree_string_view_equal(selector, IREE_SV("apple10"))) {
-    *out_profile = &kApple10Profile;
+    *out_profile = &kApple10Profile.base;
   } else {
     return iree_make_status(IREE_STATUS_NOT_FOUND,
                             "unknown Metal target profile '%.*s'",

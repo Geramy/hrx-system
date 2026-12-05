@@ -123,7 +123,11 @@ loom_cc_test(
     srcs = ["provider_test.cc"],
     deps = [
         ":provider",
+        "//loom/src/loom/target:facts",
         "//loom/src/loom/target:profile",
+        "//loom/src/loom/target:types",
+        "//loom/src/loom/target/arch/metal/ops",
+        "//runtime/src/iree/base/internal:arena",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
