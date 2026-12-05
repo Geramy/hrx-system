@@ -641,9 +641,11 @@ CoreFoundation and CoreGraphics. These supply both headers and link interfaces.
 Use `objc_library` from `@rules_cc//cc:objc_library.bzl` for `.m` and `.mm`
 sources, including ARC.
 
-Metal programs can compile MSL through the runtime API, so they do not require
-an offline Apple shader compiler. To build the Metal compute example on Linux
-and transfer it to a Mac:
+Neither Metal path requires an offline Apple shader compiler: Loom writes
+metallib containers itself (metal:apple9, loaded by the HAL as
+metal:air2.8+bda), and the toolchain's Metal compute example compiles its MSL
+through the runtime API. To build that example on Linux and transfer it to a
+Mac:
 
 ```bash
 iree-bazel-build --config=macos-arm64 //build_tools/macos/tests:metal_test
