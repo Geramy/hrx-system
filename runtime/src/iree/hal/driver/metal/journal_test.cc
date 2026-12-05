@@ -280,8 +280,10 @@ TEST(MetalJournalTest, RecordsSubmissionLifecycle) {
 
   iree_hal_metal_journal_ticket_t abandoned =
       iree_hal_metal_journal_begin(journal);
-  iree_hal_metal_journal_record_abandon(journal, &abandoned,
-                                        IREE_STATUS_RESOURCE_EXHAUSTED);
+  iree_status_t abandon_status = iree_make_status(
+      IREE_STATUS_RESOURCE_EXHAUSTED, "binding 3 of export 'probe' too short");
+  iree_hal_metal_journal_record_abandon(journal, &abandoned, abandon_status);
+  iree_status_free(abandon_status);
   iree_hal_metal_journal_record_drain_begin(journal, 0);
   iree_hal_metal_journal_record_drain_end(journal, iree_make_duration_ms(1));
   iree_hal_metal_journal_record_device_destroy(journal);
@@ -342,6 +344,8 @@ TEST(MetalJournalTest, RecordsSubmissionLifecycle) {
               HasSubstr(" commit_us=25000"));
   EXPECT_THAT(LinesWithEvent(lines, "abandon")[0],
               HasSubstr(" status=RESOURCE_EXHAUSTED"));
+  EXPECT_THAT(LinesWithEvent(lines, "abandon")[0],
+              HasSubstr("binding 3 of export 'probe' too short"));
   EXPECT_THAT(LinesWithEvent(lines, "defer")[0],
               HasSubstr(" epoch=41 op=gpu reason=semaphore_wait waits=1"));
   EXPECT_THAT(LinesWithEvent(lines, "resume")[0],

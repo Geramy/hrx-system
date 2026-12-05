@@ -937,13 +937,22 @@ void iree_hal_metal_journal_record_commit_slow(
 
 void iree_hal_metal_journal_record_abandon(
     iree_hal_metal_journal_t* journal,
-    const iree_hal_metal_journal_ticket_t* ticket,
-    iree_status_code_t status_code) {
+    const iree_hal_metal_journal_ticket_t* ticket, iree_status_t status) {
   iree_hal_metal_journal_line_t line;
   iree_hal_metal_journal_line_begin(journal, "abandon", &line);
   iree_hal_metal_journal_line_append_u64(&line, "seq", ticket->sequence);
   iree_hal_metal_journal_line_append_cstring(
-      &line, "status", iree_status_code_string(status_code));
+      &line, "status", iree_status_code_string(iree_status_code(status)));
+  // The message names the failing export or binding; records truncate at
+  // IREE_HAL_METAL_JOURNAL_MAX_RECORD_LENGTH.
+  char message[512];
+  iree_host_size_t message_length = 0;
+  if (!iree_status_format(status, sizeof(message), message, &message_length)) {
+    message_length = 0;
+  }
+  message_length = iree_min(message_length, sizeof(message) - 1);
+  iree_hal_metal_journal_line_append_string(
+      &line, "error", iree_make_string_view(message, message_length));
   iree_hal_metal_journal_emit(journal, &line, IREE_HAL_METAL_JOURNAL_SYNC_NONE,
                               IREE_HAL_METAL_JOURNAL_SEVERITY_ERROR);
 }

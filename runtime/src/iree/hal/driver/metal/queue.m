@@ -599,7 +599,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     return iree_ok_status();
   }
   if (journal) {
-    iree_hal_metal_journal_record_abandon(journal, &journal_ticket, iree_status_code(status));
+    iree_hal_metal_journal_record_abandon(journal, &journal_ticket, status);
   }
   [transient_buffers release];
   iree_hal_metal_queue_op_complete(op, iree_status_clone(status));

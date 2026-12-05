@@ -279,11 +279,12 @@ void iree_hal_metal_journal_record_commit_slow(
     iree_hal_metal_journal_t* journal,
     const iree_hal_metal_journal_ticket_t* ticket, iree_duration_t duration);
 
-// Records a submission that was assigned a ticket but failed before commit.
+// Records a submission that was assigned a ticket but failed before commit,
+// with the code and formatted message of |status|, which stays owned by the
+// caller.
 void iree_hal_metal_journal_record_abandon(
     iree_hal_metal_journal_t* journal,
-    const iree_hal_metal_journal_ticket_t* ticket,
-    iree_status_code_t status_code);
+    const iree_hal_metal_journal_ticket_t* ticket, iree_status_t status);
 
 typedef struct iree_hal_metal_journal_completion_t {
   // MTLCommandBufferStatus name: "completed", "error", ...
