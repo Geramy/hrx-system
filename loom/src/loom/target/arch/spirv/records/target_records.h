@@ -53,11 +53,6 @@ extern const loom_target_bundle_t
 extern const loom_target_bundle_t
     loom_spirv_low_target_bundle_subgroup32_reduction_hal;
 
-// Apple GPU HAL environment emitted as Metal Shading Language source with the
-// raw-BDA dispatch ABI, 32-lane SIMD groups, F16/BF16/I8/I16/I64 arithmetic,
-// narrow storage access, and SIMD-group ballot, vote, shuffle, and reductions.
-extern const loom_target_bundle_t loom_spirv_low_target_bundle_metal;
-
 #ifdef __cplusplus
 }  // extern "C"
 #endif
