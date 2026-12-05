@@ -4,8 +4,11 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include "loom/codegen/low/diagnostics.h"
 #include "loom/error/error_catalog.h"
+#include "loom/ir/context.h"
 #include "loom/ir/module.h"
+#include "loom/ops/view/ops.h"
 #include "loom/target/arch/metal/contracts/air_core.h"
 #include "loom/target/arch/metal/contracts/air_core_lower_rules.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
@@ -202,6 +205,94 @@ static iree_status_t loom_metal_map_value(void* user_data,
                              out_low_type);
 }
 
+// AIR's only 64-bit atomics are the void device-memory
+// air.atomic.global.{min,max}.u.i64 reductions; every other 64-bit atomic is
+// absent from the hardware. Those forms get a capability diagnostic here rather
+// than a type mismatch against the narrower contract rows. Supported widths,
+// and unsigned min/max reductions in any memory space, fall through to the
+// generated contract.
+static iree_string_view_t loom_metal_atomic_operation_name(
+    const loom_op_t* op) {
+  switch (op->kind) {
+    case LOOM_OP_VIEW_ATOMIC_REDUCE:
+      return IREE_SV("reduction");
+    case LOOM_OP_VIEW_ATOMIC_RMW:
+      return IREE_SV("read-modify-write");
+    case LOOM_OP_VIEW_ATOMIC_CMPXCHG:
+      return IREE_SV("compare-exchange");
+    case LOOM_OP_VIEW_ATOMIC_LOAD:
+      return IREE_SV("load");
+    case LOOM_OP_VIEW_ATOMIC_STORE:
+      return IREE_SV("store");
+    default:
+      return iree_string_view_empty();
+  }
+}
+
+static iree_status_t loom_metal_query_atomic_contract(
+    void* user_data,
+    const loom_target_contract_query_environment_t* environment,
+    const loom_op_t* source_op,
+    loom_target_contract_query_result_t* out_result) {
+  (void)user_data;
+  *out_result = loom_target_contract_query_result_empty();
+  const iree_string_view_t operation =
+      loom_metal_atomic_operation_name(source_op);
+  if (iree_string_view_is_empty(operation)) {
+    return iree_ok_status();
+  }
+  if (loom_view_atomic_reduce_isa(source_op)) {
+    const loom_atomic_kind_t kind = loom_view_atomic_reduce_kind(source_op);
+    if (kind == LOOM_ATOMIC_KIND_MINUI || kind == LOOM_ATOMIC_KIND_MAXUI) {
+      return iree_ok_status();
+    }
+  }
+  const loom_value_id_t* operands = loom_op_const_operands(source_op);
+  uint32_t bit_count = 0;
+  for (uint16_t i = 0; i < source_op->operand_count; ++i) {
+    const loom_type_t type =
+        loom_module_value_type(environment->module, operands[i]);
+    if (loom_type_is_view(type)) {
+      bit_count = loom_scalar_type_bitwidth(loom_type_element_type(type));
+      break;
+    }
+  }
+  if (bit_count != 64) {
+    return iree_ok_status();
+  }
+
+  loom_target_contract_rejection_t* rejection = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate(
+      environment->arena, sizeof(*rejection), (void**)&rejection));
+  loom_diagnostic_param_t* params = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+      environment->arena, 8, sizeof(*params), (void**)&params));
+  const loom_target_bundle_t* bundle =
+      loom_target_contract_query_environment_bundle(environment);
+  params[0] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
+      bundle->name, IREE_SV("<empty>")));
+  params[1] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
+      bundle->export_plan->name, IREE_SV("<empty>")));
+  params[2] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
+      bundle->config->name, IREE_SV("<empty>")));
+  params[3] = loom_param_string(loom_low_diagnostic_symbol_name(
+      environment->module, loom_func_like_callee(environment->function)));
+  params[4] = loom_param_string(loom_op_name(environment->module, source_op));
+  params[5] = loom_param_u32(bit_count);
+  params[6] = loom_param_string(operation);
+  params[7] = loom_param_string(
+      IREE_SV("Metal provides only device-memory unsigned min/max reductions "
+              "on 64-bit elements"));
+  *rejection = (loom_target_contract_rejection_t){
+      .error_ref = LOOM_ERR_TARGET_098_REF,
+      .params = params,
+      .param_count = 8,
+  };
+  out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_TERMINAL_REJECTION;
+  out_result->rejection = rejection;
+  return iree_ok_status();
+}
+
 static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
     .function_storage = {kMetalFunctionStorage,
                          IREE_ARRAYSIZE(kMetalFunctionStorage)},
@@ -245,6 +336,17 @@ static const loom_low_lower_policy_t kMetalLowLowerPolicy = {
             .query = loom_metal_descriptor_matrix_query,
         },
     .contract = LOOM_METAL_CONTRACT,
+    .query_op_contract =
+        {
+            .fn = loom_metal_query_atomic_contract,
+            .user_data = NULL,
+            .first_op_kind = LOOM_OP_VIEW_ATOMIC_REDUCE,
+            .op_kind_count =
+                LOOM_OP_VIEW_ATOMIC_STORE - LOOM_OP_VIEW_ATOMIC_REDUCE + 1,
+            .first_terminal_rejection_op_kind = LOOM_OP_VIEW_ATOMIC_REDUCE,
+            .terminal_rejection_op_kind_count =
+                LOOM_OP_VIEW_ATOMIC_STORE - LOOM_OP_VIEW_ATOMIC_REDUCE + 1,
+        },
 };
 
 const loom_low_lower_policy_t* loom_metal_low_lower_policy(void) {

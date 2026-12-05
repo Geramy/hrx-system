@@ -1677,6 +1677,29 @@ ERR_TARGET_097 = ErrorDef(
     ),
 )
 
+# ERR_TARGET_098: Target has no atomic operation at the requested width.
+ERR_TARGET_098 = ErrorDef(
+    domain=ErrorDomain.TARGET,
+    code=98,
+    severity=Severity.ERROR,
+    summary="Target has no atomic operation at the requested width.",
+    message=(
+        "target '{target_key}' export '{export_name}' config '{config_key}' "
+        "cannot lower '{op_name}' in '@{function_name}': the target has no "
+        "{bit_count}-bit atomic {operation}; {available}"
+    ),
+    params=(
+        *_TARGET_CONTEXT_PARAMS,
+        ErrorParam("bit_count", ParamKind.U32),
+        ErrorParam("operation", ParamKind.STRING),
+        ErrorParam("available", ParamKind.STRING),
+    ),
+    fix_hint=(
+        "Use an atomic operation and element width the target provides "
+        "natively; atomics are not emulated"
+    ),
+)
+
 ALL_TARGET_ERRORS = (
     ERR_TARGET_001,
     ERR_TARGET_002,
@@ -1758,4 +1781,5 @@ ALL_TARGET_ERRORS = (
     ERR_TARGET_095,
     ERR_TARGET_096,
     ERR_TARGET_097,
+    ERR_TARGET_098,
 )

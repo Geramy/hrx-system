@@ -1,6 +1,7 @@
 // AIR's only 64-bit atomics are device air.atomic.global.{min,max}.u.i64, and
 // they return void. Apple's compiler service crashes on any other i64 atomic,
-// so the contract admits unsigned min/max reductions and rejects the rest.
+// so the contract admits unsigned min/max reductions and every other 64-bit
+// atomic is reported as a missing target capability.
 // RUN: emit source-low output=low
 
 metal.target<apple9> @target
@@ -33,7 +34,46 @@ func.def target(@target) @rejects_add_i64(%value: i64, %buffer: buffer) {
   %global = buffer.assume.memory_space<global> %buffer : buffer
   %aligned = buffer.assume.alignment %global {minimum_alignment = 8} : buffer
   %view = buffer.view %aligned[%base] : buffer -> view<1xi64>
-  // ERROR@+1: TARGET/002 {field_name="view", actual_type="view<1xi64>"}
+  // ERROR@+1: TARGET/098 {operation="reduction"}
   view.atomic.reduce<addi> %value, %view[0] {ordering = relaxed, scope = device} : i64, view<1xi64>
   func.return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+func.def target(@target) @rejects_cmpxchg_i64(%expected: i64, %desired: i64, %buffer: buffer) -> (i64) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %buffer[%base] : buffer -> view<4xi64>
+  // ERROR@+1: TARGET/098 {operation="compare-exchange", available="Metal provides only device-memory unsigned min/max reductions on 64-bit elements"}
+  %old = view.atomic.cmpxchg %expected, %desired, %view[0] {failure_ordering = relaxed, scope = device, success_ordering = relaxed} : i64, view<4xi64> -> i64
+  func.return %old : i64
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+func.def target(@target) @rejects_store_i64(%value: i64, %buffer: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %buffer[%base] : buffer -> view<4xi64>
+  // ERROR@+1: TARGET/098 {operation="store"}
+  view.atomic.store %value, %view[0] {ordering = release, scope = device} : i64, view<4xi64>
+  func.return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+func.def target(@target) @rejects_load_i64(%buffer: buffer) -> (i64) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %buffer[%base] : buffer -> view<4xi64>
+  // ERROR@+1: TARGET/098 {operation="load"}
+  %loaded = view.atomic.load %view[1] {ordering = acquire, scope = device} : view<4xi64> -> i64
+  func.return %loaded : i64
 }
