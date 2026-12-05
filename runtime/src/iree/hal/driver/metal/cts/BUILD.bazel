@@ -6,6 +6,9 @@
 
 # CTS coverage for the Metal HAL.
 
+load("//build_tools/embed_data:build_defs.bzl", "iree_c_embed_data")
+load("//loom/build_tools/bazel:build_defs.bzl", "loom_config_compatible_with")
+load("//loom/build_tools/bazel:defs.bzl", "loom_kernel_binary", "loom_target_profile")
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
 load("//runtime/build_tools/bazel:cc_test.bzl", "iree_runtime_cc_test")
 
@@ -25,6 +28,59 @@ iree_runtime_cc_library(
         "//runtime/src/iree/hal/driver/metal/registration",
     ],
     alwayslink = True,
+)
+
+# Executable coverage loads a metallib that the native Loom Metal target
+# compiles from copy_i32.loom at build time.
+_METALLIB_COMPATIBLE_WITH = loom_config_compatible_with([
+    "//loom/config/emit:metal_metallib",
+]) + select({
+    "//runtime/config/hal:driver_metal": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+loom_target_profile(
+    name = "metal_apple9",
+    testonly = True,
+    family = "metal",
+    selector = "apple9",
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+)
+
+loom_kernel_binary(
+    name = "copy_i32_metallib",
+    testonly = True,
+    srcs = ["copy_i32.loom"],
+    out = "copy_i32.metallib",
+    target = ":metal_apple9",
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+)
+
+iree_c_embed_data(
+    name = "metallib_testdata",
+    testonly = True,
+    srcs = [":copy_i32_metallib"],
+    c_file_output = "metallib_testdata.c",
+    flatten = True,
+    h_file_output = "metallib_testdata.h",
+    identifier = "iree_hal_metal_cts_metallib_testdata",
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+)
+
+iree_runtime_cc_test(
+    name = "metallib_dispatch_tests",
+    srcs = ["metallib_dispatch_test.cc"],
+    target_compatible_with = _METALLIB_COMPATIBLE_WITH,
+    deps = [
+        ":backends",
+        ":metallib_testdata",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/cts/util:registry",
+        "//runtime/src/iree/hal/cts/util:test_base",
+        "//runtime/src/iree/hal/cts/util:test_main",
+        "//runtime/src/iree/testing:gtest",
+    ],
 )
 
 iree_runtime_cc_test(
