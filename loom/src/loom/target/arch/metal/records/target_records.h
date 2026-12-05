@@ -30,11 +30,25 @@ extern "C" {
 // legalizes wider LLVM vectors. Matches _MAXIMUM_VECTOR_LANES in contracts.py.
 #define LOOM_METAL_VALUE_MAX_LANES 16
 
+// Widest floating-point vector a metal.value register carries on targets with
+// LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS: one lane's share of a 32x32
+// tensor-operation operand.
+#define LOOM_METAL_WIDE_VALUE_MAX_LANES 32
+
 enum {
   LOOM_METAL_ADDRESS_SPACE_THREAD = 0,
   LOOM_METAL_ADDRESS_SPACE_DEVICE = 1,
   LOOM_METAL_ADDRESS_SPACE_CONSTANT = 2,
   LOOM_METAL_ADDRESS_SPACE_THREADGROUP = 3,
+};
+
+// Contract feature bits of a Metal target config. Descriptors that need a
+// feature carry it in their feature mask (METAL_CONTRACT_FEATURE_* in
+// descriptors.py).
+enum loom_metal_contract_feature_bits_e {
+  // Tensor-operation matmul2d and the 17-32 lane floating-point metal.value
+  // rows its operands need (LOOM_METAL_WIDE_VALUE_MAX_LANES).
+  LOOM_METAL_CONTRACT_FEATURE_TENSOR_OPS = 1u << 0,
 };
 
 extern const loom_target_bundle_t loom_metal_low_target_bundle_apple9;

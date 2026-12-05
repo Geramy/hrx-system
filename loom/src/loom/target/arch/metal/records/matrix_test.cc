@@ -40,7 +40,9 @@ loom_target_condition_outcome_t Evaluate(
 }
 
 TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
-  const uint32_t shapes[][3] = {{16, 32, 16}, {32, 16, 16}, {16, 16, 32}};
+  const uint32_t shapes[][3] = {{16, 32, 16}, {32, 16, 16}, {16, 16, 32},
+                                {32, 32, 16}, {16, 32, 32}, {32, 16, 32},
+                                {32, 32, 32}};
   const loom_target_matrix_element_type_t types[][2] = {
       {kF16, kF32}, {kBF16, kF32}, {kF16, kF16}, {kBF16, kBF16}};
   for (const auto& shape : shapes) {
@@ -53,15 +55,28 @@ TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
   }
 }
 
-TEST(MetalMatrixCapabilityTest, RejectsTensorOpsPastTheValueCarrier) {
-  // Each of these has an operand holding 32 elements per lane.
+TEST(MetalMatrixCapabilityTest, WideTensorOpsNeedNeuralAccelerators) {
+  // Each of these has an operand holding 32 elements per lane, which only the
+  // wide metal.value carrier of family 10 holds.
   const uint32_t shapes[][3] = {
       {32, 32, 16}, {16, 32, 32}, {32, 16, 32}, {32, 32, 32}};
   for (const auto& shape : shapes) {
     EXPECT_EQ(Evaluate(kApple10, shape[0], shape[1], shape[2], kF16, kF32),
+              LOOM_TARGET_CONDITION_MATCH)
+        << shape[0] << "x" << shape[1] << "x" << shape[2];
+    EXPECT_EQ(Evaluate(kApple9, shape[0], shape[1], shape[2], kF16, kF32),
               LOOM_TARGET_CONDITION_REJECT)
         << shape[0] << "x" << shape[1] << "x" << shape[2];
   }
+}
+
+TEST(MetalMatrixCapabilityTest, TensorOpsConfigCarriesTheDescriptorFeature) {
+  // The wide lane rows gate on the tensor-operation descriptor's feature mask,
+  // so only the family 10 config may carry it.
+  EXPECT_EQ(loom_metal_low_target_bundle_apple10.config->contract_feature_bits,
+            (uint64_t)LOOM_METAL_CONTRACT_FEATURE_TENSOR_OPS);
+  EXPECT_EQ(loom_metal_low_target_bundle_apple9.config->contract_feature_bits,
+            0u);
 }
 
 TEST(MetalMatrixCapabilityTest, RejectsShapesWithoutNativeMultiplyAccumulate) {

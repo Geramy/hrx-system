@@ -85,6 +85,19 @@ static const loom_target_config_t kMetalAirCoreConfig = {
         },
 };
 
+// Family 10 adds the neural accelerators: the tensor-operation descriptor and
+// the wide metal.value lane rows gated on it.
+static const loom_target_config_t kMetalAirCoreTensorOpsConfig = {
+    .name = IREE_SVL("metal.air.core"),
+    .schedule_model_stable_id = LOOM_METAL_AIR_CORE_STABLE_ID,
+    .contract_set =
+        {
+            .stable_id = LOOM_METAL_AIR_CORE_STABLE_ID,
+            .spelling = IREE_SVL("metal.air.core"),
+        },
+    .contract_feature_bits = LOOM_METAL_CONTRACT_FEATURE_TENSOR_OPS,
+};
+
 const loom_target_bundle_t loom_metal_low_target_bundle_apple9 = {
     .name = IREE_SVL("metal-apple9"),
     .snapshot = &kMetalApple9Snapshot,
@@ -96,7 +109,7 @@ const loom_target_bundle_t loom_metal_low_target_bundle_apple10 = {
     .name = IREE_SVL("metal-apple10"),
     .snapshot = &kMetalApple10Snapshot,
     .export_plan = &kMetalHalKernelExportPlan,
-    .config = &kMetalAirCoreConfig,
+    .config = &kMetalAirCoreTensorOpsConfig,
 };
 
 static const loom_target_bundle_t* const kMetalTargetBundleValues[] = {

@@ -68,16 +68,46 @@ static bool loom_metal_source_type_supported(void* user_data,
   return loom_metal_source_type_is_value(source_type);
 }
 
+// Tensor-operation matmul2d operands hold up to 32 elements per lane (a 32x32
+// tile), past the general carrier. Only targets with neural accelerators carry
+// these floating-point payloads, so other targets keep their vector planning.
+static bool loom_metal_source_type_is_wide_value(loom_type_t source_type) {
+  if (!loom_type_is_vector(source_type) ||
+      !loom_type_is_all_static(source_type)) {
+    return false;
+  }
+  uint64_t lane_count = 0;
+  if (!loom_type_static_element_count(source_type, &lane_count) ||
+      lane_count <= LOOM_METAL_VALUE_MAX_LANES ||
+      lane_count > LOOM_METAL_WIDE_VALUE_MAX_LANES) {
+    return false;
+  }
+  switch (loom_type_element_type(source_type)) {
+    case LOOM_SCALAR_TYPE_F16:
+    case LOOM_SCALAR_TYPE_BF16:
+    case LOOM_SCALAR_TYPE_F32:
+      return true;
+    default:
+      return false;
+  }
+}
+
 static bool loom_metal_source_vector_carrier_supported(
     void* user_data, const loom_target_facts_t* target_facts,
     const loom_module_t* module, const loom_value_fact_table_t* fact_table,
     loom_value_id_t value_id, loom_type_t source_type) {
   (void)user_data;
-  (void)target_facts;
   (void)module;
   (void)fact_table;
   (void)value_id;
-  return loom_metal_source_type_is_value(source_type);
+  if (loom_metal_source_type_is_value(source_type)) {
+    return true;
+  }
+  return target_facts != NULL &&
+         iree_all_bits_set(
+             loom_metal_target_matrix_features(target_facts->selector),
+             LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS) &&
+         loom_metal_source_type_is_wide_value(source_type);
 }
 
 static iree_status_t loom_metal_map_type(void* user_data,
@@ -94,7 +124,8 @@ static iree_status_t loom_metal_map_type(void* user_data,
   // metal.value holds every scalar and vector type and its descriptors are
   // type-polymorphic, so the register carries the semantic value type the AIR
   // writer needs to spell each LLVM value.
-  if (loom_metal_source_type_is_value(source_type)) {
+  if (loom_metal_source_type_is_value(source_type) ||
+      loom_metal_source_type_is_wide_value(source_type)) {
     return loom_low_lower_make_typed_register_type(
         context, METAL_AIR_CORE_REG_CLASS_ID_VALUE, 1, source_type,
         out_low_type);

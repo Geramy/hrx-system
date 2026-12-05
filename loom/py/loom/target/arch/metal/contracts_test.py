@@ -371,3 +371,24 @@ def test_read_only_global_loads_lower_through_the_target_recipe():
 def test_buffer_select_uses_the_device_pointer_select():
     keys = [_emitted_keys(rule) for rule in _rules(scf.scf_select)]
     assert ["metal.select.device"] in keys
+
+
+def test_wide_lane_rows_gate_on_the_tensor_operation_feature_first():
+    # Rows for 17-32 lane values exist only for targets with the
+    # tensor-operation descriptor. The feature guard comes first so that on
+    # other targets these rows fail before their type guards and diagnostics
+    # still report the ordinary lane rows.
+    wide_rules = [
+        rule
+        for source_op in (
+            vector.vector_extract,
+            vector.vector_insert,
+            vector.vector_splat,
+        )
+        for rule in _rules(source_op)
+        if any(guard.kind is GuardKind.DESCRIPTOR_AVAILABLE for guard in rule.guards)
+    ]
+    assert wide_rules
+    for rule in wide_rules:
+        assert rule.guards[0].kind is GuardKind.DESCRIPTOR_AVAILABLE
+        assert rule.guards[0].field == "metal.tensor_ops_matmul2d"

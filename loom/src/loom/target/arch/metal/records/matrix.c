@@ -35,8 +35,9 @@ typedef struct loom_metal_tensor_ops_shape_t {
 
 // MPPTensorOpsMatMul2dImpl.h requires M, N and K in {16, 32} with at least one
 // 32 when both inputs are cooperative tensors; 16x16x16 needs a memory operand.
-// Shapes with a 32x32 operand hold 32 elements per lane, past the 16-lane
-// metal.value carrier, so source legality rejects them before this table.
+// Shapes with a 32x32 operand hold 32 elements per lane, which metal.value
+// carries only on targets with LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS
+// (LOOM_METAL_WIDE_VALUE_MAX_LANES).
 static const loom_metal_tensor_ops_shape_t kLoomMetalTensorOpsShapes[] = {
     {16, 32, 16}, {32, 16, 16}, {16, 16, 32}, {32, 32, 16},
     {16, 32, 32}, {32, 16, 32}, {32, 32, 32},
@@ -83,14 +84,15 @@ bool loom_metal_tensor_ops_matmul_types_are_supported(
   return false;
 }
 
+// Every operand must fit the metal.value carrier of a tensor-operation target.
 static bool loom_metal_tensor_ops_matmul_fits_carrier(int64_t m, int64_t n,
                                                       int64_t k) {
   return loom_metal_tensor_ops_lane_element_count(m, k) <=
-             LOOM_METAL_VALUE_MAX_LANES &&
+             LOOM_METAL_WIDE_VALUE_MAX_LANES &&
          loom_metal_tensor_ops_lane_element_count(k, n) <=
-             LOOM_METAL_VALUE_MAX_LANES &&
+             LOOM_METAL_WIDE_VALUE_MAX_LANES &&
          loom_metal_tensor_ops_lane_element_count(m, n) <=
-             LOOM_METAL_VALUE_MAX_LANES;
+             LOOM_METAL_WIDE_VALUE_MAX_LANES;
 }
 
 // Mirrors the order of loom_metal_descriptor_matrix_query: neural-accelerator

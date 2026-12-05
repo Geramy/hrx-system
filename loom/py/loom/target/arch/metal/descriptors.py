@@ -53,6 +53,12 @@ REG_DEVICE_POINTER = "metal.ptr.device"
 REG_THREADGROUP_POINTER = "metal.ptr.threadgroup"
 REG_THREAD_POINTER = "metal.ptr.thread"
 
+# Contract feature bits of a Metal target config (loom_target_config_t
+# contract_feature_bits; LOOM_METAL_CONTRACT_FEATURE_* in
+# records/target_records.h). Descriptors that need a feature carry it in their
+# feature mask, and rules gate on it with Guard.descriptor_available.
+METAL_CONTRACT_FEATURE_TENSOR_OPS = 1 << 0
+
 _RESOURCE_ALU = "metal.alu"
 _RESOURCE_MEMORY = "metal.memory"
 _RESOURCE_SYNC = "metal.sync"
@@ -788,8 +794,11 @@ def _simdgroup_descriptors() -> tuple[Descriptor, ...]:
         # multiply-accumulate over cooperative tensors of one SIMD-group, run on
         # the GPU neural accelerators. Each lane carries its elements of every
         # operand and of the result; lower/matrix.c owns the legal shapes.
-        _convergent(
-            "tensor_ops_matmul2d", ("lhs", "rhs", "acc"), CATEGORY_SIMDGROUP
+        replace(
+            _convergent(
+                "tensor_ops_matmul2d", ("lhs", "rhs", "acc"), CATEGORY_SIMDGROUP
+            ),
+            feature_mask_words=(METAL_CONTRACT_FEATURE_TENSOR_OPS,),
         ),
     )
 

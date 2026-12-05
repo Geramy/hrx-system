@@ -1,0 +1,112 @@
+// RUN: emit source-low output=low
+
+// Family 10 carries one lane's share of a 32x32 tensor-operation operand, 32
+// floating-point elements, in one metal.value register: the accumulator is
+// assembled with insertelement, consumed whole by matmul2d, and read back with
+// extractelement.
+metal.target<apple10> @target
+
+func.def target(@target) @wide_accumulator(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>, %low: vector<16xf32>, %high: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %acc_data = vector.concat<0> %low, %high : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c32, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xf16>
+  %init = vector.fragment<init> %acc_data shape [%c32, %c32] : vector<32xf32>
+  %product = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<32xf32>
+  %last = vector.extract %product[31] : vector<32xf32> -> f32
+  func.return %last : f32
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @wide_accumulator(%lhs: reg<metal.value : vector<16xf16>>, %rhs: reg<metal.value : vector<16xf16>>, %low: reg<metal.value : vector<16xf32>>, %high: reg<metal.value : vector<16xf32>>) -> (reg<metal.value : f32>) asm {
+  %83 = extractelement %low, 0 : reg<metal.value : f32>
+  %84 = extractelement %low, 1 : reg<metal.value : f32>
+  %85 = extractelement %low, 2 : reg<metal.value : f32>
+  %86 = extractelement %low, 3 : reg<metal.value : f32>
+  %87 = extractelement %low, 4 : reg<metal.value : f32>
+  %88 = extractelement %low, 5 : reg<metal.value : f32>
+  %89 = extractelement %low, 6 : reg<metal.value : f32>
+  %90 = extractelement %low, 7 : reg<metal.value : f32>
+  %91 = extractelement %low, 8 : reg<metal.value : f32>
+  %92 = extractelement %low, 9 : reg<metal.value : f32>
+  %93 = extractelement %low, 10 : reg<metal.value : f32>
+  %94 = extractelement %low, 11 : reg<metal.value : f32>
+  %95 = extractelement %low, 12 : reg<metal.value : f32>
+  %96 = extractelement %low, 13 : reg<metal.value : f32>
+  %97 = extractelement %low, 14 : reg<metal.value : f32>
+  %98 = extractelement %low, 15 : reg<metal.value : f32>
+  %99 = extractelement %high, 0 : reg<metal.value : f32>
+  %100 = extractelement %high, 1 : reg<metal.value : f32>
+  %101 = extractelement %high, 2 : reg<metal.value : f32>
+  %102 = extractelement %high, 3 : reg<metal.value : f32>
+  %103 = extractelement %high, 4 : reg<metal.value : f32>
+  %104 = extractelement %high, 5 : reg<metal.value : f32>
+  %105 = extractelement %high, 6 : reg<metal.value : f32>
+  %106 = extractelement %high, 7 : reg<metal.value : f32>
+  %107 = extractelement %high, 8 : reg<metal.value : f32>
+  %108 = extractelement %high, 9 : reg<metal.value : f32>
+  %109 = extractelement %high, 10 : reg<metal.value : f32>
+  %110 = extractelement %high, 11 : reg<metal.value : f32>
+  %111 = extractelement %high, 12 : reg<metal.value : f32>
+  %112 = extractelement %high, 13 : reg<metal.value : f32>
+  %113 = extractelement %high, 14 : reg<metal.value : f32>
+  %114 = extractelement %high, 15 : reg<metal.value : f32>
+  %115 = splat %83 : reg<metal.value : vector<32xf32>>
+  %116 = insertelement %115, %84, 1 : reg<metal.value : vector<32xf32>>
+  %117 = insertelement %116, %85, 2 : reg<metal.value : vector<32xf32>>
+  %118 = insertelement %117, %86, 3 : reg<metal.value : vector<32xf32>>
+  %119 = insertelement %118, %87, 4 : reg<metal.value : vector<32xf32>>
+  %120 = insertelement %119, %88, 5 : reg<metal.value : vector<32xf32>>
+  %121 = insertelement %120, %89, 6 : reg<metal.value : vector<32xf32>>
+  %122 = insertelement %121, %90, 7 : reg<metal.value : vector<32xf32>>
+  %123 = insertelement %122, %91, 8 : reg<metal.value : vector<32xf32>>
+  %124 = insertelement %123, %92, 9 : reg<metal.value : vector<32xf32>>
+  %125 = insertelement %124, %93, 10 : reg<metal.value : vector<32xf32>>
+  %126 = insertelement %125, %94, 11 : reg<metal.value : vector<32xf32>>
+  %127 = insertelement %126, %95, 12 : reg<metal.value : vector<32xf32>>
+  %128 = insertelement %127, %96, 13 : reg<metal.value : vector<32xf32>>
+  %129 = insertelement %128, %97, 14 : reg<metal.value : vector<32xf32>>
+  %130 = insertelement %129, %98, 15 : reg<metal.value : vector<32xf32>>
+  %131 = insertelement %130, %99, 16 : reg<metal.value : vector<32xf32>>
+  %132 = insertelement %131, %100, 17 : reg<metal.value : vector<32xf32>>
+  %133 = insertelement %132, %101, 18 : reg<metal.value : vector<32xf32>>
+  %134 = insertelement %133, %102, 19 : reg<metal.value : vector<32xf32>>
+  %135 = insertelement %134, %103, 20 : reg<metal.value : vector<32xf32>>
+  %136 = insertelement %135, %104, 21 : reg<metal.value : vector<32xf32>>
+  %137 = insertelement %136, %105, 22 : reg<metal.value : vector<32xf32>>
+  %138 = insertelement %137, %106, 23 : reg<metal.value : vector<32xf32>>
+  %139 = insertelement %138, %107, 24 : reg<metal.value : vector<32xf32>>
+  %140 = insertelement %139, %108, 25 : reg<metal.value : vector<32xf32>>
+  %141 = insertelement %140, %109, 26 : reg<metal.value : vector<32xf32>>
+  %142 = insertelement %141, %110, 27 : reg<metal.value : vector<32xf32>>
+  %143 = insertelement %142, %111, 28 : reg<metal.value : vector<32xf32>>
+  %144 = insertelement %143, %112, 29 : reg<metal.value : vector<32xf32>>
+  %145 = insertelement %144, %113, 30 : reg<metal.value : vector<32xf32>>
+  %init = insertelement %145, %114, 31 : reg<metal.value : vector<32xf32>>
+  %product = tensor_ops_matmul2d %lhs, %rhs, %init : reg<metal.value : vector<32xf32>>
+  %last = extractelement %product, 31 : reg<metal.value : f32>
+  return %last
+}
+
+// ====
+// RUN: emit source-low output=none
+
+// Family 9 has no neural accelerators, so metal.value stays at 16 lanes and a
+// 32-lane accumulator has no carrier.
+metal.target<apple9> @target
+
+func.def target(@target) @wide_accumulator(%lhs_data: vector<16xf16>, %rhs_data: vector<16xf16>, %low: vector<16xf32>, %high: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %acc_data = vector.concat<0> %low, %high : vector<16xf32>, vector<16xf32> -> vector<32xf32>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c32, %c16] : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xf16>
+  // Source legality reports the rejected carrier twice.
+  // ERROR@+2: TARGET/031 {op_name="vector.fragment", type_constraint="vector.target_carrier"}
+  // ERROR@+1: TARGET/031 {op_name="vector.fragment", type_constraint="vector.target_carrier"}
+  %init = vector.fragment<init> %acc_data shape [%c32, %c32] : vector<32xf32>
+  %product = vector.mma %lhs, %rhs, %init : vector<16xf16>, vector<16xf16>, vector<32xf32>
+  %last = vector.extract %product[31] : vector<32xf32> -> f32
+  func.return %last : f32
+}

@@ -406,8 +406,9 @@ lowers to a native primitive:
   lowering, for the processor's matrix features and subgroup size. A generic
   processor proves only the rows common to its members; the rest are unknown.
 - Metal answers from its tensor-operation and `simdgroup_matrix` tables.
-  Apple GPU family 10 runs 16x32x16, 32x16x16 and 16x16x32 tiles on its neural
-  accelerators; every family runs 8x8x8 `simdgroup_matrix` tiles.
+  Apple GPU family 10 runs every tile with M, N and K in {16, 32} except
+  16x16x16 on its neural accelerators; every family runs 8x8x8
+  `simdgroup_matrix` tiles.
 - Families without a matrix capability answer false.
 
 The requirement does not imply a subgroup size. CDNA3 runs a 16x16x16 f16 tile

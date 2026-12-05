@@ -112,6 +112,11 @@ _MEMORY_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32", *_FLOAT8_EL
 # metal.value register carrier (lower/registry.c) holds up to 16 lanes. This
 # keeps wide matrix fragment payloads and their facts intact as vectors.
 _MAXIMUM_VECTOR_LANES = 16
+# On targets with neural accelerators, metal.value also carries floating-point
+# vectors up to one lane's share of a 32x32 tensor-operation operand
+# (LOOM_METAL_WIDE_VALUE_MAX_LANES). Their lane access rows are gated on the
+# tensor-operation descriptor so other targets keep their vector planning.
+_WIDE_VECTOR_LANES = 32
 
 _I1 = Scalar("i1")
 _I32 = Scalar("i32")
@@ -1204,13 +1209,36 @@ def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
     for rule in _vector_lane_element_rules("index"):
         rules.extend(_index_carrier_rules(rule, native_only=True))
     rules.extend(_singleton_rules())
+    rules.extend(_wide_vector_lane_rules())
     return tuple(rules)
 
 
-def _vector_lane_element_rules(element: str) -> tuple[DescriptorRule, ...]:
+def _wide_vector_lane_rules() -> tuple[DescriptorRule, ...]:
+    tensor_ops = Guard.descriptor_available(_descriptor("metal.tensor_ops_matmul2d"))
+    rules: list[DescriptorRule] = []
+    for element in _FLOAT_ELEMENTS:
+        wide_type = Vector(
+            element,
+            minimum_lanes=_MAXIMUM_VECTOR_LANES + 1,
+            maximum_lanes=_WIDE_VECTOR_LANES,
+        )
+        for rule in _vector_lane_element_rules(
+            element, vector_type=wide_type, from_elements=False
+        ):
+            rules.append(replace(rule, guards=(tensor_ops, *rule.guards)))
+    return tuple(rules)
+
+
+def _vector_lane_element_rules(
+    element: str,
+    *,
+    vector_type: TypePattern | None = None,
+    from_elements: bool = True,
+) -> tuple[DescriptorRule, ...]:
     rules: list[DescriptorRule] = []
     element_type = Scalar(element)
-    vector_type = _vector((element,))
+    if vector_type is None:
+        vector_type = _vector((element,))
     rules.append(
         DescriptorRule(
             source_op=vector.vector_extract,
@@ -1311,7 +1339,10 @@ def _vector_lane_element_rules(element: str) -> tuple[DescriptorRule, ...]:
             operands={"value": "scalar"},
         )
     )
-    rules.extend(_from_elements_rule(element, lanes) for lanes in _VECTOR_ACCESS_LANES)
+    if from_elements:
+        rules.extend(
+            _from_elements_rule(element, lanes) for lanes in _VECTOR_ACCESS_LANES
+        )
     return tuple(rules)
 
 
