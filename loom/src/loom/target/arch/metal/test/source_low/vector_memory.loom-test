@@ -84,3 +84,51 @@ low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer) 
   store.device %32, %byte
   return
 }
+
+// ====
+
+// A vector access states the widest alignment its address facts prove, up to
+// one 16-byte packet: whole 16-byte rows of an aligned root take align 16, a
+// half-row offset takes align 8, and an unaligned root stays byte-aligned.
+metal.target<apple9> @target
+
+kernel.def target(@target) @aligned_rows() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer, %plain: buffer) {
+  %lane = kernel.workitem.id<x> : index
+  %base = index.constant 0 : offset
+  %aligned_input = buffer.assume.alignment %input {minimum_alignment = 16} : buffer
+  %aligned_output = buffer.assume.alignment %output {minimum_alignment = 16} : buffer
+  %source = buffer.view %aligned_input[%base] : buffer -> view<32x16xi8>
+  %target = buffer.view %aligned_output[%base] : buffer -> view<32x16xi8>
+  %rows = vector.load %source[%lane, 0] : view<32x16xi8> -> vector<16xi8>
+  vector.store %rows, %target[%lane, 0] : vector<16xi8>, view<32x16xi8>
+  %half = vector.load %source[%lane, 8] : view<32x16xi8> -> vector<8xi8>
+  %unaligned = buffer.view %plain[%base] : buffer -> view<32x16xi8>
+  vector.store %half, %unaligned[%lane, 0] : vector<8xi8>, view<32x16xi8>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @aligned_rows() asm {
+  %aligned_input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %aligned_output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %plain = resource<hal_binding> {index = 2, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %27 = sext %lane
+  %28 = const 4 : reg<metal.value : offset>
+  %29 = shl %27, %28
+  %30 = ptr.offset.device %aligned_input, %29
+  %rows = load.device %30 {alignment = 16} : reg<metal.value : vector<16xi8>>
+  %35 = ptr.offset.device %aligned_output, %29
+  store.device %35, %rows {alignment = 16}
+  %39 = const 8 : reg<metal.value : offset>
+  %40 = add %29, %39
+  %41 = ptr.offset.device %aligned_input, %40
+  %half = load.device %41 {alignment = 8} : reg<metal.value : vector<8xi8>>
+  %46 = ptr.offset.device %plain, %29
+  store.device %46, %half
+  return
+}

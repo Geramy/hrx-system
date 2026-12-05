@@ -14,6 +14,7 @@ from loom.dialect.view import defs as view
 from loom.target.arch.metal.contracts import (
     METAL_AIR_CORE_CONTRACT_DIALECT_OPS,
     METAL_AIR_CORE_CONTRACT_FRAGMENT,
+    _BYTE_WIDTH,
 )
 from loom.target.contracts import (
     DescriptorEmitForm,
@@ -166,10 +167,18 @@ def test_device_threadgroup_and_thread_accesses_address_from_their_roots():
                 assert space == "thread"
                 assert memory.memory_spaces == ("private",)
             assert materializer.address.key == f"metal.ptr.offset.{space}"
-            # An access states the alignment its rule requires: the element
-            # width, or one byte for an access proven only byte-aligned.
+            # An access states the alignment its rule requires: a power of two
+            # from the element width up to the access width (at most one
+            # 16-byte packet), or one byte for an access proven only
+            # byte-aligned.
             alignment = emit.immediates["alignment"]
-            assert alignment in (memory.element_byte_count, 1)
+            access_bytes = memory.element_byte_count * memory.vector_lane_count
+            assert alignment == 1 or (
+                alignment >= memory.element_byte_count
+                and alignment <= 16
+                and alignment & (alignment - 1) == 0
+                and access_bytes % alignment == 0
+            )
             assert memory.minimum_alignment == alignment
             seen.add((source_op.name, space, memory.operation))
     assert seen == {
@@ -203,6 +212,27 @@ def test_unaligned_accesses_follow_their_element_aligned_rule():
                 and later.emit[0].descriptor.key == rules[index].emit[0].descriptor.key
                 for later in rules[index + 1 :]
             )
+
+
+def test_vector_accesses_select_their_strongest_proven_alignment():
+    def alignments(source_op, space, element, lanes):
+        return [
+            rule.emit[0].immediates["alignment"]
+            for rule in _rules(source_op)
+            if rule.emit[0].descriptor.key.endswith(f".{space}")
+            and rule.emit[0].source_memory.element_byte_count == _BYTE_WIDTH[element]
+            and rule.emit[0].source_memory.vector_lane_count == lanes
+        ]
+
+    # Rules are tried in order, so the strongest alignment comes first and an
+    # access takes the widest packet its address facts prove.
+    for source_op in (vector.vector_load, vector.vector_store):
+        for space in ("device", "threadgroup"):
+            assert alignments(source_op, space, "i8", 16)[:5] == [16, 8, 4, 2, 1]
+            assert alignments(source_op, space, "f32", 4)[:3] == [16, 8, 4]
+            assert alignments(source_op, space, "bf16", 4)[:3] == [8, 4, 2]
+            assert alignments(source_op, space, "f32", 3)[:2] == [4, 1]
+            assert alignments(source_op, space, "f32", 16)[:3] == [16, 8, 4]
 
 
 def test_builtins_cover_every_dimension():

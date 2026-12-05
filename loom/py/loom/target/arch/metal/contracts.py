@@ -1524,13 +1524,23 @@ def _access_rules(
     element: str,
     lane_count: int,
 ) -> tuple[DescriptorRule, ...]:
-    # AIR loads and stores carry their proven alignment: an element-aligned
-    # access states the element width, and any other access states one byte,
-    # which the Apple compiler splits as the hardware requires.
+    # AIR loads and stores carry their proven alignment, strongest first: a
+    # vector access proven aligned beyond its element states that alignment (up
+    # to the 16-byte packet width), so the Apple compiler issues one wide access
+    # instead of splitting it at element boundaries. An element-aligned access
+    # states the element width, and any other access states one byte, which
+    # the Apple compiler splits as the hardware requires.
     byte_width = _BYTE_WIDTH[element]
+    access_bytes = byte_width * lane_count
+    vector_alignment = min(_MAXIMUM_ACCESS_ALIGNMENT, access_bytes & -access_bytes)
+    alignments = []
+    alignment = vector_alignment
+    while alignment > byte_width:
+        alignments.append(alignment)
+        alignment //= 2
     return tuple(
         _access_rule(source_op, operation, space, element, lane_count, alignment)
-        for alignment in dict.fromkeys((byte_width, 1))
+        for alignment in dict.fromkeys((*alignments, byte_width, 1))
     )
 
 
@@ -1599,6 +1609,9 @@ def _raw_byte_rules(space: str) -> tuple[DescriptorRule, ...]:
 
 
 _VECTOR_ACCESS_LANES = (2, 3, 4, 8, 16)
+
+# Widest alignment a memory access states: one 16-byte packet.
+_MAXIMUM_ACCESS_ALIGNMENT = 16
 
 # simdgroup_matrix element types and the per-lane share of one 8x8 tile.
 _SIMDGROUP_MATRIX_ELEMENTS = ("f16", "f32")
