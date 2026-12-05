@@ -1,0 +1,73 @@
+// vector.extract and vector.insert with a runtime lane index lower to AIR
+// extractelement/insertelement with an index operand. Each work-item reads
+// lane (3 * item) mod 8 of its vector and writes it into lane (item + 5) mod 8
+// of another.
+kernel.def @dynamic_lanes() {
+  %unit = index.constant 1 : index
+  %width = index.constant 16 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %base: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %c5 = index.constant 5 : index
+  %c8 = index.constant 8 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 15)] : index
+  %at = index.mul %item, %c8 : index
+  %in = buffer.view %input[%origin] : buffer -> view<128xf16>
+  %bv = buffer.view %base[%origin] : buffer -> view<128xf16>
+  %out = buffer.view %output[%origin] : buffer -> view<128xf16>
+  %source = vector.load %in[%at] : view<128xf16> -> vector<8xf16>
+  %dest = vector.load %bv[%at] : view<128xf16> -> vector<8xf16>
+  %read_raw = index.mul %item, %c3 : index
+  %read = index.rem %read_raw, %c8 : index
+  %write_raw = index.add %item, %c5 : index
+  %write = index.rem %write_raw, %c8 : index
+  %lane = vector.extract %source[%read] : vector<8xf16> -> f16
+  %merged = vector.insert %lane into %dest[%write] : f16, vector<8xf16>
+  vector.store %merged, %out[%at] : vector<8xf16>, view<128xf16>
+  kernel.return
+}
+
+func.def @dynamic_lanes_oracle(%input: buffer, %base: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c5 = index.constant 5 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %in = buffer.view %input[%origin] : buffer -> view<128xf16>
+  %bv = buffer.view %base[%origin] : buffer -> view<128xf16>
+  %out = buffer.view %output[%origin] : buffer -> view<128xf16>
+  scf.for %item = [%c0 to %c16 step %c1] {
+    %at = index.mul %item, %c8 : index
+    scf.for %j = [%c0 to %c8 step %c1] {
+      %k = index.add %at, %j : index
+      %b = view.load %bv[%k] : view<128xf16> -> f16
+      view.store %b, %out[%k] : f16, view<128xf16>
+    }
+    %read_raw = index.mul %item, %c3 : index
+    %read = index.rem %read_raw, %c8 : index
+    %write_raw = index.add %item, %c5 : index
+    %write = index.rem %write_raw, %c8 : index
+    %src = index.add %at, %read : index
+    %dst = index.add %at, %write : index
+    %v = view.load %in[%src] : view<128xf16> -> f16
+    view.store %v, %out[%dst] : f16, view<128xf16>
+  }
+  func.return
+}
+
+check.scenario @dynamic_lanes_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<128xf16>
+    %base = check.generate.iota offset(100.0) step(0.5) : tensor<128xf16>
+    %output = check.generate.fill value(0.0) : tensor<128xf16>
+    check.compare<@dynamic_lanes, @dynamic_lanes_oracle>(%input, %base, %output) : (tensor<128xf16>, tensor<128xf16>, tensor<128xf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<128xf16>
+    }
+  }
+  check.return
+}

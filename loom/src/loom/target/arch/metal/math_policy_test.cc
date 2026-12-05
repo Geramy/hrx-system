@@ -42,8 +42,7 @@ loom_target_math_policy_decision_t Query(loom_target_math_op_t operation,
 
 TEST(MetalMathPolicyTest, TranscendentalsRequireApproximateFunctions) {
   for (auto operation :
-       {LOOM_TARGET_MATH_OP_EXPF, LOOM_TARGET_MATH_OP_EXP2F,
-        LOOM_TARGET_MATH_OP_LOGF, LOOM_TARGET_MATH_OP_LOG2F,
+       {LOOM_TARGET_MATH_OP_EXPF, LOOM_TARGET_MATH_OP_LOGF, LOOM_TARGET_MATH_OP_LOG2F,
         LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF,
         LOOM_TARGET_MATH_OP_TANHF}) {
     SCOPED_TRACE(operation);
@@ -61,6 +60,29 @@ TEST(MetalMathPolicyTest, TranscendentalsRequireApproximateFunctions) {
                   LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
       }
     }
+  }
+}
+
+TEST(MetalMathPolicyTest, StrictF32Exp2UsesPreciseLibrary) {
+  for (int lanes : {0, 1, 4}) {
+    SCOPED_TRACE(lanes);
+    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_EXP2F, LOOM_SCALAR_TYPE_F32, lanes,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                  .action,
+              LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_EXP2F, LOOM_SCALAR_TYPE_F32, lanes,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
+                  .action,
+              LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_EXP2F, LOOM_SCALAR_TYPE_F16, lanes,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
+                  .action,
+              LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+    // AIR has no precise half exp2; strict f16 still needs afn.
+    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_EXP2F, LOOM_SCALAR_TYPE_F16, lanes,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                  .action,
+              LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
   }
 }
 

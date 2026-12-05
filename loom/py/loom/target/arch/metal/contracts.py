@@ -845,6 +845,52 @@ def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
                 ),
             )
         )
+        # A runtime lane index maps to AIR extractelement/insertelement with
+        # an index operand.
+        rules.append(
+            DescriptorRule(
+                source_op=vector.vector_extract,
+                descriptor=_descriptor("metal.extractelement.dynamic"),
+                guards=(
+                    Guard.value_type("source", vector_type),
+                    Guard.value_type("result", element_type),
+                    Guard.operand_segment_count("indices", 1),
+                ),
+                emit=(
+                    _emit(
+                        "metal.extractelement.dynamic",
+                        operands={
+                            "vector": ValueRef.operand("source"),
+                            "index": ValueRef.operand("indices", element=0),
+                        },
+                        results={"dst": ValueRef.result("result")},
+                    ),
+                ),
+            )
+        )
+        rules.append(
+            DescriptorRule(
+                source_op=vector.vector_insert,
+                descriptor=_descriptor("metal.insertelement.dynamic"),
+                guards=(
+                    Guard.value_type("value", element_type),
+                    Guard.value_type("dest", vector_type),
+                    Guard.value_type("result", vector_type),
+                    Guard.operand_segment_count("indices", 1),
+                ),
+                emit=(
+                    _emit(
+                        "metal.insertelement.dynamic",
+                        operands={
+                            "vector": ValueRef.operand("dest"),
+                            "value": ValueRef.operand("value"),
+                            "index": ValueRef.operand("indices", element=0),
+                        },
+                        results={"dst": ValueRef.result("result")},
+                    ),
+                ),
+            )
+        )
         rules.append(
             _direct(
                 vector.vector_splat,

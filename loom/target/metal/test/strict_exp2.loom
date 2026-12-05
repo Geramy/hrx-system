@@ -1,0 +1,61 @@
+// Strict (no afn) f32 exp2, scalar and 8-lane vector forms, lowers to the
+// precise AIR library function. Results stay within a few ulp of the
+// reference over the normal output range.
+kernel.def @strict_exp2() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %scalar_out: buffer, %vector_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %at = index.mul %item, %c8 : index
+  %in = buffer.view %input[%origin] : buffer -> view<512xf32>
+  %so = buffer.view %scalar_out[%origin] : buffer -> view<512xf32>
+  %vo = buffer.view %vector_out[%origin] : buffer -> view<512xf32>
+  %x = vector.load %in[%at] : view<512xf32> -> vector<8xf32>
+  %y = vector.exp2f %x : vector<8xf32>
+  vector.store %y, %vo[%at] : vector<8xf32>, view<512xf32>
+  %x0 = view.load %in[%at] : view<512xf32> -> f32
+  %y0 = scalar.exp2f %x0 : f32
+  view.store %y0, %so[%at] : f32, view<512xf32>
+  kernel.return
+}
+
+func.def @strict_exp2_oracle(%input: buffer, %scalar_out: buffer, %vector_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c512 = index.constant 512 : index
+  %in = buffer.view %input[%origin] : buffer -> view<512xf32>
+  %so = buffer.view %scalar_out[%origin] : buffer -> view<512xf32>
+  %vo = buffer.view %vector_out[%origin] : buffer -> view<512xf32>
+  scf.for %i = [%c0 to %c512 step %c1] {
+    %x = view.load %in[%i] : view<512xf32> -> f32
+    %y = scalar.exp2f %x : f32
+    view.store %y, %vo[%i] : f32, view<512xf32>
+  }
+  scf.for %i = [%c0 to %c512 step %c8] {
+    %x = view.load %in[%i] : view<512xf32> -> f32
+    %y = scalar.exp2f %x : f32
+    view.store %y, %so[%i] : f32, view<512xf32>
+  }
+  func.return
+}
+
+check.scenario @strict_exp2_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-120.0 to 120.0) : tensor<512xf32>
+    %scalar_out = check.generate.fill value(0.0) : tensor<512xf32>
+    %vector_out = check.generate.fill value(0.0) : tensor<512xf32>
+    check.compare<@strict_exp2, @strict_exp2_oracle>(%input, %scalar_out, %vector_out) : (tensor<512xf32>, tensor<512xf32>, tensor<512xf32>) -> () {
+      // 4e-7 relative is about 3.4 ulp of f32.
+      check.expect.approximate actual(%vector_out) expected(%vector_out) atol(0.0) rtol(0.0000004) nan(different) : tensor<512xf32>, tensor<512xf32>
+      check.expect.approximate actual(%scalar_out) expected(%scalar_out) atol(0.0) rtol(0.0000004) nan(different) : tensor<512xf32>, tensor<512xf32>
+    }
+  }
+  check.return
+}

@@ -107,9 +107,9 @@ static const loom_target_math_evaluation_t kMetalMathEvaluations[] = {
       LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,                          \
       LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN)
 
-// Native relaxed-precision root; without afn the query falls through to the
-// exact recipes in the operation span instead of rejecting.
-#define LOOM_METAL_MATH_FAST_ROOT_RULE(op_)                                \
+// Native relaxed-precision function; without afn the query falls through to
+// the strict rules in the operation span instead of rejecting.
+#define LOOM_METAL_MATH_FAST_OR_STRICT_RULE(op_)                                \
   [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(       \
       LOOM_METAL_NATIVE_FLOAT_TYPES, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL, \
       LOOM_TARGET_MATH_FASTMATH_FLAG_AFN, LOOM_TARGET_MATH_RECIPE_UNKNOWN, \
@@ -166,7 +166,7 @@ static const loom_target_math_policy_direct_rule_t
             LOOM_TARGET_MATH_RECIPE_UNKNOWN,
             LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
         LOOM_METAL_MATH_FAST_RULE(EXPF),
-        LOOM_METAL_MATH_FAST_RULE(EXP2F),
+        LOOM_METAL_MATH_FAST_OR_STRICT_RULE(EXP2F),
         LOOM_METAL_MATH_FAST_RULE(LOGF),
         LOOM_METAL_MATH_FAST_RULE(LOG2F),
         LOOM_METAL_MATH_FAST_RULE(SINF),
@@ -174,13 +174,13 @@ static const loom_target_math_policy_direct_rule_t
         LOOM_METAL_MATH_FAST_RULE(TANF),
         LOOM_METAL_MATH_FAST_RULE(TANHF),
         LOOM_METAL_MATH_FAST_RULE(POWF),
-        LOOM_METAL_MATH_FAST_ROOT_RULE(SQRTF),
-        LOOM_METAL_MATH_FAST_ROOT_RULE(RSQRTF),
+        LOOM_METAL_MATH_FAST_OR_STRICT_RULE(SQRTF),
+        LOOM_METAL_MATH_FAST_OR_STRICT_RULE(RSQRTF),
 };
 
 #undef LOOM_METAL_MATH_ACTIVATION_RULE
 #undef LOOM_METAL_MATH_FAST_RULE
-#undef LOOM_METAL_MATH_FAST_ROOT_RULE
+#undef LOOM_METAL_MATH_FAST_OR_STRICT_RULE
 #undef LOOM_METAL_MATH_NATIVE_RULE
 
 #define LOOM_METAL_MATH_MATCH(element_types_, flags_)       \
@@ -198,6 +198,9 @@ enum loom_metal_math_rule_e {
   LOOM_METAL_MATH_RULE_SQRT_EXACT_F32,
   // Strict f32 reciprocal square root as correctly rounded sqrt then divide.
   LOOM_METAL_MATH_RULE_RSQRT_EXACT_F32,
+  // Strict f32 exp2 as the precise AIR library function: within 1.18 ulp for
+  // normal results, subnormal results flushed to zero.
+  LOOM_METAL_MATH_RULE_EXP2_PRECISE_F32,
   LOOM_METAL_MATH_RULE_COUNT_,
 };
 
@@ -231,6 +234,15 @@ static const loom_target_math_policy_rule_t
                 .decision_constraint =
                     LOOM_METAL_MATH_CONSTRAINT_RECIPE_RSQRT_SQRT_DIV,
             },
+        [LOOM_METAL_MATH_RULE_EXP2_PRECISE_F32] =
+            {
+                .match = LOOM_METAL_MATH_MATCH(
+                    LOOM_SCALAR_TYPE_SET_F32,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
+                .recipe = LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+                .decision_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,
+            },
 };
 
 #undef LOOM_METAL_MATH_MATCH
@@ -261,7 +273,9 @@ static const loom_target_math_policy_rule_span_t
         [LOOM_TARGET_MATH_OP_ROUNDF] = LOOM_METAL_MATH_WIDEN_SPAN,
         [LOOM_TARGET_MATH_OP_TRUNCF] = LOOM_METAL_MATH_WIDEN_SPAN,
         [LOOM_TARGET_MATH_OP_EXPF] = LOOM_METAL_MATH_AFN_SPAN,
-        [LOOM_TARGET_MATH_OP_EXP2F] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_EXP2F] = LOOM_METAL_MATH_SPAN(
+            LOOM_METAL_MATH_RULE_EXP2_PRECISE_F32, 1,
+            LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN),
         [LOOM_TARGET_MATH_OP_LOGF] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_LOG2F] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_SINF] = LOOM_METAL_MATH_AFN_SPAN,
