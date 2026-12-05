@@ -485,6 +485,8 @@ static const loom_low_lower_policy_t kPolicy = {
     .import_decl_kind = LOOM_LOW_FUNC_DECL_IMPORT_KIND_NATIVE,
     .error_catalog = &loom_error_catalog_core,
     .vector_packet_policy = &kVmVectorPacketPolicy,
+    // The interpreter loads and stores through unaligned host accesses.
+    .byte_addressed_typed_access = true,
     .source_type_supported = {.fn = loom_vm_source_type_supported},
     .source_vector_carrier_supported =
         {.fn = loom_vm_source_vector_carrier_supported},

@@ -1,0 +1,18 @@
+// RUN: emit source-low output=none
+
+vm.target<core> @target
+
+// The interpreter executes typed loads and stores at their exact byte
+// address. A record four bytes past an eight-byte boundary of its allocation
+// is outside the access contract but keeps its bytes, so the proof warns.
+func.def target(@target) @provably_misaligned_record(%value: i64) -> (buffer) {
+  %record_origin = index.constant 308 : offset
+  %bytes = index.constant 324 : offset
+  %state = buffer.alloca<private> align(8) %bytes : buffer
+  %record = buffer.view %state[%record_origin] : buffer -> view<2xi64>
+  // WARNING@+1: SUBRANGE/029 {view_type="view<2xi64>", required_alignment="8", residue="4", address_alignment="4"}
+  view.store %value, %record[0] : i64, view<2xi64>
+  // WARNING@+1: SUBRANGE/029 {view_type="view<2xi64>", required_alignment="8", residue="4", address_alignment="4"}
+  view.store %value, %record[1] : i64, view<2xi64>
+  func.return %state : buffer
+}

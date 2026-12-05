@@ -165,7 +165,8 @@ address: Metal issues the natural-width access with the low address bits
 ignored.
 
 The compiler rejects an access whose address facts prove that every execution
-is misaligned. It warns when the byte offset is a known multiple of a smaller
+is misaligned. Targets that execute ordinary loads and stores at their exact
+byte address, such as the VM interpreter, report the same proof as a warning. It warns when the byte offset is a known multiple of a smaller
 value only, as when 210-byte packed blocks are read through `view<4xi32>`, and
 names the reduced alignment to declare. An offset with no divisibility facts
 draws no diagnostic.

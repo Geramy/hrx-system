@@ -136,7 +136,8 @@ loom_low_lower_emit_source_memory_misaligned(loom_low_lower_context_t* context,
                                              const loom_op_t* source_op,
                                              loom_type_t view_type,
                                              uint32_t required_alignment,
-                                             uint32_t residue) {
+                                             uint32_t residue,
+                                             bool byte_addressed) {
   const loom_diagnostic_param_t params[] = {
       loom_param_string(loom_op_name(context->module, source_op)),
       loom_param_type(view_type),
@@ -144,8 +145,10 @@ loom_low_lower_emit_source_memory_misaligned(loom_low_lower_context_t* context,
       loom_param_u32(residue),
       loom_param_u32(residue & (~residue + 1)),
   };
-  return loom_low_lower_emit(context, source_op, LOOM_ERR_SUBRANGE_027, params,
-                             IREE_ARRAYSIZE(params));
+  return loom_low_lower_emit(
+      context, source_op,
+      byte_addressed ? LOOM_ERR_SUBRANGE_029 : LOOM_ERR_SUBRANGE_027, params,
+      IREE_ARRAYSIZE(params));
 }
 
 IREE_ATTRIBUTE_COLD IREE_ATTRIBUTE_NOINLINE iree_status_t

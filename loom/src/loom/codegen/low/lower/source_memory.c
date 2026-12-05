@@ -704,8 +704,12 @@ static iree_status_t loom_low_lower_source_memory_verify_alignment(
       loom_module_value_type(context->module, access->view_value_id);
   const uint32_t residue = loom_low_source_memory_access_misalignment(access);
   if (residue != 0) {
+    const bool byte_addressed =
+        context->policy->byte_addressed_typed_access &&
+        (access->operation_kind == LOOM_LOW_SOURCE_MEMORY_OPERATION_LOAD ||
+         access->operation_kind == LOOM_LOW_SOURCE_MEMORY_OPERATION_STORE);
     return loom_low_lower_emit_source_memory_misaligned(
-        context, source_op, view_type, required, residue);
+        context, source_op, view_type, required, residue, byte_addressed);
   }
   if (access->offset_divisor > 1 && access->offset_divisor % required != 0) {
     return loom_low_lower_emit_source_memory_offset_underaligned(

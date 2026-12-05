@@ -487,6 +487,32 @@ ERR_SUBRANGE_028 = ErrorDef(
     ),
 )
 
+# ERR_SUBRANGE_029: Provably misaligned access on a byte-addressed target.
+ERR_SUBRANGE_029 = ErrorDef(
+    domain=ErrorDomain.SUBRANGE,
+    code=29,
+    severity=Severity.WARNING,
+    summary="Typed memory access address is provably misaligned.",
+    message=(
+        "{op_name} accesses {view_type}, which requires "
+        "{required_alignment}-byte alignment, but every address it can "
+        "access lies {residue} bytes past a {required_alignment}-byte "
+        "boundary; this target executes the access at its exact byte "
+        "address, but the access is outside the language contract"
+    ),
+    params=(
+        ErrorParam("op_name", ParamKind.STRING),
+        ErrorParam("view_type", ParamKind.TYPE),
+        ErrorParam("required_alignment", ParamKind.U32),
+        ErrorParam("residue", ParamKind.U32),
+        ErrorParam("address_alignment", ParamKind.U32),
+    ),
+    fix_hint=(
+        "Declare the packed storage with a reduced view alignment such as "
+        "align({address_alignment}), or correct the byte offset"
+    ),
+)
+
 ALL_SUBRANGE_ERRORS: tuple[ErrorDef, ...] = (
     ERR_SUBRANGE_001,
     ERR_SUBRANGE_002,
@@ -514,4 +540,5 @@ ALL_SUBRANGE_ERRORS: tuple[ErrorDef, ...] = (
     ERR_SUBRANGE_026,
     ERR_SUBRANGE_027,
     ERR_SUBRANGE_028,
+    ERR_SUBRANGE_029,
 )
