@@ -294,11 +294,32 @@ static const loom_target_math_policy_rule_span_t
 #undef LOOM_METAL_MATH_WIDEN_SPAN
 #undef LOOM_METAL_MATH_AFN_SPAN
 #undef LOOM_METAL_MATH_SPAN
+
+// Contractable multiply/add pairs fuse into air.fma, which Apple GPUs execute
+// with a single rounding. Vector rows stop at the metal.value carrier width
+// (_MAXIMUM_VECTOR_LANES in contracts.py), the widest vector metal.fma lowers.
+static const loom_target_math_policy_match_t kMetalMathFmaForms[] = {
+    {
+        .element_types = LOOM_METAL_NATIVE_FLOAT_TYPES,
+        .lane_domains = LOOM_TARGET_MATH_LANE_DOMAIN_SET_SCALAR,
+        .shape = LOOM_TARGET_MATH_POLICY_SHAPE_ANY,
+    },
+    {
+        .element_types = LOOM_METAL_NATIVE_FLOAT_TYPES,
+        .minimum_lane_count = 2,
+        .maximum_lane_count = 16,
+        .lane_domains = LOOM_TARGET_MATH_LANE_DOMAIN_SET_VECTOR,
+        .shape = LOOM_TARGET_MATH_POLICY_SHAPE_RANK_ONE,
+    },
+};
+
 #undef LOOM_METAL_NATIVE_FLOAT_TYPES
 
 static const loom_target_math_policy_table_t kMetalMathPolicyTable = {
     .operation_spans = kMetalMathOperationSpans,
     .rules = kMetalMathRules,
+    .fma_forms = kMetalMathFmaForms,
+    .fma_form_count = IREE_ARRAYSIZE(kMetalMathFmaForms),
     .evaluations = kMetalMathEvaluations,
     .default_constraint = LOOM_METAL_MATH_CONSTRAINT_OP_SUPPORTED,
     .constraints = kMetalMathConstraints,

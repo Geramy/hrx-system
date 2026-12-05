@@ -1,0 +1,166 @@
+// A contractable multiply/add pair fuses into one fma.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @scalar_contract(%a: f32, %b: f32, %c: f32) -> (f32) {
+  %product = scalar.mulf<contract> %a, %b : f32
+  %result = scalar.addf<contract> %product, %c : f32
+  func.return %result : f32
+}
+
+// ----
+low.func.def public retain target<metal.air.core>(@target) abi(hal_kernel) @scalar_contract(%a: reg<metal.value : f32>, %b: reg<metal.value : f32>, %c: reg<metal.value : f32>) -> (reg<metal.value : f32>) asm {
+  %result = fma %a, %b, %c : reg<metal.value : f32>
+  return %result
+}
+
+// ====
+
+// The product may feed either addend operand.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @scalar_swapped(%a: f32, %b: f32, %c: f32) -> (f32) {
+  %product = scalar.mulf<contract> %a, %b : f32
+  %result = scalar.addf<contract> %c, %product : f32
+  func.return %result : f32
+}
+
+// ----
+low.func.def public retain target<metal.air.core>(@target) abi(hal_kernel) @scalar_swapped(%a: reg<metal.value : f32>, %b: reg<metal.value : f32>, %c: reg<metal.value : f32>) -> (reg<metal.value : f32>) asm {
+  %result = fma %a, %b, %c : reg<metal.value : f32>
+  return %result
+}
+
+// ====
+
+// Both operations must grant contraction; a strict add keeps both roundings.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @scalar_one_flag(%a: f32, %b: f32, %c: f32) -> (f32) {
+  %product = scalar.mulf<contract> %a, %b : f32
+  %result = scalar.addf %product, %c : f32
+  func.return %result : f32
+}
+
+// ----
+low.func.def public retain target<metal.air.core>(@target) abi(hal_kernel) @scalar_one_flag(%a: reg<metal.value : f32>, %b: reg<metal.value : f32>, %c: reg<metal.value : f32>) -> (reg<metal.value : f32>) asm {
+  %product = fmul %a, %b : reg<metal.value : f32>
+  %result = fadd %product, %c : reg<metal.value : f32>
+  return %result
+}
+
+// ====
+
+// A product with another use stays rounded so both users see one value.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @scalar_multiuse(%a: f32, %b: f32, %c: f32) -> (f32, f32) {
+  %product = scalar.mulf<contract> %a, %b : f32
+  %result = scalar.addf<contract> %product, %c : f32
+  func.return %product, %result : f32, f32
+}
+
+// ----
+low.func.def public retain target<metal.air.core>(@target) abi(hal_kernel) @scalar_multiuse(%a: reg<metal.value : f32>, %b: reg<metal.value : f32>, %c: reg<metal.value : f32>) -> (reg<metal.value : f32>, reg<metal.value : f32>) asm {
+  %product = fmul %a, %b : reg<metal.value : f32>
+  %result = fadd %product, %c : reg<metal.value : f32>
+  return %product, %result
+}
+
+// ====
+
+// Half precision contracts like single precision.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @half_contract(%a: f16, %b: f16, %c: f16) -> (f16) {
+  %product = scalar.mulf<contract> %a, %b : f16
+  %result = scalar.addf<contract> %product, %c : f16
+  func.return %result : f16
+}
+
+// ----
+low.func.def public retain target<metal.air.core>(@target) abi(hal_kernel) @half_contract(%a: reg<metal.value : f16>, %b: reg<metal.value : f16>, %c: reg<metal.value : f16>) -> (reg<metal.value : f16>) asm {
+  %result = fma %a, %b, %c : reg<metal.value : f16>
+  return %result
+}
+
+// ====
+
+// Vector pairs fuse into one vector fma.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+func.def public retain target(@target) @vector4_contract(%a: vector<4xf32>, %b: vector<4xf32>, %c: vector<4xf32>) -> (vector<4xf32>) {
+  %product = vector.mulf<contract> %a, %b : vector<4xf32>
+  %result = vector.addf<contract> %product, %c : vector<4xf32>
+  func.return %result : vector<4xf32>
+}
+
+// ----
+low.func.def public retain target<metal.air.core>(@target) abi(hal_kernel) @vector4_contract(%a: reg<metal.value : vector<4xf32>>, %b: reg<metal.value : vector<4xf32>>, %c: reg<metal.value : vector<4xf32>>) -> (reg<metal.value : vector<4xf32>>) asm {
+  %result = fma %a, %b, %c : reg<metal.value : vector<4xf32>>
+  return %result
+}
+
+// ====
+
+// A contract pair and a strict pair over the same operands stay distinct: the
+// contract pair fuses, the strict pair keeps its multiply and add, and each
+// store writes its own result.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @multiply_add() {
+  %unit = index.constant 1 : index
+  %workgroup_size = index.constant 4 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%workgroup_size, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %base = index.constant 0 : offset
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 3)] : index
+  %input_view = buffer.view %input[%base] : buffer -> view<4xf32>
+  %output_view = buffer.view %output[%base] : buffer -> view<8xf32>
+  %value = view.load %input_view[%lane] : view<4xf32> -> f32
+  %fused_product = scalar.mulf<contract> %value, %value : f32
+  %fused_sum = scalar.addf<contract> %fused_product, %value : f32
+  %strict_product = scalar.mulf %value, %value : f32
+  %strict_sum = scalar.addf %strict_product, %value : f32
+  %four = index.constant 4 : index
+  %strict_lane = index.add %lane, %four : index
+  view.store %fused_sum, %output_view[%lane] : f32, view<8xf32>
+  view.store %strict_sum, %output_view[%strict_lane] : f32, view<8xf32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(4, 1, 1) workgroup_count(1, 1, 1) @multiply_add() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %20 = sext %lane
+  %21 = const 2 : reg<metal.value : offset>
+  %22 = shl %20, %21
+  %23 = ptr.offset.device %input, %22
+  %value = load.device %23 {alignment = 4} : reg<metal.value : f32>
+  %fused_sum = fma %value, %value, %value : reg<metal.value : f32>
+  %strict_product = fmul %value, %value : reg<metal.value : f32>
+  %strict_sum = fadd %strict_product, %value : reg<metal.value : f32>
+  %31 = ptr.offset.device %output, %22
+  store.device %31, %fused_sum {alignment = 4}
+  %35 = const 16 : reg<metal.value : offset>
+  %36 = add %22, %35
+  %37 = ptr.offset.device %output, %36
+  store.device %37, %strict_sum {alignment = 4}
+  return
+}

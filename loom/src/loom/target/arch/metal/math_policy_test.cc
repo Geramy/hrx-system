@@ -120,4 +120,34 @@ TEST(MetalMathPolicyTest, StrictRootsUseExactRecipes) {
             LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
 }
 
+TEST(MetalMathPolicyTest, ContractionFusesNativeFloatsUpToCarrierWidth) {
+  loom_target_math_policy_registry_t registry = {};
+  loom_metal_math_policy_registry_initialize(&registry);
+  const auto* policy = loom_target_math_policy_registry_lookup(
+      &registry, LOOM_METAL_AIR_CORE_STABLE_ID);
+  ASSERT_NE(policy, nullptr);
+  static const loom_target_config_t config = {};
+  static const loom_target_bundle_t bundle = {.config = &config};
+  for (auto element :
+       {LOOM_SCALAR_TYPE_F16, LOOM_SCALAR_TYPE_BF16, LOOM_SCALAR_TYPE_F32}) {
+    SCOPED_TRACE(element);
+    const bool native = element != LOOM_SCALAR_TYPE_BF16;
+    EXPECT_EQ(loom_target_math_policy_prefers_fma(policy, &bundle,
+                                                  loom_type_scalar(element), 0),
+              native);
+    for (int lanes = 1; lanes <= 17; ++lanes) {
+      SCOPED_TRACE(lanes);
+      const loom_type_t type = loom_type_shaped_1d(
+          LOOM_TYPE_VECTOR, element, loom_dim_pack_static(lanes), 0);
+      EXPECT_EQ(loom_target_math_policy_prefers_fma(policy, &bundle, type, 0),
+                native && lanes >= 2 && lanes <= 16);
+    }
+    const loom_type_t rank_two =
+        loom_type_shaped_2d(LOOM_TYPE_VECTOR, element, loom_dim_pack_static(2),
+                            loom_dim_pack_static(2), 0);
+    EXPECT_FALSE(
+        loom_target_math_policy_prefers_fma(policy, &bundle, rank_two, 0));
+  }
+}
+
 }  // namespace

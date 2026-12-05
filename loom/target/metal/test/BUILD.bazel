@@ -89,3 +89,10 @@ loom_test(
     benchmark_smoke = False,
     execution_profiles = [METAL_HARDWARE_PROFILE],
 )
+
+loom_test(
+    name = "contraction_tests",
+    srcs = ["contraction.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)

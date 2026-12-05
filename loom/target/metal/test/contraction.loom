@@ -1,0 +1,81 @@
+// Contractable multiply/add pairs execute as one fused multiply-add, and
+// strict pairs over the same operands keep both roundings. With
+// x = 1 + k * 2^-12 and an addend of -1, x * x - 1 = 2k * 2^-12 + k^2 * 2^-24
+// is exact in f32, while rounding x * x first drops the 2^-24 bit for odd k.
+// Fused and rounded-twice results therefore differ bitwise for half the
+// inputs, and each output must match its oracle exactly.
+kernel.def @contraction() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %addend: buffer, %fused_out: buffer, %strict_out: buffer, %vector_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %at = index.mul %item, %c4 : index
+  %in = buffer.view %input[%origin] : buffer -> view<256xf32>
+  %add = buffer.view %addend[%origin] : buffer -> view<256xf32>
+  %fo = buffer.view %fused_out[%origin] : buffer -> view<64xf32>
+  %so = buffer.view %strict_out[%origin] : buffer -> view<64xf32>
+  %vo = buffer.view %vector_out[%origin] : buffer -> view<256xf32>
+  %x = view.load %in[%item] : view<256xf32> -> f32
+  %c = view.load %add[%item] : view<256xf32> -> f32
+  %fused_product = scalar.mulf<contract> %x, %x : f32
+  %fused_sum = scalar.addf<contract> %fused_product, %c : f32
+  %strict_product = scalar.mulf %x, %x : f32
+  %strict_sum = scalar.addf %strict_product, %c : f32
+  view.store %fused_sum, %fo[%item] : f32, view<64xf32>
+  view.store %strict_sum, %so[%item] : f32, view<64xf32>
+  %xv = vector.load %in[%at] : view<256xf32> -> vector<4xf32>
+  %cv = vector.load %add[%at] : view<256xf32> -> vector<4xf32>
+  %vector_product = vector.mulf<contract> %xv, %xv : vector<4xf32>
+  %vector_sum = vector.addf<contract> %vector_product, %cv : vector<4xf32>
+  vector.store %vector_sum, %vo[%at] : vector<4xf32>, view<256xf32>
+  kernel.return
+}
+
+func.def @contraction_oracle(%input: buffer, %addend: buffer, %fused_out: buffer, %strict_out: buffer, %vector_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %in = buffer.view %input[%origin] : buffer -> view<256xf32>
+  %add = buffer.view %addend[%origin] : buffer -> view<256xf32>
+  %fo = buffer.view %fused_out[%origin] : buffer -> view<64xf32>
+  %so = buffer.view %strict_out[%origin] : buffer -> view<64xf32>
+  %vo = buffer.view %vector_out[%origin] : buffer -> view<256xf32>
+  scf.for %i = [%c0 to %c64 step %c1] {
+    %x = view.load %in[%i] : view<256xf32> -> f32
+    %c = view.load %add[%i] : view<256xf32> -> f32
+    %fused = scalar.fmaf %x, %x, %c : f32
+    %product = scalar.mulf %x, %x : f32
+    %strict = scalar.addf %product, %c : f32
+    view.store %fused, %fo[%i] : f32, view<64xf32>
+    view.store %strict, %so[%i] : f32, view<64xf32>
+  }
+  scf.for %i = [%c0 to %c256 step %c1] {
+    %x = view.load %in[%i] : view<256xf32> -> f32
+    %c = view.load %add[%i] : view<256xf32> -> f32
+    %fused = scalar.fmaf %x, %x, %c : f32
+    view.store %fused, %vo[%i] : f32, view<256xf32>
+  }
+  func.return
+}
+
+check.scenario @contraction_rounding {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(1.000244140625) step(0.000244140625) : tensor<256xf32>
+    %addend = check.generate.fill value(-1.0) : tensor<256xf32>
+    %fused_out = check.generate.fill value(0.0) : tensor<64xf32>
+    %strict_out = check.generate.fill value(0.0) : tensor<64xf32>
+    %vector_out = check.generate.fill value(0.0) : tensor<256xf32>
+    check.compare<@contraction, @contraction_oracle>(%input, %addend, %fused_out, %strict_out, %vector_out) : (tensor<256xf32>, tensor<256xf32>, tensor<64xf32>, tensor<64xf32>, tensor<256xf32>) -> () {
+      check.expect.bitwise actual(%fused_out) expected(%fused_out) : tensor<64xf32>
+      check.expect.bitwise actual(%strict_out) expected(%strict_out) : tensor<64xf32>
+      check.expect.bitwise actual(%vector_out) expected(%vector_out) : tensor<256xf32>
+    }
+  }
+  check.return
+}
