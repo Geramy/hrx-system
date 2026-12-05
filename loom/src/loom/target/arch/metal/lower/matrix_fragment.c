@@ -42,31 +42,14 @@ static void loom_metal_matrix_representation_constrain_observable(
       recorder, value_id, kObservable, IREE_ARRAYSIZE(kObservable));
 }
 
-// Conversion costs scale by 16 per enclosing natural loop (at most three), so
-// a component prefers converting once outside a loop to converting every
-// iteration.
-static uint32_t loom_metal_matrix_execution_weight(
-    loom_low_lower_context_t* context, const loom_op_t* op) {
-  const loom_value_fact_cfg_region_t* cfg = loom_low_lower_context_cfg(context);
-  if (cfg == NULL || op->parent_block->parent_region != cfg->graph.region) {
-    return 1;
-  }
-  const uint16_t loop = loom_cfg_loop_nest_innermost(
-      &cfg->loops, op->parent_block->region_index);
-  if (loop == LOOM_CFG_LOOP_NEST_NONE) {
-    return 1;
-  }
-  const uint16_t depth = cfg->loops.loops[loop].depth;
-  return 1u << (4u * (depth < 3 ? depth : 3));
-}
-
 // Records WAVE32 and NATIVE_8X8 for |value_id| with the given conversion
 // costs, each scaled by the execution weight of |op|.
 static void loom_metal_matrix_record_realizations(
     loom_low_lower_context_t* context, const loom_op_t* op,
     loom_value_id_t value_id, uint32_t wave32_cost, uint32_t native_cost,
     loom_low_lower_representation_recorder_t* recorder) {
-  const uint32_t weight = loom_metal_matrix_execution_weight(context, op);
+  const uint32_t weight =
+      loom_low_lower_matrix_fragment_execution_weight(context, op);
   const loom_low_representation_candidate_t candidates[] = {
       {.representation = LOOM_METAL_MATRIX_REPRESENTATION_WAVE32,
        .cost = {.runtime = wave32_cost * weight, .code_size = wave32_cost}},
@@ -116,15 +99,6 @@ static iree_status_t loom_metal_matrix_representation_memory_realizations(
   return iree_ok_status();
 }
 
-static bool loom_metal_matrix_is_f32x8(const loom_module_t* module,
-                                       loom_value_id_t value_id) {
-  const loom_type_t type = loom_module_value_type(module, value_id);
-  uint64_t count = 0;
-  return loom_type_is_vector(type) &&
-         loom_type_element_type(type) == LOOM_SCALAR_TYPE_F32 &&
-         loom_type_static_element_count(type, &count) && count == 8;
-}
-
 // Returns whether |value_id| has an element type the native accumulator
 // conversions carry: f32, or f16.
 static bool loom_metal_matrix_is_accumulator_carrier(
@@ -152,8 +126,8 @@ static bool loom_metal_matrix_is_payload(loom_low_lower_context_t* context,
 static bool loom_metal_matrix_fragment_has_convertible_payload(
     loom_low_lower_context_t* context, const loom_op_t* fragment_op) {
   const loom_module_t* module = loom_low_lower_context_module(context);
-  if (!loom_metal_matrix_is_f32x8(module,
-                                  loom_vector_fragment_result(fragment_op))) {
+  if (!loom_metal_matrix_is_wave32_accumulator(
+          module, loom_vector_fragment_result(fragment_op))) {
     return false;
   }
   const loom_value_t* data =
@@ -247,7 +221,7 @@ static const loom_op_t* loom_metal_matrix_convertible_splat(
   const loom_module_t* module = loom_low_lower_context_module(context);
   const loom_value_t* value = loom_module_value(module, value_id);
   if (loom_value_is_block_arg(value) || value->use_count == 0 ||
-      !loom_metal_matrix_is_f32x8(module, value_id)) {
+      !loom_metal_matrix_is_wave32_accumulator(module, value_id)) {
     return NULL;
   }
   const loom_op_t* definition = loom_value_def_op(value);
@@ -261,10 +235,11 @@ static const loom_op_t* loom_metal_matrix_convertible_splat(
   for (uint32_t i = 0; i < value->use_count; ++i) {
     const loom_op_t* user = loom_use_user_op(uses[i]);
     loom_vector_fragment_fact_t fragment;
-    if ((loom_op_kind_t)user->kind < (loom_op_kind_t)LOOM_OP_VECTOR_ADDF ||
-        (loom_op_kind_t)user->kind > (loom_op_kind_t)LOOM_OP_VECTOR_FMAF ||
+    if (!loom_low_lower_matrix_fragment_is_lanewise_float(
+            (loom_op_kind_t)user->kind) ||
         user->result_count != 1 ||
-        !loom_metal_matrix_is_f32x8(module, loom_op_const_results(user)[0]) ||
+        !loom_metal_matrix_is_wave32_accumulator(
+            module, loom_op_const_results(user)[0]) ||
         !loom_low_lower_matrix_fragment_accumulator_fact(
             context, loom_op_const_results(user)[0], &fragment)) {
       return NULL;

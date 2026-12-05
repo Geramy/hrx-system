@@ -245,8 +245,8 @@ static bool loom_metal_matrix_is_wave32_source(
                                              16);
 }
 
-static bool loom_metal_matrix_is_wave32_accumulator(const loom_module_t* module,
-                                                    loom_value_id_t value_id) {
+bool loom_metal_matrix_is_wave32_accumulator(const loom_module_t* module,
+                                             loom_value_id_t value_id) {
   const loom_type_t type = loom_module_value_type(module, value_id);
   uint64_t count = 0;
   return loom_type_is_vector(type) &&

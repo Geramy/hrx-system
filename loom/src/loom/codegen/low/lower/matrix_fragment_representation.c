@@ -72,6 +72,33 @@ bool loom_low_lower_matrix_fragment_executes_uniformly(
              cfg->control, block->region_index));
 }
 
+uint32_t loom_low_lower_matrix_fragment_execution_weight(
+    loom_low_lower_context_t* context, const loom_op_t* op) {
+  const loom_value_fact_cfg_region_t* cfg = loom_low_lower_context_cfg(context);
+  if (cfg == NULL || op->parent_block->parent_region != cfg->graph.region) {
+    return 1;
+  }
+  const uint16_t loop = loom_cfg_loop_nest_innermost(
+      &cfg->loops, op->parent_block->region_index);
+  if (loop == LOOM_CFG_LOOP_NEST_NONE) {
+    return 1;
+  }
+  const uint16_t depth = cfg->loops.loops[loop].depth;
+  return 1u << (4u * (depth < 3 ? depth : 3));
+}
+
+bool loom_low_lower_matrix_fragment_is_lanewise_float(loom_op_kind_t kind) {
+  static_assert((loom_op_kind_t)LOOM_OP_VECTOR_ADDF <
+                    (loom_op_kind_t)LOOM_OP_VECTOR_SUBF &&
+                    (loom_op_kind_t)LOOM_OP_VECTOR_SUBF <
+                        (loom_op_kind_t)LOOM_OP_VECTOR_MULF &&
+                    (loom_op_kind_t)LOOM_OP_VECTOR_MULF <
+                        (loom_op_kind_t)LOOM_OP_VECTOR_FMAF,
+                "lanewise float vector operations must stay contiguous");
+  return kind >= (loom_op_kind_t)LOOM_OP_VECTOR_ADDF &&
+         kind <= (loom_op_kind_t)LOOM_OP_VECTOR_FMAF;
+}
+
 bool loom_low_lower_matrix_fragment_has_aware_producer(
     loom_low_lower_context_t* context, loom_value_id_t value_id) {
   const loom_value_t* value =
@@ -91,18 +118,10 @@ bool loom_low_lower_matrix_fragment_has_aware_producer(
   if (definition->region_count != 0) {
     return true;
   }
-  static_assert((loom_op_kind_t)LOOM_OP_VECTOR_ADDF <
-                    (loom_op_kind_t)LOOM_OP_VECTOR_SUBF &&
-                    (loom_op_kind_t)LOOM_OP_VECTOR_SUBF <
-                        (loom_op_kind_t)LOOM_OP_VECTOR_MULF &&
-                    (loom_op_kind_t)LOOM_OP_VECTOR_MULF <
-                        (loom_op_kind_t)LOOM_OP_VECTOR_FMAF,
-                "lanewise float vector operations must stay contiguous");
   const loom_op_kind_t kind = (loom_op_kind_t)definition->kind;
   return kind == LOOM_OP_VECTOR_MMA || kind == LOOM_OP_VECTOR_FRAGMENT ||
          kind == LOOM_OP_VECTOR_SELECT || kind == LOOM_OP_SCF_SELECT ||
-         (kind >= (loom_op_kind_t)LOOM_OP_VECTOR_ADDF &&
-          kind <= (loom_op_kind_t)LOOM_OP_VECTOR_FMAF);
+         loom_low_lower_matrix_fragment_is_lanewise_float(kind);
 }
 
 // Returns whether the target observes fact-free payloads and |value_id| is a

@@ -32,6 +32,10 @@ iree_status_t loom_metal_descriptor_matrix_query(
     const loom_op_t* source_op, const loom_contract_request_t* contract_request,
     loom_target_contract_query_result_t* out_result);
 
+// True when |value_id| has the wave32 accumulator payload type vector<8xf32>.
+bool loom_metal_matrix_is_wave32_accumulator(const loom_module_t* module,
+                                             loom_value_id_t value_id);
+
 // True when |op| is a 16x16x16 f16 x f16 + f32 vector.mma in the wave32
 // fragment layout (lane L holds lhs row L%16 and rhs column L%16 over K, and
 // result element e at row 2*e + L/16, column L%16). Lowering realizes these

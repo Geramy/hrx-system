@@ -119,6 +119,16 @@ bool loom_low_lower_matrix_fragment_is_coordinate_invariant(
 bool loom_low_lower_matrix_fragment_executes_uniformly(
     loom_low_lower_context_t* context, const loom_op_t* op);
 
+// Returns the factor scaling a per-execution cost of |op|: 16 per enclosing
+// natural loop, at most three, so a component prefers converting once outside
+// a loop to converting every iteration.
+uint32_t loom_low_lower_matrix_fragment_execution_weight(
+    loom_low_lower_context_t* context, const loom_op_t* op);
+
+// Returns whether |kind| is a lanewise float vector operation, vector.addf
+// through vector.fmaf, whose result shares its operands' layout.
+bool loom_low_lower_matrix_fragment_is_lanewise_float(loom_op_kind_t kind);
+
 // Returns whether |value_id| is produced where lowering honors its planned
 // realization: a control-flow carrier other than a function argument, a
 // region result, a vector.mma or vector.fragment, a select, or a lanewise
