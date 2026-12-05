@@ -18,9 +18,6 @@
 #ifndef LOOM_RUN_HAVE_METAL_METALLIB
 #define LOOM_RUN_HAVE_METAL_METALLIB 0
 #endif  // LOOM_RUN_HAVE_METAL_METALLIB
-#ifndef LOOM_RUN_HAVE_METAL
-#define LOOM_RUN_HAVE_METAL 0
-#endif  // LOOM_RUN_HAVE_METAL
 #ifndef LOOM_RUN_HAVE_SPIRV
 #define LOOM_RUN_HAVE_SPIRV 0
 #endif  // LOOM_RUN_HAVE_SPIRV
@@ -28,9 +25,8 @@
 #define LOOM_RUN_HAVE_TASK 0
 #endif  // LOOM_RUN_HAVE_TASK
 
-#define LOOM_RUN_HAVE_ANY_PROVIDER                     \
-  (LOOM_RUN_HAVE_AMDGPU || LOOM_RUN_HAVE_METAL || \
-   LOOM_RUN_HAVE_METAL_METALLIB || \
+#define LOOM_RUN_HAVE_ANY_PROVIDER                         \
+  (LOOM_RUN_HAVE_AMDGPU || LOOM_RUN_HAVE_METAL_METALLIB || \
    LOOM_RUN_HAVE_SPIRV || LOOM_RUN_HAVE_TASK)
 
 #if LOOM_RUN_HAVE_AMDGPU
@@ -39,9 +35,6 @@
 #if LOOM_RUN_HAVE_METAL_METALLIB
 #include "loomc/target/metal/iree_hal.h"
 #endif  // LOOM_RUN_HAVE_METAL_METALLIB
-#if LOOM_RUN_HAVE_METAL
-#include "loomc/target/spirv/metal_iree_hal.h"
-#endif  // LOOM_RUN_HAVE_METAL
 #if LOOM_RUN_HAVE_SPIRV
 #include "loomc/target/spirv/iree_hal.h"
 #endif  // LOOM_RUN_HAVE_SPIRV
@@ -50,7 +43,7 @@
 #endif  // LOOM_RUN_HAVE_TASK
 
 #if LOOM_RUN_HAVE_ANY_PROVIDER
-static const loomc_iree_hal_target_provider_t* kLoomRunTargetProviders[5];
+static const loomc_iree_hal_target_provider_t* kLoomRunTargetProviders[4];
 #endif  // LOOM_RUN_HAVE_ANY_PROVIDER
 
 int main(int argc, char** argv) {
@@ -59,10 +52,6 @@ int main(int argc, char** argv) {
   kLoomRunTargetProviders[target_provider_count++] =
       loomc_amdgpu_iree_hal_target_provider();
 #endif  // LOOM_RUN_HAVE_AMDGPU
-#if LOOM_RUN_HAVE_METAL
-  kLoomRunTargetProviders[target_provider_count++] =
-      loomc_metal_iree_hal_target_provider();
-#endif  // LOOM_RUN_HAVE_METAL
 #if LOOM_RUN_HAVE_METAL_METALLIB
   kLoomRunTargetProviders[target_provider_count++] =
       loomc_metal_metallib_iree_hal_target_provider();

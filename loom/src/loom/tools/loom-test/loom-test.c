@@ -21,9 +21,6 @@
 #ifndef LOOM_TEST_HAVE_METAL_METALLIB
 #define LOOM_TEST_HAVE_METAL_METALLIB 0
 #endif  // LOOM_TEST_HAVE_METAL_METALLIB
-#ifndef LOOM_TEST_HAVE_METAL
-#define LOOM_TEST_HAVE_METAL 0
-#endif  // LOOM_TEST_HAVE_METAL
 #ifndef LOOM_TEST_HAVE_SPIRV
 #define LOOM_TEST_HAVE_SPIRV 0
 #endif  // LOOM_TEST_HAVE_SPIRV
@@ -41,10 +38,9 @@
 #define LOOM_TEST_HAVE_TASK 0
 #endif  // LOOM_TEST_HAVE_TASK
 
-#define LOOM_TEST_HAVE_ANY_DEVICE_PROVIDER                                 \
-  (LOOM_TEST_HAVE_AMDGPU || LOOM_TEST_HAVE_METAL || LOOM_TEST_HAVE_SPIRV || \
-   LOOM_TEST_HAVE_METAL_METALLIB || \
-   LOOM_TEST_HAVE_XDNA || LOOM_TEST_HAVE_TASK)
+#define LOOM_TEST_HAVE_ANY_DEVICE_PROVIDER                   \
+  (LOOM_TEST_HAVE_AMDGPU || LOOM_TEST_HAVE_METAL_METALLIB || \
+   LOOM_TEST_HAVE_SPIRV || LOOM_TEST_HAVE_XDNA || LOOM_TEST_HAVE_TASK)
 
 #if LOOM_TEST_HAVE_AMDGPU
 #include "loom/tooling/target/amdgpu/testbench_requirements.h"
@@ -53,9 +49,6 @@
 #if LOOM_TEST_HAVE_METAL_METALLIB
 #include "loomc/target/metal/iree_hal.h"
 #endif  // LOOM_TEST_HAVE_METAL_METALLIB
-#if LOOM_TEST_HAVE_METAL
-#include "loomc/target/spirv/metal_iree_hal.h"
-#endif  // LOOM_TEST_HAVE_METAL
 #if LOOM_TEST_HAVE_SPIRV
 #include "loom/tooling/target/spirv/testbench_requirements.h"
 #include "loomc/target/spirv/iree_hal.h"
@@ -156,12 +149,6 @@ int main(int argc, char** argv) {
           .provider = loomc_amdgpu_iree_hal_target_provider(),
       },
 #endif  // LOOM_TEST_HAVE_AMDGPU
-#if LOOM_TEST_HAVE_METAL
-      {
-          .driver_name = IREE_SV("metal"),
-          .provider = loomc_metal_iree_hal_target_provider(),
-      },
-#endif  // LOOM_TEST_HAVE_METAL
 #if LOOM_TEST_HAVE_METAL_METALLIB
       {
           .driver_name = IREE_SV("metal"),
