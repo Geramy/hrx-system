@@ -1,0 +1,44 @@
+// RUN: with-checks emit source-low output=low
+
+// A loop-carried accumulator bank wider than any AIR carrier is read back one
+// row per iteration of a rolled loop. The bank travels as one packet per row,
+// and the runtime row extract flattens into a slice that selects among those
+// rows instead of rebuilding a 32-lane carrier.
+metal.target<apple9> @target
+
+func.def target(@target) @bank_rows(%input: buffer, %output: buffer, %count: index, %scale: f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %base = index.constant 0 : offset
+  %rows = buffer.view %input[%base] : buffer -> view<64x4xf32>
+  %results = buffer.view %output[%base] : buffer -> view<8x4xf32>
+  %zero = vector.splatf 0.0 : vector<8x4xf32>
+  %scales = vector.splat %scale : vector<4xf32>
+  %bounded = index.assume %count [range(%count, 1, 64)] : index
+  %bank = scf.for %i = [%c0 to %bounded step %c1](%accumulators = %zero : vector<8x4xf32>) -> (vector<8x4xf32>) {
+    %row = vector.load %rows[%i, %c0] : view<64x4xf32> -> vector<4xf32>
+    %next = scf.for %r = [%c0 to %c8 step %c1](%partial = %accumulators : vector<8x4xf32>) -> (vector<8x4xf32>) unroll {
+      %accumulator = vector.extract %partial[%r] : vector<8x4xf32> -> vector<4xf32>
+      %sum = vector.fmaf %row, %scales, %accumulator : vector<4xf32>
+      %updated = vector.insert %sum into %partial[%r] : vector<4xf32>, vector<8x4xf32>
+      scf.yield %updated : vector<8x4xf32>
+    }
+    scf.yield %next : vector<8x4xf32>
+  }
+  scf.for %r = [%c0 to %c8 step %c1] {
+    %selected = vector.extract %bank[%r] : vector<8x4xf32> -> vector<4xf32>
+    vector.store %selected, %results[%r, %c0] : vector<4xf32>, view<8x4xf32>
+  }
+  func.return
+}
+
+// ----
+CHECK: ^_bb1(%i: reg<metal.value : index>, %accumulators_slot_0: reg<metal.value : vector<4xf32>>, *, %accumulators_slot_7: reg<metal.value : vector<4xf32>>):
+CHECK: %sum_7 = fma %row, %scales, %accumulators_slot_7 : reg<metal.value : vector<4xf32>>
+CHECK: ^_bb4(%r: reg<metal.value : index>):
+CHECK: %* = select *
+CHECK-NOT: *vector<32xf32>*
+CHECK: %selected = insertelement *, *, 3 : reg<metal.value : vector<4xf32>>
+CHECK: store.device *, %selected {alignment = 4}

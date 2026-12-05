@@ -1,0 +1,79 @@
+// A loop-carried accumulator bank wider than any AIR carrier is read back one
+// row per iteration of a rolled loop. The bank travels as one packet per row
+// and the runtime row extract selects among those rows. Each work-item
+// accumulates eight rows of four lanes over sixteen steps, where row r at step
+// k reads input row k + r, then stores row r of its bank at output row r.
+kernel.def @bank_rows() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 31)] : index
+  %rows = buffer.view %input[%origin] : buffer -> view<32x24x4xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<32x8x4xf32>
+  %scale = scalar.constant 1.5 : f32
+  %scales = vector.splat %scale : vector<4xf32>
+  %zero = vector.splatf 0.0 : vector<8x4xf32>
+  %bank = scf.for %k = [%c0 to %c16 step %c1](%accumulators = %zero : vector<8x4xf32>) -> (vector<8x4xf32>) {
+    %next = scf.for %r = [%c0 to %c8 step %c1](%partial = %accumulators : vector<8x4xf32>) -> (vector<8x4xf32>) unroll {
+      %source_row = index.add %k, %r : index
+      %row = vector.load %rows[%item, %source_row, %c0] : view<32x24x4xf32> -> vector<4xf32>
+      %accumulator = vector.extract %partial[%r] : vector<8x4xf32> -> vector<4xf32>
+      %sum = vector.fmaf %row, %scales, %accumulator : vector<4xf32>
+      %updated = vector.insert %sum into %partial[%r] : vector<4xf32>, vector<8x4xf32>
+      scf.yield %updated : vector<8x4xf32>
+    }
+    scf.yield %next : vector<8x4xf32>
+  }
+  scf.for %r = [%c0 to %c8 step %c1] {
+    %selected = vector.extract %bank[%r] : vector<8x4xf32> -> vector<4xf32>
+    vector.store %selected, %results[%item, %r, %c0] : vector<4xf32>, view<32x8x4xf32>
+  }
+  kernel.return
+}
+
+func.def @bank_rows_oracle(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %rows = buffer.view %input[%origin] : buffer -> view<32x24x4xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<32x8x4xf32>
+  %scale = scalar.constant 1.5 : f32
+  %zero = scalar.constant 0.0 : f32
+  scf.for %item = [%c0 to %c32 step %c1] {
+    scf.for %r = [%c0 to %c8 step %c1] {
+      scf.for %lane = [%c0 to %c4 step %c1] {
+        %sum = scf.for %k = [%c0 to %c16 step %c1](%accumulator = %zero : f32) -> (f32) {
+          %source_row = index.add %k, %r : index
+          %value = view.load %rows[%item, %source_row, %lane] : view<32x24x4xf32> -> f32
+          %next = scalar.fmaf %value, %scale, %accumulator : f32
+          scf.yield %next : f32
+        }
+        view.store %sum, %results[%item, %r, %lane] : f32, view<32x8x4xf32>
+      }
+    }
+  }
+  func.return
+}
+
+check.scenario @bank_rows_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-4.0 to 4.0) : tensor<3072xf32>
+    %output = check.generate.fill value(0.0) : tensor<1024xf32>
+    check.compare<@bank_rows, @bank_rows_oracle>(%input, %output) : (tensor<3072xf32>, tensor<1024xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<1024xf32>
+    }
+  }
+  check.return
+}

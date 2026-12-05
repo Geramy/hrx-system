@@ -288,6 +288,34 @@ static iree_status_t loom_metal_legalize_vector_structure(
   return iree_ok_status();
 }
 
+// A tail extract selects a row of a multidimensional aggregate. Like AMDGPU,
+// it flattens through the shared static shape rewrite into a rank-one slice,
+// which the slice rule packetizes even at a runtime row. Lane extracts keep
+// their direct AIR form: routing them through the shape rewrite as well does
+// not reach a legalization fixed point.
+static iree_status_t loom_metal_legalize_vector_tail_extract(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  (void)entry;
+  *out_result = (loom_target_legalizer_result_t){
+      .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
+  };
+  if (!loom_type_is_vector(loom_module_value_type(
+          context->module, loom_vector_extract_result(op)))) {
+    return iree_ok_status();
+  }
+  bool rewritten = false;
+  IREE_RETURN_IF_ERROR(
+      loom_vector_static_shape_rewrite_op(context, op, &rewritten));
+  if (rewritten) {
+    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
+  } else if (context->mode != LOOM_TARGET_LEGALIZATION_MODE_FINAL) {
+    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_DEFER;
+  }
+  return iree_ok_status();
+}
+
 // AIR memory access covers 2, 3, 4, 8 and 16 lanes. Other dense loads and
 // stores split into the packet policy's native widths; the shared scalar
 // fallback handles any access that admits no exact split.
@@ -359,6 +387,10 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_SLICE,
         .legalize = loom_metal_legalize_vector_structure,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_EXTRACT,
+        .legalize = loom_metal_legalize_vector_tail_extract,
     },
     {
         .root_kind = LOOM_OP_VECTOR_CONCAT,
