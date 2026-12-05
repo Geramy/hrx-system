@@ -302,6 +302,11 @@ static iree_status_t loom_metal_map_value(void* user_data,
 // than a type mismatch against the narrower contract rows. Supported widths,
 // and unsigned min/max reductions in any memory space, fall through to the
 // generated contract.
+//
+// Apple GPUs have no threadgroup floating-point atomic arithmetic, so those
+// updates are rejected here as well: once the contract rows reject them, the
+// generic view legalizer would otherwise decompose them into a
+// compare-exchange loop. Exchange only moves bits and stays in the contract.
 static iree_string_view_t loom_metal_atomic_operation_name(
     const loom_op_t* op) {
   switch (op->kind) {
@@ -318,6 +323,59 @@ static iree_string_view_t loom_metal_atomic_operation_name(
     default:
       return iree_string_view_empty();
   }
+}
+
+// Returns the threadgroup floating update named by |kind|, or an empty string
+// for kinds Metal provides in threadgroup memory.
+static iree_string_view_t loom_metal_threadgroup_float_atomic_name(
+    loom_atomic_kind_t kind) {
+  switch (kind) {
+    case LOOM_ATOMIC_KIND_ADDF:
+      return IREE_SV("threadgroup floating-point addition");
+    case LOOM_ATOMIC_KIND_MINIMUMF:
+    case LOOM_ATOMIC_KIND_MINNUMF:
+      return IREE_SV("threadgroup floating-point minimum");
+    case LOOM_ATOMIC_KIND_MAXIMUMF:
+    case LOOM_ATOMIC_KIND_MAXNUMF:
+      return IREE_SV("threadgroup floating-point maximum");
+    default:
+      return iree_string_view_empty();
+  }
+}
+
+static iree_status_t loom_metal_reject_atomic(
+    const loom_target_contract_query_environment_t* environment,
+    const loom_op_t* source_op, uint32_t bit_count,
+    iree_string_view_t operation, iree_string_view_t available,
+    loom_target_contract_query_result_t* out_result) {
+  loom_target_contract_rejection_t* rejection = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate(
+      environment->arena, sizeof(*rejection), (void**)&rejection));
+  loom_diagnostic_param_t* params = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+      environment->arena, 8, sizeof(*params), (void**)&params));
+  const loom_target_bundle_t* bundle =
+      loom_target_contract_query_environment_bundle(environment);
+  params[0] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
+      bundle->name, IREE_SV("<empty>")));
+  params[1] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
+      bundle->export_plan->name, IREE_SV("<empty>")));
+  params[2] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
+      bundle->config->name, IREE_SV("<empty>")));
+  params[3] = loom_param_string(loom_low_diagnostic_symbol_name(
+      environment->module, loom_func_like_callee(environment->function)));
+  params[4] = loom_param_string(loom_op_name(environment->module, source_op));
+  params[5] = loom_param_u32(bit_count);
+  params[6] = loom_param_string(operation);
+  params[7] = loom_param_string(available);
+  *rejection = (loom_target_contract_rejection_t){
+      .error_ref = LOOM_ERR_TARGET_098_REF,
+      .params = params,
+      .param_count = 8,
+  };
+  out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_TERMINAL_REJECTION;
+  out_result->rejection = rejection;
+  return iree_ok_status();
 }
 
 static iree_status_t loom_metal_query_atomic_contract(
@@ -339,49 +397,51 @@ static iree_status_t loom_metal_query_atomic_contract(
     }
   }
   const loom_value_id_t* operands = loom_op_const_operands(source_op);
+  loom_value_id_t view = 0;
   uint32_t bit_count = 0;
   for (uint16_t i = 0; i < source_op->operand_count; ++i) {
     const loom_type_t type =
         loom_module_value_type(environment->module, operands[i]);
     if (loom_type_is_view(type)) {
+      view = operands[i];
       bit_count = loom_scalar_type_bitwidth(loom_type_element_type(type));
       break;
     }
   }
-  if (bit_count != 64) {
-    return iree_ok_status();
+  if (bit_count == 64) {
+    return loom_metal_reject_atomic(
+        environment, source_op, bit_count, operation,
+        IREE_SV("Metal provides only device-memory unsigned min/max "
+                "reductions on 64-bit elements"),
+        out_result);
   }
 
-  loom_target_contract_rejection_t* rejection = NULL;
-  IREE_RETURN_IF_ERROR(iree_arena_allocate(
-      environment->arena, sizeof(*rejection), (void**)&rejection));
-  loom_diagnostic_param_t* params = NULL;
-  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-      environment->arena, 8, sizeof(*params), (void**)&params));
-  const loom_target_bundle_t* bundle =
-      loom_target_contract_query_environment_bundle(environment);
-  params[0] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
-      bundle->name, IREE_SV("<empty>")));
-  params[1] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
-      bundle->export_plan->name, IREE_SV("<empty>")));
-  params[2] = loom_param_string(loom_low_diagnostic_string_or_placeholder(
-      bundle->config->name, IREE_SV("<empty>")));
-  params[3] = loom_param_string(loom_low_diagnostic_symbol_name(
-      environment->module, loom_func_like_callee(environment->function)));
-  params[4] = loom_param_string(loom_op_name(environment->module, source_op));
-  params[5] = loom_param_u32(bit_count);
-  params[6] = loom_param_string(operation);
-  params[7] = loom_param_string(
-      IREE_SV("Metal provides only device-memory unsigned min/max reductions "
-              "on 64-bit elements"));
-  *rejection = (loom_target_contract_rejection_t){
-      .error_ref = LOOM_ERR_TARGET_098_REF,
-      .params = params,
-      .param_count = 8,
-  };
-  out_result->outcome = LOOM_TARGET_CONTRACT_QUERY_TERMINAL_REJECTION;
-  out_result->rejection = rejection;
-  return iree_ok_status();
+  iree_string_view_t float_update = iree_string_view_empty();
+  if (loom_view_atomic_reduce_isa(source_op)) {
+    float_update = loom_metal_threadgroup_float_atomic_name(
+        loom_view_atomic_reduce_kind(source_op));
+  } else if (loom_view_atomic_rmw_isa(source_op)) {
+    float_update = loom_metal_threadgroup_float_atomic_name(
+        loom_view_atomic_rmw_kind(source_op));
+  }
+  if (iree_string_view_is_empty(float_update) ||
+      environment->fact_table == NULL) {
+    return iree_ok_status();
+  }
+  loom_value_fact_view_reference_t reference = {0};
+  if (!loom_value_facts_query_view_reference(
+          &environment->fact_table->context,
+          loom_value_fact_table_lookup(environment->fact_table, view),
+          &reference) ||
+      reference.memory_space != LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP) {
+    return iree_ok_status();
+  }
+  return loom_metal_reject_atomic(
+      environment, source_op, bit_count, float_update,
+      IREE_SV("Apple GPUs have no threadgroup floating-point atomic "
+              "arithmetic and atomics are not emulated; reduce through "
+              "subgroup or workgroup collectives, or update device memory"),
+      out_result);
 }
 
 static const loom_low_lower_policy_t kMetalLowLowerPolicy = {

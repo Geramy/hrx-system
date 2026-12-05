@@ -2277,45 +2277,25 @@ static iree_status_t loom_metal_air_word_loop_attempt(
                                       loop->loop);
 }
 
-// Read-modify-write of a threadgroup f32 through its integer carrier, since
-// Metal provides no threadgroup floating atomics. Returns the old value.
-static iree_status_t loom_metal_air_emit_float_carrier_rmw(
+// Exchange of a threadgroup f32 through its i32 carrier: AIR for macOS 26 has
+// no threadgroup floating atomics, and exchange only moves bits. The contract
+// admits no other threadgroup floating atomic. Returns the old value.
+static iree_status_t loom_metal_air_emit_threadgroup_float_exchange(
     loom_metal_air_kernel_state_t* state, loom_metal_air_packet_t* packet,
-    const loom_metal_air_atomic_order_t* order, bool is_exchange,
+    const loom_metal_air_atomic_order_t* order,
     loom_metal_air_value_t* out_old) {
   const loom_metal_air_value_t value = packet->operands[1];
   const loom_metal_air_type_t type =
       loom_metal_air_value_type(state->air, value);
-  loom_metal_air_value_t word_pointer = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t args[2] = {LOOM_METAL_AIR_NONE, LOOM_METAL_AIR_NONE};
   IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(
-      state, packet->operands[0], state->i32_type, &word_pointer));
+      state, packet->operands[0], state->i32_type, &args[0]));
+  IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(state, packet->block, value,
+                                              state->i32_type, &args[1]));
   loom_metal_air_value_t old_word = LOOM_METAL_AIR_NONE;
-  if (is_exchange) {
-    loom_metal_air_value_t bits = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_bits_as(state, packet->block, value,
-                                                state->i32_type, &bits));
-    const loom_metal_air_value_t args[2] = {word_pointer, bits};
-    IREE_RETURN_IF_ERROR(loom_metal_air_atomic_call(
-        state, packet->block, order, "xchg", state->i32_type, state->i32_type,
-        args, 2, &old_word));
-  } else {
-    loom_metal_air_word_loop_t loop;
-    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_begin(
-        state, packet->block, order, word_pointer, &loop));
-    loom_metal_air_value_t current = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_bits_as(state, loop.loop, loop.current, type, &current));
-    loom_metal_air_value_t sum = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_binop(state->air, loop.loop,
-                                                    LOOM_METAL_AIR_BINOP_FADD,
-                                                    0, current, value, &sum));
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_bits_as(state, loop.loop, sum, state->i32_type, &sum));
-    IREE_RETURN_IF_ERROR(loom_metal_air_word_loop_attempt(
-        state, loop.loop, order, word_pointer, &loop, sum));
-    packet->block = loop.done;
-    old_word = loop.current;
-  }
+  IREE_RETURN_IF_ERROR(loom_metal_air_atomic_call(
+      state, packet->block, order, "xchg", state->i32_type, state->i32_type,
+      args, 2, &old_word));
   return loom_metal_air_bits_as(state, packet->block, old_word, type, out_old);
 }
 
@@ -2334,8 +2314,9 @@ static iree_status_t loom_metal_air_emit_atomic(
       loom_metal_air_atomic_fence_before(state, packet->block, &order));
   loom_metal_air_value_t result = LOOM_METAL_AIR_NONE;
   if (is_float && order.is_threadgroup) {
-    IREE_RETURN_IF_ERROR(loom_metal_air_emit_float_carrier_rmw(
-        state, packet, &order, strcmp(operation, "xchg") == 0, &result));
+    IREE_ASSERT(strcmp(operation, "xchg") == 0);
+    IREE_RETURN_IF_ERROR(loom_metal_air_emit_threadgroup_float_exchange(
+        state, packet, &order, &result));
   } else {
     loom_metal_air_value_t args[2] = {LOOM_METAL_AIR_NONE, value};
     IREE_RETURN_IF_ERROR(loom_metal_air_typed_pointer(

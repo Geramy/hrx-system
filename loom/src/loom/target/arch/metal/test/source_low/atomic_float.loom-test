@@ -1,0 +1,146 @@
+// Apple GPUs have native f32 atomic addition only in device memory. In
+// threadgroup memory f32 exchange is one integer-carrier exchange, and
+// floating arithmetic is rejected rather than decomposed into a
+// compare-exchange loop.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @exchange_and_device_add() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %cells = buffer.view %scratch[%origin] : buffer -> view<2xf32>
+  %global = buffer.assume.memory_space<global> %output : buffer
+  %sums = buffer.view %global[%origin] : buffer -> view<2xf32>
+  %one = scalar.constant 1.0 : f32
+  %old = view.atomic.rmw<xchgf> %one, %cells[1] {ordering = relaxed, scope = workgroup} : f32, view<2xf32> -> f32
+  view.atomic.reduce<addf> %old, %sums[0] {ordering = relaxed, scope = device} : f32, view<2xf32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer) -> ()}) workgroup_size(64, 1, 1) workgroup_count(1, 1, 1) @exchange_and_device_add() asm {
+  %global = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %12 = storage {byte_alignment = 4, byte_length = 8} : low.storage<workgroup>
+  %scratch = storage_address %12 : low.storage<workgroup> -> reg<metal.ptr.threadgroup>
+  %one = const 1065353216 : reg<metal.value : f32>
+  %15 = const 4 : reg<metal.value : offset>
+  %16 = ptr.offset.threadgroup %scratch, %15
+  %old = atomic.xchg.threadgroup %16, %one, 0, 1 : reg<metal.value : f32>
+  %18 = const 0 : reg<metal.value : offset>
+  %19 = ptr.offset.device %global, %18
+  %20 = atomic.add.device %19, %old, 0, 2 : reg<metal.value : f32>
+  return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @rejects_threadgroup_add_reduction() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %cells = buffer.view %scratch[%origin] : buffer -> view<2xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<1xf32>
+  %one = scalar.constant 1.0 : f32
+  // ERROR@+1: TARGET/098 {operation="threadgroup floating-point addition"}
+  view.atomic.reduce<addf> %one, %cells[0] {ordering = relaxed, scope = workgroup} : f32, view<2xf32>
+  kernel.return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @rejects_threadgroup_add_rmw() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %cells = buffer.view %scratch[%origin] : buffer -> view<2xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<1xf32>
+  %one = scalar.constant 1.0 : f32
+  // ERROR@+1: TARGET/098 {operation="threadgroup floating-point addition"}
+  %old = view.atomic.rmw<addf> %one, %cells[1] {ordering = relaxed, scope = workgroup} : f32, view<2xf32> -> f32
+  view.store %old, %results[0] : f32, view<1xf32>
+  kernel.return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @rejects_threadgroup_noftz_add() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %cells = buffer.view %scratch[%origin] : buffer -> view<2xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<1xf32>
+  %one = scalar.constant 1.0 : f32
+  // ERROR@+1: TARGET/098 {operation="threadgroup floating-point addition"}
+  view.atomic.reduce<addf, noftz> %one, %cells[0] {ordering = relaxed, scope = workgroup} : f32, view<2xf32>
+  kernel.return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @rejects_threadgroup_minimum() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %cells = buffer.view %scratch[%origin] : buffer -> view<2xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<1xf32>
+  %one = scalar.constant 1.0 : f32
+  // ERROR@+1: TARGET/098 {operation="threadgroup floating-point minimum"}
+  view.atomic.reduce<minnumf> %one, %cells[0] {ordering = relaxed, scope = workgroup} : f32, view<2xf32>
+  kernel.return
+}
+
+// ====
+// RUN: pass source-to-low
+
+metal.target<apple9> @target
+
+kernel.def target(@target) @rejects_threadgroup_maximum() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 8 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %cells = buffer.view %scratch[%origin] : buffer -> view<2xf32>
+  %results = buffer.view %output[%origin] : buffer -> view<1xf32>
+  %one = scalar.constant 1.0 : f32
+  // ERROR@+1: TARGET/098 {operation="threadgroup floating-point maximum"}
+  %old = view.atomic.rmw<maximumf> %one, %cells[1] {ordering = relaxed, scope = workgroup} : f32, view<2xf32> -> f32
+  view.store %old, %results[0] : f32, view<1xf32>
+  kernel.return
+}

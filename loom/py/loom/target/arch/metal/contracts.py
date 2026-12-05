@@ -2442,8 +2442,8 @@ def _barrier_rules() -> tuple[DescriptorRule, ...]:
 # AIR atomics are relaxed. Every source ordering forwards to the relaxed
 # descriptor with its ordering and scope; the emitter brackets acquire,
 # release and sequentially consistent forms with air.atomic.fence.
-# Threadgroup floating updates and every compare-exchange use an integer
-# carrier word, and 8- and 16-bit forms update their containing word.
+# Every compare-exchange uses an integer carrier word, and 8- and 16-bit forms
+# update their containing word.
 _ATOMIC_KINDS = (
     ("addi", "add", ("i32",)),
     ("addf", "add", ("f32",)),
@@ -2458,6 +2458,10 @@ _ATOMIC_KINDS = (
     ("xchgi", "xchg", ("i32",)),
     ("xchgf", "xchg", ("f32",)),
 )
+
+# AIR for macOS 26 has no threadgroup floating atomics. Exchange moves the f32
+# bits through air.atomic.local.xchg.i32; floating addition is not provided.
+_THREADGROUP_UNSUPPORTED_ATOMIC_KINDS = frozenset({"addf"})
 
 # The only 64-bit AIR atomics are device-memory air.atomic.global.{min,max}.u.i64,
 # which return void (MSL atomic_ulong offers only atomic_min/max_explicit).
@@ -2639,6 +2643,8 @@ def _atomic_rules() -> tuple[DescriptorRule, ...]:
         ("threadgroup", _WORKGROUP_SPACES),
     ):
         for kind, operation, elements in _ATOMIC_KINDS:
+            if space == "threadgroup" and kind in _THREADGROUP_UNSUPPORTED_ATOMIC_KINDS:
+                continue
             for element in elements:
                 for source_op, operation_kind in (
                     (view.view_atomic_rmw, SourceMemoryOperation.ATOMIC_RMW),

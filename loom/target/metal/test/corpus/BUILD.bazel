@@ -55,7 +55,7 @@ _METAL_EXECUTION_XFAILS = {
     "memory/address/dynamic_record_fields.loom:@atomic_record_field_values": "TARGET/098",
     "memory/address/generic.loom:@generic_atomic_uniform_values": "TARGET/098",
     "memory/address/generic.loom:@generic_workgroup_publication_values": "TARGET/098",
-    "memory/atomic/add_f32_subnormals.loom:@atomic_add_f32_subnormal_values": "EXPECT/002",
+    "memory/atomic/add_f32_subnormals.loom:@atomic_add_f32_subnormal_values": "TARGET/098",
     "memory/atomic/float64.loom:@atomic_f64_random_values": "TARGET/098",
     "memory/atomic/float64.loom:@atomic_f64_special_values": "TARGET/098",
     "memory/atomic/float64_contention.loom:@contended_atomic_f64_values": "TARGET/098",

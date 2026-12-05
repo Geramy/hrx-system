@@ -113,10 +113,10 @@ func.def @device_contention_oracle(%word_buffer: buffer, %minimum_buffer: buffer
 //   words[9]    work-items whose compare-exchange saw neither 0 nor the
 //               winner's value, or whose returned extrema pass the final ones
 //   words[10]   1 when the winner's value is within 1..256
-//   reals[0..1] as in @device_contention, on threadgroup cells; reals[2] the
-//               sum of the add old values
-//   reals[3]    threadgroup exchange of t + 1: final plus the sum of olds
-//   reals[4]    device exchange of t + 1: final plus the sum of olds
+//   reals[0]    threadgroup exchange of t + 1: final plus the sum of olds
+//   reals[1]    device exchange of t + 1: final plus the sum of olds
+// Metal has no threadgroup floating addition; source_low/atomic_float.loom-test
+// owns that rejection.
 //   words[11]   device integer exchange of t + 1: final plus the sum of olds
 kernel.def @workgroup_contention() {
   %unit = index.constant 1 : index
@@ -125,27 +125,26 @@ kernel.def @workgroup_contention() {
 } launch(%word_buffer: buffer, %real_buffer: buffer, %device_words: buffer, %device_reals: buffer) {
   %origin = index.constant 0 : offset
   %word_bytes = index.constant 48 : offset
-  %real_bytes = index.constant 24 : offset
+  %real_bytes = index.constant 4 : offset
   %slot_bytes = index.constant 1024 : offset
-  %slot_scratch_bytes = index.constant 9216 : offset
+  %slot_scratch_bytes = index.constant 8192 : offset
   %word_scratch = buffer.alloca<workgroup> align(4) %word_bytes : buffer
   %slot_scratch = buffer.alloca<workgroup> align(4) %slot_scratch_bytes : buffer
   %real_scratch = buffer.alloca<workgroup> align(4) %real_bytes : buffer
   %cells = buffer.view %word_scratch[%origin] : buffer -> view<12xi32>
-  %real_cells = buffer.view %real_scratch[%origin] : buffer -> view<6xf32>
+  %real_cells = buffer.view %real_scratch[%origin] : buffer -> view<1xf32>
   %word_global = buffer.assume.memory_space<global> %word_buffer : buffer
   %real_global = buffer.assume.memory_space<global> %real_buffer : buffer
   %device_word_global = buffer.assume.memory_space<global> %device_words : buffer
   %device_real_global = buffer.assume.memory_space<global> %device_reals : buffer
   %words = buffer.view %word_global[%origin] : buffer -> view<12xi32>
-  %reals = buffer.view %real_global[%origin] : buffer -> view<5xf32>
+  %reals = buffer.view %real_global[%origin] : buffer -> view<2xf32>
   %exchange_words = buffer.view %device_word_global[%origin] : buffer -> view<2xi32>
   %exchange_reals = buffer.view %device_real_global[%origin] : buffer -> view<2xf32>
   %lane = kernel.workitem.id<x> : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c12 = index.constant 12 : index
-  %c6 = index.constant 6 : index
   %leader = index.cmp eq, %lane, %c0 : index
   %zero = scalar.constant 0 : i32
   %ones = scalar.constant -1 : i32
@@ -154,25 +153,21 @@ kernel.def @workgroup_contention() {
     scf.for %cell = [%c0 to %c12 step %c1] {
       view.store %zero, %cells[%cell] : i32, view<12xi32>
     }
-    scf.for %cell = [%c0 to %c6 step %c1] {
-      view.store %real_zero, %real_cells[%cell] : f32, view<6xf32>
-    }
+    view.store %real_zero, %real_cells[0] : f32, view<1xf32>
     view.store %ones, %cells[5] : i32, view<12xi32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %ticket_offset = index.constant 0 : offset
   %exchange_offset = index.constant 1024 : offset
   %device_exchange_offset = index.constant 2048 : offset
-  %real_old_offset = index.constant 3072 : offset
-  %real_exchange_offset = index.constant 4096 : offset
-  %device_real_exchange_offset = index.constant 5120 : offset
-  %cas_offset = index.constant 6144 : offset
-  %min_offset = index.constant 7168 : offset
-  %max_offset = index.constant 8192 : offset
+  %real_exchange_offset = index.constant 3072 : offset
+  %device_real_exchange_offset = index.constant 4096 : offset
+  %cas_offset = index.constant 5120 : offset
+  %min_offset = index.constant 6144 : offset
+  %max_offset = index.constant 7168 : offset
   %ticket_slots = buffer.view %slot_scratch[%ticket_offset] : buffer -> view<256xi32>
   %exchange_slots = buffer.view %slot_scratch[%exchange_offset] : buffer -> view<256xi32>
   %device_exchange_slots = buffer.view %slot_scratch[%device_exchange_offset] : buffer -> view<256xi32>
-  %real_old_slots = buffer.view %slot_scratch[%real_old_offset] : buffer -> view<256xf32>
   %real_exchange_slots = buffer.view %slot_scratch[%real_exchange_offset] : buffer -> view<256xf32>
   %device_real_exchange_slots = buffer.view %slot_scratch[%device_real_exchange_offset] : buffer -> view<256xf32>
   %cas_slots = buffer.view %slot_scratch[%cas_offset] : buffer -> view<256xi32>
@@ -198,13 +193,8 @@ kernel.def @workgroup_contention() {
   view.store %old_exchange, %exchange_slots[%lane] : i32, view<256xi32>
   %old_cas = view.atomic.cmpxchg %zero, %v, %cells[10] {failure_ordering = relaxed, scope = workgroup, success_ordering = relaxed} : i32, view<12xi32> -> i32
   view.store %old_cas, %cas_slots[%lane] : i32, view<256xi32>
-  %unit_real = scalar.constant 1.0 : f32
-  %half = scalar.constant 0.5 : f32
   %real_v = scalar.sitofp %v : i32 to f32
-  view.atomic.reduce<addf> %unit_real, %real_cells[0] {ordering = relaxed, scope = workgroup} : f32, view<6xf32>
-  %old_real = view.atomic.rmw<addf> %half, %real_cells[1] {ordering = relaxed, scope = workgroup} : f32, view<6xf32> -> f32
-  view.store %old_real, %real_old_slots[%lane] : f32, view<256xf32>
-  %old_real_exchange = view.atomic.rmw<xchgf> %real_v, %real_cells[3] {ordering = relaxed, scope = workgroup} : f32, view<6xf32> -> f32
+  %old_real_exchange = view.atomic.rmw<xchgf> %real_v, %real_cells[0] {ordering = relaxed, scope = workgroup} : f32, view<1xf32> -> f32
   view.store %old_real_exchange, %real_exchange_slots[%lane] : f32, view<256xf32>
   %old_device_real = view.atomic.rmw<xchgf> %real_v, %exchange_reals[0] {ordering = relaxed, scope = device} : f32, view<2xf32> -> f32
   view.store %old_device_real, %device_real_exchange_slots[%lane] : f32, view<256xf32>
@@ -222,17 +212,14 @@ kernel.def @workgroup_contention() {
     %exchange_final = view.atomic.load %cells[7] {ordering = relaxed, scope = workgroup} : view<12xi32> -> i32
     %winner = view.atomic.load %cells[10] {ordering = relaxed, scope = workgroup} : view<12xi32> -> i32
     %device_final = view.atomic.load %exchange_words[0] {ordering = relaxed, scope = device} : view<2xi32> -> i32
-    %real_count = view.atomic.load %real_cells[0] {ordering = relaxed, scope = workgroup} : view<6xf32> -> f32
-    %real_total = view.atomic.load %real_cells[1] {ordering = relaxed, scope = workgroup} : view<6xf32> -> f32
-    %real_final = view.atomic.load %real_cells[3] {ordering = relaxed, scope = workgroup} : view<6xf32> -> f32
+    %real_final = view.atomic.load %real_cells[0] {ordering = relaxed, scope = workgroup} : view<1xf32> -> f32
     %device_real_final = view.atomic.load %exchange_reals[0] {ordering = relaxed, scope = device} : view<2xf32> -> f32
     %c256 = index.constant 256 : index
     // Each returned value, summed or checked by the leader alone.
-    %tickets, %exchange_olds, %device_olds, %winners, %mismatches, %real_olds, %real_exchange_olds, %device_real_olds = scf.for %slot = [%c0 to %c256 step %c1](%ticket_sum = %zero : i32, %exchange_sum = %zero : i32, %device_sum = %zero : i32, %winner_count = %zero : i32, %mismatch_count = %zero : i32, %real_sum = %real_zero : f32, %real_exchange_sum = %real_zero : f32, %device_real_sum = %real_zero : f32) -> (i32, i32, i32, i32, i32, f32, f32, f32) {
+    %tickets, %exchange_olds, %device_olds, %winners, %mismatches, %real_exchange_olds, %device_real_olds = scf.for %slot = [%c0 to %c256 step %c1](%ticket_sum = %zero : i32, %exchange_sum = %zero : i32, %device_sum = %zero : i32, %winner_count = %zero : i32, %mismatch_count = %zero : i32, %real_exchange_sum = %real_zero : f32, %device_real_sum = %real_zero : f32) -> (i32, i32, i32, i32, i32, f32, f32) {
       %slot_ticket = view.load %ticket_slots[%slot] : view<256xi32> -> i32
       %slot_exchange = view.load %exchange_slots[%slot] : view<256xi32> -> i32
       %slot_device = view.load %device_exchange_slots[%slot] : view<256xi32> -> i32
-      %slot_real = view.load %real_old_slots[%slot] : view<256xf32> -> f32
       %slot_real_exchange = view.load %real_exchange_slots[%slot] : view<256xf32> -> f32
       %slot_device_real = view.load %device_real_exchange_slots[%slot] : view<256xf32> -> f32
       %slot_cas = view.load %cas_slots[%slot] : view<256xi32> -> i32
@@ -241,7 +228,6 @@ kernel.def @workgroup_contention() {
       %next_ticket = scalar.addi %ticket_sum, %slot_ticket : i32
       %next_exchange = scalar.addi %exchange_sum, %slot_exchange : i32
       %next_device = scalar.addi %device_sum, %slot_device : i32
-      %next_real = scalar.addf %real_sum, %slot_real : f32
       %next_real_exchange = scalar.addf %real_exchange_sum, %slot_real_exchange : f32
       %next_device_real = scalar.addf %device_real_sum, %slot_device_real : f32
       // Exactly one work-item saw zero; every other one saw the winner's value.
@@ -257,7 +243,7 @@ kernel.def @workgroup_contention() {
       %valid = scalar.andi %consistent, %extrema_ordered : i1
       %mismatch = scf.select %valid, %zero, %one : i32
       %next_mismatch = scalar.addi %mismatch_count, %mismatch : i32
-      scf.yield %next_ticket, %next_exchange, %next_device, %next_winner, %next_mismatch, %next_real, %next_real_exchange, %next_device_real : i32, i32, i32, i32, i32, f32, f32, f32
+      scf.yield %next_ticket, %next_exchange, %next_device, %next_winner, %next_mismatch, %next_real_exchange, %next_device_real : i32, i32, i32, i32, i32, f32, f32
     }
     %exchange_total = scalar.addi %exchange_final, %exchange_olds : i32
     %device_total = scalar.addi %device_final, %device_olds : i32
@@ -280,11 +266,8 @@ kernel.def @workgroup_contention() {
     view.store %device_total, %words[11] : i32, view<12xi32>
     %real_exchange = scalar.addf %real_final, %real_exchange_olds : f32
     %device_real_exchange = scalar.addf %device_real_final, %device_real_olds : f32
-    view.store %real_count, %reals[0] : f32, view<5xf32>
-    view.store %real_total, %reals[1] : f32, view<5xf32>
-    view.store %real_olds, %reals[2] : f32, view<5xf32>
-    view.store %real_exchange, %reals[3] : f32, view<5xf32>
-    view.store %device_real_exchange, %reals[4] : f32, view<5xf32>
+    view.store %real_exchange, %reals[0] : f32, view<2xf32>
+    view.store %device_real_exchange, %reals[1] : f32, view<2xf32>
   }
   kernel.return
 }
@@ -292,7 +275,7 @@ kernel.def @workgroup_contention() {
 func.def @workgroup_contention_oracle(%word_buffer: buffer, %real_buffer: buffer, %device_words: buffer, %device_reals: buffer) {
   %origin = index.constant 0 : offset
   %words = buffer.view %word_buffer[%origin] : buffer -> view<12xi32>
-  %reals = buffer.view %real_buffer[%origin] : buffer -> view<5xf32>
+  %reals = buffer.view %real_buffer[%origin] : buffer -> view<2xf32>
   %sum = scalar.constant 32896 : i32
   %count = scalar.constant 256 : i32
   %tickets = scalar.constant 32640 : i32
@@ -314,15 +297,9 @@ func.def @workgroup_contention_oracle(%word_buffer: buffer, %real_buffer: buffer
   view.store %zero, %words[9] : i32, view<12xi32>
   view.store %one, %words[10] : i32, view<12xi32>
   view.store %sum, %words[11] : i32, view<12xi32>
-  %real_count = scalar.constant 256.0 : f32
-  %real_total = scalar.constant 128.0 : f32
-  %real_olds = scalar.constant 16320.0 : f32
   %real_sum = scalar.constant 32896.0 : f32
-  view.store %real_count, %reals[0] : f32, view<5xf32>
-  view.store %real_total, %reals[1] : f32, view<5xf32>
-  view.store %real_olds, %reals[2] : f32, view<5xf32>
-  view.store %real_sum, %reals[3] : f32, view<5xf32>
-  view.store %real_sum, %reals[4] : f32, view<5xf32>
+  view.store %real_sum, %reals[0] : f32, view<2xf32>
+  view.store %real_sum, %reals[1] : f32, view<2xf32>
   func.return
 }
 
@@ -347,12 +324,12 @@ check.scenario @device_contention_values {
 check.scenario @workgroup_contention_values {
   check.trial[4](%trial: index, %entropy: check.entropy) {
     %words = check.generate.fill value(0) : tensor<12xi32>
-    %reals = check.generate.fill value(0.0) : tensor<5xf32>
+    %reals = check.generate.fill value(0.0) : tensor<2xf32>
     %device_words = check.generate.fill value(0) : tensor<2xi32>
     %device_reals = check.generate.fill value(0.0) : tensor<2xf32>
-    check.compare<@workgroup_contention, @workgroup_contention_oracle>(%words, %reals, %device_words, %device_reals) : (tensor<12xi32>, tensor<5xf32>, tensor<2xi32>, tensor<2xf32>) -> () {
+    check.compare<@workgroup_contention, @workgroup_contention_oracle>(%words, %reals, %device_words, %device_reals) : (tensor<12xi32>, tensor<2xf32>, tensor<2xi32>, tensor<2xf32>) -> () {
       check.expect.bitwise actual(%words) expected(%words) : tensor<12xi32>
-      check.expect.bitwise actual(%reals) expected(%reals) : tensor<5xf32>
+      check.expect.bitwise actual(%reals) expected(%reals) : tensor<2xf32>
     }
   }
   check.return
