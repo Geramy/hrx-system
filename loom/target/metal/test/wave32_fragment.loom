@@ -1069,3 +1069,156 @@ check.scenario @mma16_loop_divergent_extract_values {
   }
   check.return
 }
+
+// lhs tiles read as rows of a workgroup stage whose rows are padded to 40
+// elements, at a row origin that moves by a tile each iteration and at both
+// K halves: every row and column of each tile reaches its product.
+kernel.def @mma16_staged_rows() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %bytes = index.constant 3840 : offset
+  %xv = buffer.view %x[%origin] : buffer -> view<48x32xbf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xbf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<48x16xf32>
+  %stage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %sv = buffer.view %stage[%origin] : buffer -> view<48x40xbf16>
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %x0 = vector.load %xv[%lane, %c0] : view<48x32xbf16> -> vector<16xbf16>
+  %x1 = vector.load %xv[%lane, %c16] : view<48x32xbf16> -> vector<16xbf16>
+  vector.store %x0, %sv[%lane, %c0] : vector<16xbf16>, view<48x40xbf16>
+  vector.store %x1, %sv[%lane, %c16] : vector<16xbf16>, view<48x40xbf16>
+  %high = index.add %lane, %c32 : index
+  %copies = index.cmp ult, %high, %c48 : index
+  scf.if %copies {
+    %x2 = vector.load %xv[%high, %c0] : view<48x32xbf16> -> vector<16xbf16>
+    %x3 = vector.load %xv[%high, %c16] : view<48x32xbf16> -> vector<16xbf16>
+    vector.store %x2, %sv[%high, %c0] : vector<16xbf16>, view<48x40xbf16>
+    vector.store %x3, %sv[%high, %c16] : vector<16xbf16>, view<48x40xbf16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %b0 = vector.fragment.load<rhs> %wv[%c0, %c0] shape [%c16, %c16] : view<32x16xbf16> -> vector<16xbf16>
+  %b1 = vector.fragment.load<rhs> %wv[%c16, %c0] shape [%c16, %c16] : view<32x16xbf16> -> vector<16xbf16>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  scf.for %t = [%c0 to %c3 step %c1] {
+    %row = index.mul %t, %c16 : index
+    %a0 = vector.fragment.load<lhs> %sv[%row, %c0] shape [%c16, %c16] : view<48x40xbf16> -> vector<16xbf16>
+    %a1 = vector.fragment.load<lhs> %sv[%row, %c16] shape [%c16, %c16] : view<48x40xbf16> -> vector<16xbf16>
+    %d0 = vector.mma %a0, %b0, %init : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    %d1 = vector.mma %a1, %b1, %d0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+    vector.fragment.store<result> %d1, %yv[%row, %c0] shape [%c16, %c16] : vector<8xf32>, view<48x16xf32>
+  }
+  kernel.return
+}
+
+func.def @mma16_staged_rows_oracle(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<48x32xbf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<32x16xbf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<48x16xf32>
+  scf.for %r = [%c0 to %c48 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %k = [%c0 to %c32 step %c1](%acc = %zero : f32) -> (f32) {
+        %xa = view.load %xv[%r, %k] : view<48x32xbf16> -> bf16
+        %wb = view.load %wv[%k, %n] : view<32x16xbf16> -> bf16
+        %xa32 = scalar.extf %xa : bf16 to f32
+        %wb32 = scalar.extf %wb : bf16 to f32
+        %next = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %next : f32
+      }
+      view.store %sum, %yv[%r, %n] : f32, view<48x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_staged_rows_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<48x32xbf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<32x16xbf16>
+    %y = check.generate.fill value(0.0) : tensor<48x16xf32>
+    check.compare<@mma16_staged_rows, @mma16_staged_rows_oracle>(%x, %w, %y) : (tensor<48x32xbf16>, tensor<32x16xbf16>, tensor<48x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<48x16xf32>, tensor<48x16xf32>
+    }
+  }
+  check.return
+}
+
+// lhs rows of odd length read from an odd column: the native tile pairs are
+// only element-aligned.
+kernel.def @mma16_odd_rows() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x33xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<16x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  %a = vector.fragment.load<lhs> %xv[%c0, %c1] shape [%c16, %c16] : view<16x33xf16> -> vector<16xf16>
+  %b = vector.fragment.load<rhs> %wv[%c0, %c0] shape [%c16, %c16] : view<16x16xf16> -> vector<16xf16>
+  %zero8 = vector.splatf 0.0 : vector<8xf32>
+  %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+  %d = vector.mma %a, %b, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  vector.fragment.store<result> %d, %yv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @mma16_odd_rows_oracle(%x: buffer, %w: buffer, %y: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<16x33xf16>
+  %wv = buffer.view %w[%origin] : buffer -> view<16x16xf16>
+  %yv = buffer.view %y[%origin] : buffer -> view<16x16xf32>
+  scf.for %r = [%c0 to %c16 step %c1] {
+    scf.for %n = [%c0 to %c16 step %c1] {
+      %zero = scalar.constant 0.0 : f32
+      %sum = scf.for %k = [%c0 to %c16 step %c1](%acc = %zero : f32) -> (f32) {
+        %k1 = index.add %k, %c1 : index
+        %xa = view.load %xv[%r, %k1] : view<16x33xf16> -> f16
+        %wb = view.load %wv[%k, %n] : view<16x16xf16> -> f16
+        %xa32 = scalar.extf %xa : f16 to f32
+        %wb32 = scalar.extf %wb : f16 to f32
+        %next = scalar.fmaf %xa32, %wb32, %acc : f32
+        scf.yield %next : f32
+      }
+      view.store %sum, %yv[%r, %n] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario @mma16_odd_rows_values {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %x = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x33xf16>
+    %w = check.generate.random.uniform seed(%seed) range(-1.0 to 1.0) : tensor<16x16xf16>
+    %y = check.generate.fill value(0.0) : tensor<16x16xf32>
+    check.compare<@mma16_odd_rows, @mma16_odd_rows_oracle>(%x, %w, %y) : (tensor<16x33xf16>, tensor<16x16xf16>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(2.0e-3) rtol(1.0e-3) nan(different) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
