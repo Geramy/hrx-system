@@ -2083,6 +2083,7 @@ _MATH_UNARY = (
     ("exp2f", "exp2", "fastmath"),
     ("logf", "log", "fastmath"),
     ("log2f", "log2", "fastmath"),
+    ("log10f", "log10", "fastmath"),
     ("sqrtf", "sqrt", "fastmath"),
     ("rsqrtf", "rsqrt", "fastmath"),
     ("tanf", "tan", "fastmath"),

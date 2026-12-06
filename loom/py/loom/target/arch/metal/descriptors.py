@@ -211,6 +211,7 @@ MATH_UNARY_FUNCTIONS = (
     "exp2",
     "log",
     "log2",
+    "log10",
     "sqrt",
     "rsqrt",
     "sin",

@@ -42,6 +42,8 @@
   _(RECIPE_GELU_ERF_F32, recipe_gelu_erf_f32, "math.recipe.gelu_erf_f32")    \
   _(RECIPE_APPROXIMATE_EXPONENTIAL, recipe_approximate_exponential,          \
     "math.recipe.approximate_exponential")                                   \
+  _(RECIPE_APPROXIMATE_LOGARITHM, recipe_approximate_logarithm,              \
+    "math.recipe.approximate_logarithm")                                     \
   _(RECIPE_INVERSE_HYPERBOLIC_F32, recipe_inverse_hyperbolic_f32,            \
     "math.recipe.inverse_hyperbolic_f32")
 
@@ -147,8 +149,8 @@ static const loom_target_math_evaluation_t kMetalMathEvaluations[] = {
       LOOM_METAL_MATH_CONSTRAINT_NONE)
 
 // AIR has no trigonometric function over turns. With afn, sine and cosine of
-// 2*pi*x expand through the shared full-domain f32 approximation; strict
-// forms are rejected.
+// 2*pi*x expand through the shared full-domain f32 approximation, and f16
+// evaluates it in f32. Strict forms are rejected.
 #define LOOM_METAL_MATH_TURNS_RULE(op_, recipe_)                             \
   [LOOM_TARGET_MATH_OP_##op_] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(          \
       LOOM_SCALAR_TYPE_SET_F32, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL,         \
@@ -183,6 +185,7 @@ static const loom_target_math_policy_direct_rule_t
         LOOM_METAL_MATH_ACTIVATION_RULE(ERFF, ERF_RATIONAL_F32),
         LOOM_METAL_MATH_ACTIVATION_RULE(GELUF_ERF, GELU_ERF_F32),
         LOOM_METAL_MATH_AFN_RECIPE_RULE(EXPM1F, APPROXIMATE_EXPONENTIAL, NONE),
+        LOOM_METAL_MATH_AFN_RECIPE_RULE(LOG1PF, APPROXIMATE_LOGARITHM, NONE),
         LOOM_METAL_MATH_AFN_RECIPE_RULE(ASINHF, INVERSE_HYPERBOLIC_F32,
                                         SOURCE_F32),
         LOOM_METAL_MATH_AFN_RECIPE_RULE(ACOSHF, INVERSE_HYPERBOLIC_F32,
@@ -231,6 +234,7 @@ static const loom_target_math_policy_direct_rule_t
         LOOM_METAL_MATH_FAST_OR_STRICT_RULE(EXP2F),
         LOOM_METAL_MATH_FAST_RULE(LOGF),
         LOOM_METAL_MATH_FAST_RULE(LOG2F),
+        LOOM_METAL_MATH_FAST_RULE(LOG10F),
         LOOM_METAL_MATH_FAST_RULE(SINF),
         LOOM_METAL_MATH_FAST_RULE(COSF),
         LOOM_METAL_MATH_FAST_RULE(TANF),
@@ -256,9 +260,10 @@ static const loom_target_math_policy_direct_rule_t
   }
 
 enum loom_metal_math_rule_e {
-  // fp8 arithmetic widens to f32 and rounds back; fp8 is a byte payload.
+  // fp8 arithmetic and rounding widen to f32 and round back; fp8 is a byte
+  // payload.
   LOOM_METAL_MATH_RULE_WIDEN_FP8 = 0,
-  // bf16 arithmetic widens to f32 and rounds back.
+  // bf16 arithmetic and rounding widen to f32 and round back.
   LOOM_METAL_MATH_RULE_WIDEN_BF16,
   // Narrow remainders widen to f32. The remainder of two narrow values is a
   // value of their type, so rounding it back is exact.
@@ -271,8 +276,10 @@ enum loom_metal_math_rule_e {
   // Strict f32 exp2 as the precise AIR library function: within 1.18 ulp for
   // normal results, subnormal results flushed to zero.
   LOOM_METAL_MATH_RULE_EXP2_PRECISE_F32,
-  // Narrow exponentials without a native form widen to f32 under afn.
-  LOOM_METAL_MATH_RULE_EXPONENTIAL_WIDEN_NARROW,
+  // Narrow functions without a native form widen to f32 under afn.
+  LOOM_METAL_MATH_RULE_TRANSCENDENTAL_WIDEN_NARROW,
+  // f16 sine and cosine of turns widen to f32 under afn.
+  LOOM_METAL_MATH_RULE_TURNS_WIDEN_F16,
   // Narrow inverse hyperbolics evaluate the f32 recipe in widened lanes.
   LOOM_METAL_MATH_RULE_INVERSE_HYPERBOLIC_WIDENED_F32,
   LOOM_METAL_MATH_RULE_COUNT_,
@@ -334,10 +341,21 @@ static const loom_target_math_policy_rule_t
                 .decision_constraint =
                     LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,
             },
-        [LOOM_METAL_MATH_RULE_EXPONENTIAL_WIDEN_NARROW] =
+        [LOOM_METAL_MATH_RULE_TRANSCENDENTAL_WIDEN_NARROW] =
             {
                 .match = LOOM_METAL_MATH_MATCH(
                     LOOM_SCALAR_TYPE_SET_FLOAT_LE16,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_AFN),
+                .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
+                .decision_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_RECIPE_WIDEN_F32_ROUND,
+                .permission_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN,
+            },
+        [LOOM_METAL_MATH_RULE_TURNS_WIDEN_F16] =
+            {
+                .match = LOOM_METAL_MATH_MATCH(
+                    LOOM_SCALAR_TYPE_SET_F16,
                     LOOM_TARGET_MATH_FASTMATH_FLAG_AFN),
                 .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
                 .decision_constraint =
@@ -368,17 +386,12 @@ static const loom_target_math_policy_rule_t
       .fallback_constraint = (fallback_),               \
   }
 
-// Arithmetic widens fp8 and bf16; rounding widens bf16 only.
 #define LOOM_METAL_MATH_ARITHMETIC_SPAN                    \
   LOOM_METAL_MATH_SPAN(LOOM_METAL_MATH_RULE_WIDEN_FP8, 2, \
                        LOOM_METAL_MATH_CONSTRAINT_ELEMENT_NATIVE_FLOAT)
 
-#define LOOM_METAL_MATH_WIDEN_SPAN                          \
-  LOOM_METAL_MATH_SPAN(LOOM_METAL_MATH_RULE_WIDEN_BF16, 1, \
-                       LOOM_METAL_MATH_CONSTRAINT_ELEMENT_NATIVE_FLOAT)
-
-#define LOOM_METAL_MATH_EXPONENTIAL_SPAN                                  \
-  LOOM_METAL_MATH_SPAN(LOOM_METAL_MATH_RULE_EXPONENTIAL_WIDEN_NARROW, 1, \
+#define LOOM_METAL_MATH_TRANSCENDENTAL_SPAN                                  \
+  LOOM_METAL_MATH_SPAN(LOOM_METAL_MATH_RULE_TRANSCENDENTAL_WIDEN_NARROW, 1, \
                        LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN)
 
 #define LOOM_METAL_MATH_INVERSE_HYPERBOLIC_SPAN                              \
@@ -397,20 +410,28 @@ static const loom_target_math_policy_rule_span_t
         [LOOM_TARGET_MATH_OP_REMF] = LOOM_METAL_MATH_SPAN(
             LOOM_METAL_MATH_RULE_REMAINDER_WIDEN_NARROW, 1,
             LOOM_METAL_MATH_CONSTRAINT_ELEMENT_NATIVE_FLOAT),
-        [LOOM_TARGET_MATH_OP_CEILF] = LOOM_METAL_MATH_WIDEN_SPAN,
-        [LOOM_TARGET_MATH_OP_FLOORF] = LOOM_METAL_MATH_WIDEN_SPAN,
-        [LOOM_TARGET_MATH_OP_ROUNDEVENF] = LOOM_METAL_MATH_WIDEN_SPAN,
-        [LOOM_TARGET_MATH_OP_ROUNDF] = LOOM_METAL_MATH_WIDEN_SPAN,
-        [LOOM_TARGET_MATH_OP_TRUNCF] = LOOM_METAL_MATH_WIDEN_SPAN,
-        [LOOM_TARGET_MATH_OP_EXPF] = LOOM_METAL_MATH_EXPONENTIAL_SPAN,
+        [LOOM_TARGET_MATH_OP_CEILF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
+        [LOOM_TARGET_MATH_OP_FLOORF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
+        [LOOM_TARGET_MATH_OP_ROUNDEVENF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
+        [LOOM_TARGET_MATH_OP_ROUNDF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
+        [LOOM_TARGET_MATH_OP_TRUNCF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
+        [LOOM_TARGET_MATH_OP_EXPF] = LOOM_METAL_MATH_TRANSCENDENTAL_SPAN,
         [LOOM_TARGET_MATH_OP_EXP2F] = LOOM_METAL_MATH_SPAN(
             LOOM_METAL_MATH_RULE_EXP2_PRECISE_F32, 2,
             LOOM_METAL_MATH_CONSTRAINT_TRANSCENDENTAL_AFN),
-        [LOOM_TARGET_MATH_OP_EXPM1F] = LOOM_METAL_MATH_EXPONENTIAL_SPAN,
-        [LOOM_TARGET_MATH_OP_LOGF] = LOOM_METAL_MATH_AFN_SPAN,
-        [LOOM_TARGET_MATH_OP_LOG2F] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_EXPM1F] = LOOM_METAL_MATH_TRANSCENDENTAL_SPAN,
+        [LOOM_TARGET_MATH_OP_LOGF] = LOOM_METAL_MATH_TRANSCENDENTAL_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG2F] = LOOM_METAL_MATH_TRANSCENDENTAL_SPAN,
         [LOOM_TARGET_MATH_OP_SINF] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_COSF] = LOOM_METAL_MATH_AFN_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG10F] = LOOM_METAL_MATH_TRANSCENDENTAL_SPAN,
+        [LOOM_TARGET_MATH_OP_LOG1PF] = LOOM_METAL_MATH_TRANSCENDENTAL_SPAN,
+        [LOOM_TARGET_MATH_OP_SINTURNSF] = LOOM_METAL_MATH_SPAN(
+            LOOM_METAL_MATH_RULE_TURNS_WIDEN_F16, 1,
+            LOOM_METAL_MATH_CONSTRAINT_TURNS_TRIG_EXACT_F32),
+        [LOOM_TARGET_MATH_OP_COSTURNSF] = LOOM_METAL_MATH_SPAN(
+            LOOM_METAL_MATH_RULE_TURNS_WIDEN_F16, 1,
+            LOOM_METAL_MATH_CONSTRAINT_TURNS_TRIG_EXACT_F32),
         [LOOM_TARGET_MATH_OP_TANF] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_TANHF] = LOOM_METAL_MATH_AFN_SPAN,
         [LOOM_TARGET_MATH_OP_POWF] = LOOM_METAL_MATH_AFN_SPAN,
@@ -426,8 +447,7 @@ static const loom_target_math_policy_rule_span_t
 };
 
 #undef LOOM_METAL_MATH_ARITHMETIC_SPAN
-#undef LOOM_METAL_MATH_WIDEN_SPAN
-#undef LOOM_METAL_MATH_EXPONENTIAL_SPAN
+#undef LOOM_METAL_MATH_TRANSCENDENTAL_SPAN
 #undef LOOM_METAL_MATH_INVERSE_HYPERBOLIC_SPAN
 #undef LOOM_METAL_MATH_AFN_SPAN
 #undef LOOM_METAL_MATH_SPAN

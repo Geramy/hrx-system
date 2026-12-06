@@ -122,11 +122,15 @@ TEST(MetalMathPolicyTest, RemainderIsNativeInF32AndWidensNarrow) {
   }
 }
 
-TEST(MetalMathPolicyTest, Float8ArithmeticWidensButRoundingDoesNot) {
+TEST(MetalMathPolicyTest, Float8ArithmeticAndRoundingWiden) {
   for (auto element : {LOOM_SCALAR_TYPE_F8E4M3, LOOM_SCALAR_TYPE_F8E5M2}) {
     SCOPED_TRACE(element);
     for (auto operation : {LOOM_TARGET_MATH_OP_ADDF, LOOM_TARGET_MATH_OP_SUBF,
-                           LOOM_TARGET_MATH_OP_MULF, LOOM_TARGET_MATH_OP_DIVF}) {
+                           LOOM_TARGET_MATH_OP_MULF, LOOM_TARGET_MATH_OP_DIVF,
+                           LOOM_TARGET_MATH_OP_CEILF, LOOM_TARGET_MATH_OP_FLOORF,
+                           LOOM_TARGET_MATH_OP_ROUNDF,
+                           LOOM_TARGET_MATH_OP_ROUNDEVENF,
+                           LOOM_TARGET_MATH_OP_TRUNCF}) {
       SCOPED_TRACE(operation);
       for (int lanes : {0, 4}) {
         const auto decision =
@@ -135,10 +139,6 @@ TEST(MetalMathPolicyTest, Float8ArithmeticWidensButRoundingDoesNot) {
         EXPECT_EQ(decision.recipe, LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
       }
     }
-    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_FLOORF, element, 0,
-                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
-                  .action,
-              LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
   }
 }
 
@@ -269,6 +269,84 @@ TEST(MetalMathPolicyTest, TurnsTrigExpandsOnlyWithApproximateFunctions) {
                       LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
                     .action,
                 LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+    }
+  }
+}
+
+TEST(MetalMathPolicyTest, LogarithmsWidenNarrow) {
+  const struct {
+    loom_target_math_op_t operation;
+    bool native_f16;
+  } cases[] = {
+      {LOOM_TARGET_MATH_OP_LOGF, true},
+      {LOOM_TARGET_MATH_OP_LOG2F, true},
+      {LOOM_TARGET_MATH_OP_LOG10F, true},
+      {LOOM_TARGET_MATH_OP_LOG1PF, false},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.operation);
+    for (int lanes : {0, 4}) {
+      SCOPED_TRACE(lanes);
+      const auto f16 = Query(test_case.operation, LOOM_SCALAR_TYPE_F16, lanes,
+                             LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+      if (test_case.native_f16) {
+        EXPECT_EQ(f16.action, LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+      } else {
+        EXPECT_EQ(f16.recipe, LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
+      }
+      for (auto element : {LOOM_SCALAR_TYPE_BF16, LOOM_SCALAR_TYPE_F8E4M3,
+                           LOOM_SCALAR_TYPE_F8E5M2}) {
+        SCOPED_TRACE(element);
+        const auto narrow = Query(test_case.operation, element, lanes,
+                                  LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+        EXPECT_EQ(narrow.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+        EXPECT_EQ(narrow.recipe, LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
+        EXPECT_EQ(Query(test_case.operation, element, lanes,
+                        LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                      .action,
+                  LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+      }
+    }
+  }
+  const auto log1p = Query(LOOM_TARGET_MATH_OP_LOG1PF, LOOM_SCALAR_TYPE_F32, 4,
+                           LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+  EXPECT_EQ(log1p.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+  EXPECT_EQ(log1p.recipe, LOOM_TARGET_MATH_RECIPE_APPROXIMATE_LOGARITHM);
+}
+
+TEST(MetalMathPolicyTest, NarrowTrigonometryIsF16Only) {
+  for (int lanes : {0, 4}) {
+    SCOPED_TRACE(lanes);
+    for (auto operation : {LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF}) {
+      SCOPED_TRACE(operation);
+      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F16, lanes,
+                      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
+                    .action,
+                LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+    }
+    for (auto operation :
+         {LOOM_TARGET_MATH_OP_SINTURNSF, LOOM_TARGET_MATH_OP_COSTURNSF}) {
+      SCOPED_TRACE(operation);
+      const auto decision = Query(operation, LOOM_SCALAR_TYPE_F16, lanes,
+                                  LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
+      EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+      EXPECT_EQ(decision.recipe, LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
+      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F16, lanes,
+                      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                    .action,
+                LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+    }
+    for (auto operation :
+         {LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF,
+          LOOM_TARGET_MATH_OP_SINTURNSF, LOOM_TARGET_MATH_OP_COSTURNSF}) {
+      for (auto element : {LOOM_SCALAR_TYPE_BF16, LOOM_SCALAR_TYPE_F8E4M3,
+                           LOOM_SCALAR_TYPE_F8E5M2}) {
+        SCOPED_TRACE(element);
+        EXPECT_EQ(Query(operation, element, lanes,
+                        LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
+                      .action,
+                  LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
+      }
     }
   }
 }

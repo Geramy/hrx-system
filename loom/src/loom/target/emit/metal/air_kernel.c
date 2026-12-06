@@ -4027,6 +4027,8 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_math(state, packet, "log", 1);
     case METAL_AIR_CORE_DESCRIPTOR_REF_LOG2:
       return loom_metal_air_emit_math(state, packet, "log2", 1);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_LOG10:
+      return loom_metal_air_emit_math(state, packet, "log10", 1);
     case METAL_AIR_CORE_DESCRIPTOR_REF_SQRT:
       return loom_metal_air_emit_math(state, packet, "sqrt", 1);
     case METAL_AIR_CORE_DESCRIPTOR_REF_RSQRT:
