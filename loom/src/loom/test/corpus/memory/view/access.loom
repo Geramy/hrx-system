@@ -10,9 +10,9 @@ func.def @indexed_view_bytes(%base_value: i64, %row_value: i64, %column_value: i
   %column_input = index.cast %column_value : i64 to index
   %row = index.assume %row_input [range(%row_input, 0, 2)] : index
   %column = index.assume %column_input [range(%column_input, 0, 3)] : index
-  %matrix = buffer.view %storage[%base] : buffer -> view<3x4xi32>
-  view.store %pattern, %matrix[%row, %column] : i32, view<3x4xi32>
-  %loaded = view.load %matrix[%row, %column] : view<3x4xi32> -> i32
+  %matrix = buffer.view %storage[%base] : buffer -> view<3x4xi32, align(1)>
+  view.store %pattern, %matrix[%row, %column] : i32, view<3x4xi32, align(1)>
+  %loaded = view.load %matrix[%row, %column] : view<3x4xi32, align(1)> -> i32
   %element_bytes = index.constant 4 : index
   %linear = index.madd %row, %element_bytes, %column : index
   %bytes = index.mul %linear, %element_bytes : index

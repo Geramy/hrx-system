@@ -75,7 +75,6 @@ _METAL_EXECUTION_XFAILS = {
     "memory/packed/transport.loom:@vector_64bit_transport_values": "TARGET/002",
     "memory/storage/private.loom:@private_payload_bits": "TARGET/001,TARGET/002",
     "memory/storage/word.loom:@copy_wide_words_bits": "TARGET/002,TARGET/003",
-    "memory/view/access.loom:@view_address_values": "EXPECT/002",
     "memory/view/offset_recurrence.loom:@window_recurrence_values": "SUBRANGE/026",
     "memory/view/scalar_exchange.loom:@scalar_exchange_values": "TARGET/002",
     "memory/view/strided_vectors.loom:@strided_vector_doubleword_values": "TARGET/002",
