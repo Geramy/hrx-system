@@ -17,11 +17,11 @@ In the table, *identical* says whether the result stays the same bit for bit.
 | 2 | Dispatches encoded by the GPU | compiler and runtime | yes | at most 7.6% of an MTP step (derived) |
 | 3 | 16x16x16 as a shape of its own | emulated | yes, expected | unknown; large per site, few hot sites |
 | 4 | Transpose flags | compiler | yes (measured) | one 4 KB copy per workgroup |
-| 5 | `bf16` rounding in one instruction | built | yes where the input is computed | at most 2% of prefill (derived) |
+| 5 | `bf16` rounding in one instruction | refuted | no | none: wrong results (measured) |
 | 6 | 16-bit sums | refuted | no | none: no faster (measured) |
-| 7 | `maxnumf` without `nnan` and `nsz` | partly built | only without NaN and -0 | 0.1% of prefill (derived) |
+| 7 | `maxnumf` without `nnan` and `nsz` | partly built, not recommended | only without NaN and -0 | 0.1% of prefill (derived) |
 | 8 | 4-bit tensors | compiler and runtime | no | 34.6 TFLOP/s (measured), below `bf16`; none for GGUF blocks |
-| 9 | `simd_broadcast` and clustered XOR | built | yes | at most 1% of prefill (derived) |
+| 9 | `simd_broadcast` and clustered XOR | built | yes | none expected in prefill of `pkg_metal_st1` |
 | 10 | `sinpi` and `cospi` | emulated | no | small; error 2^-23.2 (measured) |
 | 11 | Unsigned 8-bit matrix inputs | compiler | yes | none for Qwen4 |
 | 12 | 8-bit matrix instruction | no kernel uses it | no | negative so far (measured) |
@@ -133,8 +133,9 @@ memory, waiting on a value, and orderings on atomics. Revisit after an upgrade.
   operations order -0 and +0 (`contracts.py:476-485`).
 - **Kernels:** 198 sites of `scalar.maxnumf` and `vector.maxnumf`, none with flags.
 - **Identical** where no operand is a NaN and the sign of a zero does not matter.
-- **State:** the branch `metal-native-conversions` skips the NaN step where both
-  operands are computed. Hot sites: `qsa_attention_prefill` and two others.
+- **State:** the branch `metal-extremum-quieting-tf32` skips the NaN step where both
+  operands are computed. The Metal compiler removes `x * 1.0`, so a signaling NaN can
+  still pass. Hot sites: `qsa_attention_prefill` and two others.
 
 ### 12. The 8-bit matrix instruction
 
@@ -173,9 +174,16 @@ memory, waiting on a value, and orderings on atomics. Revisit after an upgrade.
   a tile leave room for 64 x 250 = 16,000 other instructions. 320 / 16,000 = 2%,
   and less if several elements share an instruction.
 - **Measured** (probe 4): native 5.70 x 10^12 per second, integer 0.85.
-- **State:** the branch `metal-native-conversions` uses the native form for inputs
-  computed by `f32` arithmetic, which are never subnormal, and under `daz`. The
-  integer form was deliberate (61a2236dab) and stays for all other inputs.
+- **State:** tried and dropped (bd-28z.8.23.13). Keep the integer form (61a2236dab).
+- **Measured** (device, macOS 26.6): with the native form, the corpus case
+  `vector_f32_nonlinear_shape_values`, which narrows results of `exp2` and `tanh`, fails
+  in 4 of 4 trials; with the integer form it
+  passes them all. The wrong `bf16` values hold the `f16` encoding of the right answer:
+  `0x4573` is 5.449 in `f16` where 5.4375 is expected, and `0x362D` is 0.386 where
+  0.3867 is expected.
+- **Inferred**, from the offline compiler of toolchain 27.2 only: the Metal compiler
+  folds the conversion into the function before it. A case written for this fold
+  passed on the device with the native form, so the cause is not confirmed.
 
 ### 9. `simd_broadcast`
 
@@ -183,7 +191,7 @@ memory, waiting on a value, and orderings on atomics. Revisit after an upgrade.
   broadcast from a constant lane could use `air.simd_broadcast`.
 - **Kernels:** 68 sites; hot ones in `route_top10` and `qsa_attention_prefill` only.
 - **Measured** (probe 4): broadcast 3.16 x 10^12 per second, XOR 3.01, shuffle 0.66.
-- **State:** the branch `metal-native-conversions` uses it for constant lanes, and
+- **State:** the branch `metal-native-conversions-tf32` uses it for constant lanes, and
   `air.simd_shuffle_xor` for XOR inside clusters, which `gdn_recur_window_r1w8` does
   four times per token.
 

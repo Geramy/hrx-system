@@ -109,6 +109,15 @@ Loom emits Metal libraries for Apple GPUs with Metal 4 on macOS. Select
 `--target=metal:apple9` for M3 and M4. [Metal instructions](metal-isa.md)
 shows which instructions kernels can reach.
 
+Two limits of the hardware show in results:
+
+- There is no `f64`. A kernel that loads, computes or receives an `f64` value does
+  not compile.
+- `f32` arithmetic, including comparisons, minimum, maximum, rounding, conversion and
+  strict `fmaf`, treats subnormal numbers as zero. `bf16` arithmetic runs in `f32`
+  and does the same. Loads, stores and bit casts keep every bit, and `f16` keeps its
+  subnormal numbers. A subgroup sum or product with `preserve` does not compile.
+
 ## x86 CPUs
 
 The x86 backend emits native code for AMD and Intel CPUs. The task runtime

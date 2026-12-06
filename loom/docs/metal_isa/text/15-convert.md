@@ -37,9 +37,11 @@ examples: msl/convert_float_float.metal loom/convert_float_float.loom
 ---
 Widening is exact. Narrowing rounds to the nearest value.
 @notes
+- On M5, a kernel that narrowed the results of `exp2` and `tanh` to `bf16` with
+  `air.convert` got `f16` encodings. When this happens is not known: test every use.
 - Narrowing to `bf16` with `air.convert` replaces subnormal results by zero. Loom
-  therefore narrows to `bf16` with integer operations, which take about ten
-  instructions. A `bf16` value can be taken apart as an `i16`, and it is the upper
+  narrows to `bf16` with integer operations, which take about ten instructions and
+  have neither problem. A `bf16` value can be taken apart as an `i16`, and it is the upper
   half of an `f32`.
 - Keep `bf16` values that only pass through in integer registers: moving them as
   `bfloat` can change NaNs and subnormal numbers.
