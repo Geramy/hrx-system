@@ -13,6 +13,7 @@
 #include "loom/codegen/low/lower/representation_observer.h"
 #include "loom/codegen/low/immediate_fields.h"
 #include "loom/ir/module.h"
+#include "loom/ops/buffer/ops.h"
 #include "loom/ops/index/ops.h"
 #include "loom/ops/kernel/ops.h"
 #include "loom/ops/low/ops.h"
@@ -1287,13 +1288,63 @@ static bool loom_metal_matrix_is_lane_row_offset(
   return false;
 }
 
+// Where a view's origin lies across the SIMD-group lanes.
+typedef enum loom_metal_matrix_view_origin_e {
+  // Equal in every lane.
+  LOOM_METAL_MATRIX_VIEW_ORIGIN_UNIFORM = 0,
+  // A uniform base plus (u + lane % 16) * B bytes.
+  LOOM_METAL_MATRIX_VIEW_ORIGIN_LANE_ROWS = 1,
+  LOOM_METAL_MATRIX_VIEW_ORIGIN_OTHER = 2,
+} loom_metal_matrix_view_origin_t;
+
+// Classifies the origin of |view|. For LANE_ROWS writes B / |element_bytes|
+// to |out_row_elements|.
+static loom_metal_matrix_view_origin_t loom_metal_matrix_view_origin(
+    loom_low_lower_context_t* context, loom_value_id_t view,
+    int64_t element_bytes, int64_t* out_row_elements) {
+  if (loom_metal_matrix_is_subgroup_uniform(context, view)) {
+    return LOOM_METAL_MATRIX_VIEW_ORIGIN_UNIFORM;
+  }
+  const loom_module_t* module = loom_low_lower_context_module(context);
+  const loom_op_t* def = loom_metal_matrix_def_op(module, view);
+  if (!def || !loom_buffer_view_isa(def) ||
+      !loom_metal_matrix_is_subgroup_uniform(context,
+                                             loom_buffer_view_buffer(def))) {
+    return LOOM_METAL_MATRIX_VIEW_ORIGIN_OTHER;
+  }
+  const loom_value_id_t offset = loom_buffer_view_byte_offset(def);
+  if (loom_metal_matrix_is_subgroup_uniform(context, offset)) {
+    return LOOM_METAL_MATRIX_VIEW_ORIGIN_UNIFORM;
+  }
+  const loom_op_t* scale = loom_metal_matrix_def_op(module, offset);
+  if (!scale || !loom_index_scale_isa(scale) ||
+      !loom_metal_matrix_is_lane_row(context, loom_index_scale_index(scale))) {
+    return LOOM_METAL_MATRIX_VIEW_ORIGIN_OTHER;
+  }
+  const loom_op_t* stride =
+      loom_metal_matrix_def_op(module, loom_index_scale_stride(scale));
+  if (!stride || !loom_index_constant_isa(stride)) {
+    return LOOM_METAL_MATRIX_VIEW_ORIGIN_OTHER;
+  }
+  const loom_attribute_t bytes = loom_index_constant_value(stride);
+  if (bytes.kind != LOOM_ATTR_I64 || bytes.i64 <= 0 ||
+      bytes.i64 % element_bytes != 0) {
+    return LOOM_METAL_MATRIX_VIEW_ORIGIN_OTHER;
+  }
+  *out_row_elements = bytes.i64 / element_bytes;
+  return LOOM_METAL_MATRIX_VIEW_ORIGIN_LANE_ROWS;
+}
+
 // Returns whether wave32 |value_id| is vector.fragment<|role|> of a load of
-// sixteen elements from row u + lane % 16, column c of a row-major view with
-// a static row length R, u and c equal in every lane: vector.load %view[%row,
-// %c] of a rank-2 view, or vector.load %view[%row * R + %c] of a linearized
-// one. Each lane then holds row u + lane % 16 of one 16x16 tile at a lane
-// address, and every native tile lies at a lane-only displacement from it.
-// Writes R to |out_row_elements|.
+// sixteen 16-bit elements from row u + lane % 16, column c of a row-major
+// view with a static row length R, u and c equal in every lane. The lane row
+// is either in the load indices of a view with a uniform origin
+// (vector.load %view[%row, %c] of a rank-2 view, or vector.load
+// %view[%row * R + %c] of a linearized one) or in the view origin
+// (buffer.view %b[%row * 2R bytes]) with uniform indices. Each lane then holds
+// row u + lane % 16 of one 16x16 tile at a lane address, and every native
+// tile lies at a lane-only displacement from it. Writes R to
+// |out_row_elements|.
 static bool loom_metal_matrix_operand_rows(loom_low_lower_context_t* context,
                                            loom_value_id_t value_id,
                                            loom_vector_role_t role,
@@ -1313,8 +1364,8 @@ static bool loom_metal_matrix_operand_rows(loom_low_lower_context_t* context,
   }
   const loom_type_t result_type =
       loom_module_value_type(module, loom_vector_load_result(load));
-  const loom_type_t view_type =
-      loom_module_value_type(module, loom_vector_load_view(load));
+  const loom_value_id_t view = loom_vector_load_view(load);
+  const loom_type_t view_type = loom_module_value_type(module, view);
   uint64_t count = 0;
   if (!loom_type_static_element_count(result_type, &count) || count != 16 ||
       loom_type_has_encoding(view_type) ||
@@ -1322,25 +1373,56 @@ static bool loom_metal_matrix_operand_rows(loom_low_lower_context_t* context,
           loom_type_element_type(result_type)) {
     return false;
   }
+  const int64_t element_bytes = 2;
+  int64_t origin_row_elements = 0;
+  const loom_metal_matrix_view_origin_t origin = loom_metal_matrix_view_origin(
+      context, view, element_bytes, &origin_row_elements);
+  if (origin == LOOM_METAL_MATRIX_VIEW_ORIGIN_OTHER) {
+    return false;
+  }
+  // Index of each dimension: static, or the next dynamic index.
+  const int64_t rank = loom_type_rank(view_type);
   const loom_value_slice_t indices = loom_vector_load_indices(load);
   const loom_i64_array_t static_indices =
       loom_attr_as_i64_array(loom_vector_load_static_indices(load));
-  for (iree_host_size_t i = 0; i < static_indices.count; ++i) {
-    if (static_indices.values[i] != INT64_MIN) {
+  if (rank < 1 || rank > 2 ||
+      (static_indices.count != 0 && static_indices.count != (uint64_t)rank)) {
+    return false;
+  }
+  loom_value_id_t dims[2] = {LOOM_VALUE_ID_INVALID, LOOM_VALUE_ID_INVALID};
+  iree_host_size_t next = 0;
+  for (int64_t d = 0; d < rank; ++d) {
+    if (static_indices.count != 0 && static_indices.values[d] != INT64_MIN) {
+      continue;
+    }
+    if (next >= indices.count) {
       return false;
     }
+    dims[d] = loom_value_slice_get(indices, next++);
   }
-  const int64_t rank = loom_type_rank(view_type);
-  if (rank == 1 && indices.count == 1) {
-    return loom_metal_matrix_is_lane_row_offset(
-        context, loom_value_slice_get(indices, 0), out_row_elements);
+  if (next != indices.count) {
+    return false;
   }
-  if (rank != 2 || indices.count != 2 ||
-      loom_type_dim_is_dynamic_at(view_type, 1) ||
-      !loom_metal_matrix_is_subgroup_uniform(
-          context, loom_value_slice_get(indices, 1)) ||
-      !loom_metal_matrix_is_lane_row(context,
-                                     loom_value_slice_get(indices, 0))) {
+  bool uniform[2] = {true, true};
+  for (int64_t d = 0; d < rank; ++d) {
+    uniform[d] = dims[d] == LOOM_VALUE_ID_INVALID ||
+                 loom_metal_matrix_is_subgroup_uniform(context, dims[d]);
+  }
+  if (origin == LOOM_METAL_MATRIX_VIEW_ORIGIN_LANE_ROWS) {
+    if (!uniform[0] || !uniform[1]) {
+      return false;
+    }
+    *out_row_elements = origin_row_elements;
+    return true;
+  }
+  if (rank == 1) {
+    return dims[0] != LOOM_VALUE_ID_INVALID &&
+           loom_metal_matrix_is_lane_row_offset(context, dims[0],
+                                                out_row_elements);
+  }
+  if (loom_type_dim_is_dynamic_at(view_type, 1) || !uniform[1] ||
+      dims[0] == LOOM_VALUE_ID_INVALID ||
+      !loom_metal_matrix_is_lane_row(context, dims[0])) {
     return false;
   }
   *out_row_elements = loom_type_dim_static_size_at(view_type, 1);
