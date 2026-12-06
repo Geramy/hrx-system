@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 // Metal queue timestamps: ticks in the published nanosecond domain, written in
-// queue order after their waits, validated before acceptance, and never
-// written when a dependency fails.
+// queue order after their waits and before GPU work that waits on them,
+// validated before acceptance, and never written when a dependency fails.
 
 #include <time.h>
 
@@ -99,6 +99,42 @@ TEST_P(MetalQueueTimestampTest, OrderedTicksMatchHostClock) {
   EXPECT_LE(words[1], host_end);
   EXPECT_EQ(UINT64_C(0xA57C99E1A57C99E1), words[2]);
   EXPECT_EQ(UINT64_C(0xA57C99E1A57C99E1), words[3]);
+}
+
+// Timestamps queued behind committed GPU work publish committed signals, so GPU
+// work queued behind them is encoded before the host writes the ticks. The
+// copy must still observe both ticks.
+TEST_P(MetalQueueTimestampTest, GpuWorkAfterTimestampsReadsTheirTicks) {
+  const uint64_t host_begin = HostNanoseconds();
+  SemaphoreList chain(device_, {0}, {4});
+  iree_hal_semaphore_t* semaphore = chain.semaphores[0];
+  uint64_t values[4] = {1, 2, 3, 4};
+  iree_hal_semaphore_list_t after_fill = {1, &semaphore, &values[0]};
+  iree_hal_semaphore_list_t after_first = {1, &semaphore, &values[1]};
+  iree_hal_semaphore_list_t after_second = {1, &semaphore, &values[2]};
+  iree_hal_semaphore_list_t after_copy = {1, &semaphore, &values[3]};
+  IREE_ASSERT_OK(iree_hal_queue_fill_linear(
+      queue_, iree_hal_semaphore_list_empty(), after_fill, buffer_, 16, 16,
+      &kGuard, sizeof(kGuard), /*barriers=*/nullptr, IREE_HAL_FILL_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_queue_timestamp(queue_, after_fill, after_first,
+                                          buffer_, 0, /*barriers=*/nullptr,
+                                          IREE_HAL_TIMESTAMP_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_queue_timestamp(queue_, after_first, after_second,
+                                          buffer_, 8, /*barriers=*/nullptr,
+                                          IREE_HAL_TIMESTAMP_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_queue_copy_linear(
+      queue_, after_second, after_copy, buffer_, 0, buffer_, 16, 16,
+      /*barriers=*/nullptr, IREE_HAL_COPY_FLAG_NONE));
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(
+      after_copy, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
+  const uint64_t host_end = HostNanoseconds();
+  const std::vector<uint64_t> words = ReadBufferData<uint64_t>(buffer_);
+  ASSERT_EQ(4u, words.size());
+  EXPECT_LE(host_begin, words[0]);
+  EXPECT_LE(words[0], words[1]);
+  EXPECT_LE(words[1], host_end);
+  EXPECT_EQ(words[0], words[2]);
+  EXPECT_EQ(words[1], words[3]);
 }
 
 TEST_P(MetalQueueTimestampTest, RejectsInvalidTargetBeforeQueueAcceptance) {

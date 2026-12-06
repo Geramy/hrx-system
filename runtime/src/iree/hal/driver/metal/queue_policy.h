@@ -29,9 +29,9 @@ extern "C" {
 // committed when
 //  - a command buffer encoding the signal is committed (GPU operations,
 //    barriers and allocation transactions whose waits are encodable), or
-//  - a bounded host operation (file or transfer) whose waits are all reached
-//    or committed is accepted: it runs as soon as those waits are reached, and
-//    its host signal (or failure) raises the shared event.
+//  - a bounded host operation (file, transfer or timestamp) whose waits are
+//    all reached or committed is accepted: it runs as soon as those waits are
+//    reached, and its host signal (or failure) raises the shared event.
 // Host calls and allocations that may wait on pool capacity are unbounded and
 // never commit a signal they have not yet produced.
 
@@ -44,6 +44,9 @@ typedef enum iree_hal_metal_queue_op_type_e {
   IREE_HAL_METAL_QUEUE_OP_ALLOCA,
   IREE_HAL_METAL_QUEUE_OP_DEALLOCA,
   IREE_HAL_METAL_QUEUE_OP_HOST_FILE,
+  // Queue timestamp: the host samples the GPU clock into the target buffer.
+  // Unlike a host call it runs no caller code and cannot block.
+  IREE_HAL_METAL_QUEUE_OP_HOST_TIMESTAMP,
 } iree_hal_metal_queue_op_type_t;
 
 // State of an operation's waits at submission.

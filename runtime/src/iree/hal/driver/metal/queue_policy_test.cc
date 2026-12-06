@@ -11,10 +11,14 @@
 namespace {
 
 constexpr iree_hal_metal_queue_op_type_t kAllTypes[] = {
-    IREE_HAL_METAL_QUEUE_OP_BARRIER,       IREE_HAL_METAL_QUEUE_OP_GPU,
-    IREE_HAL_METAL_QUEUE_OP_HOST_TRANSFER, IREE_HAL_METAL_QUEUE_OP_HOST_CALL,
-    IREE_HAL_METAL_QUEUE_OP_ALLOCA,        IREE_HAL_METAL_QUEUE_OP_DEALLOCA,
+    IREE_HAL_METAL_QUEUE_OP_BARRIER,
+    IREE_HAL_METAL_QUEUE_OP_GPU,
+    IREE_HAL_METAL_QUEUE_OP_HOST_TRANSFER,
+    IREE_HAL_METAL_QUEUE_OP_HOST_CALL,
+    IREE_HAL_METAL_QUEUE_OP_ALLOCA,
+    IREE_HAL_METAL_QUEUE_OP_DEALLOCA,
     IREE_HAL_METAL_QUEUE_OP_HOST_FILE,
+    IREE_HAL_METAL_QUEUE_OP_HOST_TIMESTAMP,
 };
 
 TEST(QueuePolicyTest, ReadyWaitsIssueInline) {
@@ -53,7 +57,8 @@ TEST(QueuePolicyTest, CommittedWaitsEncodeForDeviceOrderedOperations) {
 TEST(QueuePolicyTest, BoundedHostOperationsCommitTheirSignals) {
   for (iree_hal_metal_queue_op_type_t type :
        {IREE_HAL_METAL_QUEUE_OP_HOST_FILE,
-        IREE_HAL_METAL_QUEUE_OP_HOST_TRANSFER}) {
+        IREE_HAL_METAL_QUEUE_OP_HOST_TRANSFER,
+        IREE_HAL_METAL_QUEUE_OP_HOST_TIMESTAMP}) {
     EXPECT_EQ(
         iree_hal_metal_queue_wait_action(type, IREE_HAL_METAL_WAIT_ENCODABLE),
         IREE_HAL_METAL_WAIT_ACTION_DEFER_COMMITTED)
