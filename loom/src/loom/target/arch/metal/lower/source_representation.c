@@ -9,6 +9,7 @@
 #include "loom/codegen/low/lower/matrix_fragment_representation.h"
 #include "loom/codegen/low/lower/representation_observer.h"
 #include "loom/ops/index/ops.h"
+#include "loom/ops/kernel/ops.h"
 #include "loom/ops/scf/ops.h"
 #include "loom/ops/vector/ops.h"
 #include "loom/target/arch/metal/lower/index.h"
@@ -80,7 +81,7 @@ static void loom_metal_source_representation_observe_unclaimed_operand(
   {op_kind, LOOM_METAL_SOURCE_INDEX_ACTION(LOOM_METAL_INDEX_BOUNDARY_##action), \
    LOOM_LOW_LOWER_REPRESENTATION_BOUNDARY_FLAG_RESULTS}
 
-// Rows are ordered by operation kind: scf, then vector, then index.
+// Rows are ordered by operation kind: scf, vector, index, then kernel.
 static const loom_low_lower_representation_boundary_t
     kMetalSourceRepresentationBoundaries[] = {
         LOOM_METAL_SOURCE_INDEX_BOUNDARY(LOOM_OP_SCF_FOR, LOOP),
@@ -138,19 +139,27 @@ static const loom_low_lower_representation_boundary_t
         LOOM_METAL_SOURCE_INDEX_BOUNDARY(LOOM_OP_INDEX_CTLZI, RESULT),
         LOOM_METAL_SOURCE_INDEX_BOUNDARY(LOOM_OP_INDEX_CTTZI, RESULT),
         LOOM_METAL_SOURCE_INDEX_BOUNDARY(LOOM_OP_INDEX_CTPOPI, RESULT),
+        LOOM_METAL_SOURCE_INDEX_BOUNDARY(LOOM_OP_KERNEL_SUBGROUP_SHUFFLE,
+                                         ARITHMETIC),
+        LOOM_METAL_SOURCE_INDEX_BOUNDARY(LOOM_OP_KERNEL_SUBGROUP_BROADCAST,
+                                         ARITHMETIC),
+        LOOM_METAL_SOURCE_INDEX_BOUNDARY(
+            LOOM_OP_KERNEL_SUBGROUP_BROADCAST_FIRST, ARITHMETIC),
 };
 static const loom_low_lower_representation_boundary_span_t
-    kMetalSourceRepresentationBoundarySpans[LOOM_DIALECT_INDEX -
+    kMetalSourceRepresentationBoundarySpans[LOOM_DIALECT_KERNEL -
                                             LOOM_DIALECT_SCF + 1] = {
         [LOOM_DIALECT_SCF - LOOM_DIALECT_SCF] = {0, 2},
         [LOOM_DIALECT_VECTOR - LOOM_DIALECT_SCF] = {2, 13},
         [LOOM_DIALECT_INDEX - LOOM_DIALECT_SCF] = {15, 20},
+        [LOOM_DIALECT_KERNEL - LOOM_DIALECT_SCF] = {35, 3},
 };
 static_assert(IREE_ARRAYSIZE(kMetalSourceRepresentationBoundaries) ==
-                  2 + 13 + 20,
+                  2 + 13 + 20 + 3,
               "Metal representation spans must cover every boundary");
 static_assert(LOOM_DIALECT_SCF < LOOM_DIALECT_VECTOR &&
-                  LOOM_DIALECT_VECTOR < LOOM_DIALECT_INDEX,
+                  LOOM_DIALECT_VECTOR < LOOM_DIALECT_INDEX &&
+                  LOOM_DIALECT_INDEX < LOOM_DIALECT_KERNEL,
               "Metal representation boundaries are ordered by dialect");
 static_assert((loom_op_kind_t)LOOM_OP_SCF_FOR <
                       (loom_op_kind_t)LOOM_OP_SCF_SELECT &&

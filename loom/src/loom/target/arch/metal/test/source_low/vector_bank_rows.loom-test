@@ -42,3 +42,34 @@ CHECK: %* = select *
 CHECK-NOT: *vector<32xf32>*
 CHECK: %selected = insertelement *, *, 3 : reg<metal.value : vector<4xf32>>
 CHECK: store.device *, %selected {alignment = 4}
+
+// ====
+
+// A multidimensional vector has no AIR carrier of its own, however few lanes it
+// holds, so this bank also travels as one packet per row.
+metal.target<apple9> @target
+
+func.def target(@target) @bank_square(%input: buffer, %output: buffer, %count: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %base = index.constant 0 : offset
+  %source = buffer.view %input[%base] : buffer -> view<16xi32>
+  %destination = buffer.view %output[%base] : buffer -> view<16xi32>
+  %bounded = index.assume %count [range(%count, 1, 4)] : index
+  %loaded = vector.load %source[0] : view<16xi32> -> vector<16xi32>
+  %initial = vector.bitcast %loaded : vector<16xi32> to vector<4x4xi32>
+  %bank = scf.for %r = [%c0 to %bounded step %c1](%state = %initial : vector<4x4xi32>) -> (vector<4x4xi32>) {
+    %row = vector.extract %state[%r] : vector<4x4xi32> -> vector<4xi32>
+    %doubled = vector.addi %row, %row : vector<4xi32>
+    %next = vector.insert %doubled into %state[%r] : vector<4xi32>, vector<4x4xi32>
+    scf.yield %next : vector<4x4xi32>
+  }
+  %flat = vector.bitcast %bank : vector<4x4xi32> to vector<16xi32>
+  vector.store %flat, %destination[0] : vector<16xi32>, view<16xi32>
+  func.return
+}
+
+// ----
+CHECK: ^_bb1(%r: reg<metal.value : index>, *: reg<metal.value : vector<4xi32>>, *: reg<metal.value : vector<4xi32>>):
+CHECK-NOT: *vector<4x4xi32>*
+CHECK: store.device *

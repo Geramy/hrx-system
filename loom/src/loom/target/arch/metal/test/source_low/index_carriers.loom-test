@@ -95,24 +95,23 @@ low.func.def target<metal.air.core>(@target) abi(hal_kernel) @recurrence_keeps_w
 
 // ====
 
-// A rank-2 index iota splits into rows built from index lanes. Index vector
-// lanes hold the native carrier, so the rows are splat and insertelement on
-// vector<3xindex>, then extend lane-wise to i64.
+// Index vector lanes hold the native carrier, so an index iota is splat and
+// insertelement on vector<3xindex>, then extends lane-wise to i64.
 // RUN: with-checks emit source-low output=low
 
 metal.target<apple9> @target
 
 func.def target(@target) @index_vector_lanes(%base: i64, %step: i64, %indices: buffer) {
   %origin = index.constant 0 : offset
-  %output = buffer.view %indices[%origin] : buffer -> view<2x3xi64>
+  %output = buffer.view %indices[%origin] : buffer -> view<3xi64>
   %mask = scalar.constant 255 : i64
   %base_bits = scalar.andi %base, %mask : i64
   %step_bits = scalar.andi %step, %mask : i64
   %index_base = index.cast %base_bits : i64 to index
   %index_step = index.cast %step_bits : i64 to index
-  %values = vector.iota %index_base step %index_step : vector<2x3xindex>
-  %wide = vector.index_cast %values : vector<2x3xindex> to vector<2x3xi64>
-  vector.store %wide, %output[0, 0] : vector<2x3xi64>, view<2x3xi64>
+  %values = vector.iota %index_base step %index_step : vector<3xindex>
+  %wide = vector.index_cast %values : vector<3xindex> to vector<3xi64>
+  vector.store %wide, %output[0] : vector<3xi64>, view<3xi64>
   func.return
 }
 

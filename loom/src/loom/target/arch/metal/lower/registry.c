@@ -52,6 +52,7 @@ bool loom_metal_source_type_is_value(loom_type_t source_type) {
     return loom_metal_scalar_type_is_value(loom_type_element_type(source_type));
   }
   if (!loom_type_is_vector(source_type) ||
+      loom_type_rank(source_type) != 1 ||
       !loom_type_is_all_static(source_type)) {
     return false;
   }

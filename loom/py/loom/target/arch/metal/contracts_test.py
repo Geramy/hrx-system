@@ -20,6 +20,7 @@ from loom.target.contracts import (
     DescriptorEmitForm,
     DescriptorMatrixRule,
     DescriptorRule,
+    Guard,
     GuardKind,
     RecipeRule,
     SourceMemoryAddressBase,
@@ -257,6 +258,9 @@ def test_subgroup_shuffles_require_full_width_and_lower_used_validity():
     for rule in rules:
         kinds = {guard.kind for guard in rule.guards}
         emitted = [emit.descriptor.key for emit in rule.emit]
+        if emitted[-1] in ("metal.sext", "metal.trunc"):
+            # An index result whose carrier differs from the exchanged one.
+            emitted.pop()
         if GuardKind.VALUE_I64_EQUALS_TARGET_SUBGROUP_SIZE not in kinds:
             # A narrower width needs a constant XOR that stays in its cluster.
             assert emitted == ["metal.simd.shuffle_xor"]
@@ -276,6 +280,15 @@ def test_subgroup_shuffles_require_full_width_and_lower_used_validity():
         else:
             # A used validity result is computed by the companion descriptor.
             assert emitted == [emitted[0], f"{emitted[0]}_valid"]
+
+
+def test_subgroup_sums_reject_preserved_subnormals():
+    for source_op in (kernel.kernel_subgroup_reduce, kernel.kernel_subgroup_scan):
+        for rule in _rules(source_op):
+            rejects_preserve = (
+                Guard.instance_flags_has_none("math", "preserve") in rule.guards
+            )
+            assert rejects_preserve == (_enum_guard(rule, "kind") in ("addf", "mulf"))
 
 
 def test_atomics_forward_every_ordering_to_the_emitter():

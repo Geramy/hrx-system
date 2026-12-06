@@ -28,7 +28,6 @@ _METAL_EXECUTION_EXCLUDES = {}
 # emulation, so records that observe f32 or bf16 subnormals fail with
 # EXPECT/002 or EXPECT/006.
 _METAL_EXECUTION_XFAILS = {
-    "control/loop/vector_recurrence.loom:@dynamic_row_bank_values": "TARGET/002",
     "function/buffer/arguments.loom:@buffer_extent_values": "TARGET/001",
     "function/buffer/call_overflow.loom:@buffer_overflow_values": "TARGET/001",
     "function/buffer/calls.loom:@buffer_call_values": "LOWERING/044",
@@ -40,9 +39,7 @@ _METAL_EXECUTION_XFAILS = {
     "kernel/subgroup/reduce.loom:@subgroup_extended_reduction_values": "TARGET/002",
     "kernel/subgroup/reduce.loom:@subgroup_packet_reduction_values": "TARGET/002,TARGET/004",
     "kernel/subgroup/scan.loom:@subgroup_scan_wide_extrema_values": "TARGET/002",
-    "kernel/subgroup/transport.loom:@subgroup_transport_address_5_values": "TARGET/001,TARGET/002",
     "kernel/subgroup/transport.loom:@subgroup_transport_f64_values": "TARGET/002",
-    "kernel/subgroup/transport.loom:@subgroup_transport_f8e4m3_wide_values": "TARGET/002",
     "kernel/subgroup/transport.loom:@subgroup_transport_uniform_values": "TARGET/033",
     "kernel/workgroup/reduce_partial.loom:@workgroup_reduce_partial_float_values": "TARGET/032",
     "kernel/workgroup/reduce_tree.loom:@workgroup_tree_extrema_type_values": "TARGET/002",

@@ -1238,7 +1238,7 @@ def _float8_narrowing_rules() -> tuple[DescriptorRule, ...]:
 
 def _vector_lane_rules() -> tuple[DescriptorRule, ...]:
     rules: list[DescriptorRule] = []
-    for element in _PAYLOAD_ELEMENTS:
+    for element in (*_PAYLOAD_ELEMENTS, "offset"):
         rules.extend(_vector_lane_element_rules(element))
     # Index vector lanes hold the native carrier (lower/registry.c maps index
     # vectors to i32 lanes), so a wide scalar entering a lane truncates and a
@@ -2248,11 +2248,13 @@ _COLLECTIVE_ELEMENTS = (
     "f32",
     *_FLOAT8_ELEMENTS,
 )
+# Offsets are i64 and index vector lanes i32. A scalar index may have either
+# carrier (_index_carrier_rules).
 _COLLECTIVE_VALUE_TYPES = (
-    Scalar(_COLLECTIVE_ELEMENTS),
+    Scalar((*_COLLECTIVE_ELEMENTS, "offset")),
     # A 1-lane vector is carried as its scalar and exchanged as one.
-    Vector(_COLLECTIVE_ELEMENTS, lanes=1),
-    _vector(_COLLECTIVE_ELEMENTS),
+    Vector((*_COLLECTIVE_ELEMENTS, "index", "offset"), lanes=1),
+    _vector((*_COLLECTIVE_ELEMENTS, "index", "offset")),
 )
 
 _SHUFFLE_MODES = (
@@ -2288,10 +2290,10 @@ _SUBGROUP_REDUCTIONS = (
 )
 
 
-def _subgroup_rules() -> tuple[DescriptorRule, ...]:
+def _lane_exchange_rules(value_types: tuple[TypePattern, ...]) -> tuple[DescriptorRule, ...]:
     rules: list[DescriptorRule] = []
     for mode, key in _SHUFFLE_MODES:
-        for value_type in _COLLECTIVE_VALUE_TYPES:
+        for value_type in value_types:
             rules.append(
                 _direct(
                     kernel.kernel_subgroup_shuffle,
@@ -2341,7 +2343,7 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
     # XOR with a constant below a power-of-two width stays inside the lane's
     # cluster of that width, so it names the same lane at the full width.
     for width in _XOR_CLUSTER_WIDTHS:
-        for value_type in _COLLECTIVE_VALUE_TYPES:
+        for value_type in value_types:
             rules.append(
                 _direct(
                     kernel.kernel_subgroup_shuffle,
@@ -2363,7 +2365,7 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                     priority=1,
                 )
             )
-    for value_type in _COLLECTIVE_VALUE_TYPES:
+    for value_type in value_types:
         rules.append(
             _direct(
                 kernel.kernel_subgroup_broadcast,
@@ -2393,6 +2395,36 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                 operands={"value": "value"},
             )
         )
+    return tuple(rules)
+
+
+def _index_exchange_rules() -> tuple[DescriptorRule, ...]:
+    # Carrier variants take four priorities for each one of the rule.
+    return tuple(
+        replace(variant, priority=4 * rule.priority + variant.priority)
+        for rule in _lane_exchange_rules((_INDEX,))
+        for variant in _index_carrier_rules(rule)
+    )
+
+
+def _collective_math_guards(kind: str) -> tuple[Guard, ...]:
+    # SIMD-group sums and products flush f32 subnormals, so they do not provide
+    # the source-format arithmetic that preserve requires. Extrema keep their
+    # semantics either way.
+    if kind not in ("addf", "mulf"):
+        return ()
+    return (Guard.instance_flags_has_none("math", "preserve"),)
+
+
+def _subgroup_rules() -> tuple[DescriptorRule, ...]:
+    rules: list[DescriptorRule] = [
+        # These precede the index rules, so that a diagnostic lists their types.
+        *(
+            replace(rule, priority=rule.priority + 8)
+            for rule in _lane_exchange_rules(_COLLECTIVE_VALUE_TYPES)
+        ),
+        *_index_exchange_rules(),
+    ]
     for kind, operation, elements in _SUBGROUP_REDUCTIONS:
         # A 1-lane vector is carried as its scalar and reduced as one.
         for value_type in (
@@ -2408,6 +2440,7 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                     guards=(
                         Guard.enum_attr_equals("kind", kind),
                         Guard.target_whole_subgroup("cluster_size", "cluster_stride"),
+                        *_collective_math_guards(kind),
                     ),
                 )
             )
@@ -2430,6 +2463,7 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                         Guard.enum_attr_equals("mode", mode),
                         Guard.enum_attr_equals("direction", "forward"),
                         Guard.target_whole_subgroup("cluster_size", "cluster_stride"),
+                        *_collective_math_guards(kind),
                     ),
                 )
             )

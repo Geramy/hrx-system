@@ -141,3 +141,89 @@ low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, 
   store.device %44, %second {alignment = 2}
   return
 }
+
+// ====
+// RUN: with-checks emit source-low output=low
+
+// An index that may need 64 bits is exchanged whole and keeps its wide carrier.
+metal.target<apple9> @target
+
+kernel.def target(@target) @exchange_wide_index() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<32xi64>
+  %out = buffer.view %output[%origin] : buffer -> view<32xi64>
+  %value = view.load %in[%lane] : view<32xi64> -> i64
+  %address = index.cast %value : i64 to index
+  %source = scalar.constant 3 : i32
+  %named = kernel.subgroup.broadcast %address from %source : index, i32
+  %result = index.cast %named : index to i64
+  view.store %result, %out[%lane] : i64, view<32xi64>
+  kernel.return
+}
+
+// ----
+CHECK: %named = simd.broadcast.uniform *, %source : reg<metal.value : i64>
+CHECK-NOT: trunc %named
+CHECK: store.device *
+
+// ====
+// RUN: with-checks emit source-low output=low
+
+// Offsets and index vectors are exchanged in their own carriers.
+metal.target<apple9> @target
+
+kernel.def target(@target) @exchange_addresses() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<32x4xi32>
+  %out = buffer.view %output[%origin] : buffer -> view<2x32x4xi32>
+  %words = vector.load %in[%lane, 0] : view<32x4xi32> -> vector<4xi32>
+  %indices = vector.index_cast %words : vector<4xi32> to vector<4xindex>
+  %offsets = vector.index_cast %words : vector<4xi32> to vector<4xoffset>
+  %source = scalar.constant 3 : i32
+  %named = kernel.subgroup.broadcast %indices from %source : vector<4xindex>, i32
+  %first = kernel.subgroup.broadcast.first %offsets : vector<4xoffset>
+  %named_words = vector.index_cast %named : vector<4xindex> to vector<4xi32>
+  %first_words = vector.index_cast %first : vector<4xoffset> to vector<4xi32>
+  vector.store %named_words, %out[0, %lane, 0] : vector<4xi32>, view<2x32x4xi32>
+  vector.store %first_words, %out[1, %lane, 0] : vector<4xi32>, view<2x32x4xi32>
+  kernel.return
+}
+
+// ----
+CHECK: %named = simd.broadcast.uniform %indices, %source : reg<metal.value : vector<4xindex>>
+CHECK: %first = simd.broadcast_first %offsets : reg<metal.value : vector<4xoffset>>
+
+// ====
+// RUN: pass source-to-low
+
+// Apple GPUs flush f32 subnormals in SIMD-group sums and products.
+metal.target<apple9> @target
+
+kernel.def target(@target) @rejects_preserved_sum() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %in = buffer.view %input[%origin] : buffer -> view<32xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<32xf32>
+  %value = view.load %in[%lane] : view<32xf32> -> f32
+  // ERROR@+1: TARGET/003 {constraint_key="has_none.preserve"}
+  %sum = kernel.subgroup.reduce<addf, preserve> %value : f32
+  view.store %sum, %out[%lane] : f32, view<32xf32>
+  kernel.return
+}

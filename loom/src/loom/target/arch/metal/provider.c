@@ -393,6 +393,17 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
         .first_operand_element_types = LOOM_SCALAR_TYPE_SET_I1,
         .legalize = loom_kernel_target_legalize_subgroup_predicate,
     },
+    // A payload without an AIR carrier broadcasts packet by packet.
+    {
+        .flags = LOOM_TARGET_LEGALIZER_ENTRY_FLAG_REQUIRE_CONTRACT_REJECTION,
+        .root_kind = LOOM_OP_KERNEL_SUBGROUP_BROADCAST,
+        .legalize = loom_kernel_target_legalize_subgroup_packets,
+    },
+    {
+        .flags = LOOM_TARGET_LEGALIZER_ENTRY_FLAG_REQUIRE_CONTRACT_REJECTION,
+        .root_kind = LOOM_OP_KERNEL_SUBGROUP_BROADCAST_FIRST,
+        .legalize = loom_kernel_target_legalize_subgroup_packets,
+    },
     {
         .root_kind = LOOM_OP_VECTOR_LOAD,
         .legalize = loom_metal_legalize_vector_memory,
