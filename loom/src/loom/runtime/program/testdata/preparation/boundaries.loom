@@ -30,6 +30,8 @@ func.decl import("prepare") @host_storage(%bytes: i64, %alignment: i64) -> (i32)
 
 func.decl import("prepare") @feedback(%bytes: i64) -> (i32)
 
+func.decl import("prepare") @sequence(%first: i32, %second: i32) -> (i32)
+
 func.def public @declare_storage(%bytes: i64, %alignment: i64) -> (i32) {
   %ordinal = func.call @storage(%bytes, %alignment) : (i64, i64) -> (i32)
   func.return %ordinal : i32
@@ -423,5 +425,79 @@ func.decl import("prepare") @request_storage(%capacity: i64, %root: buffer)
 
 func.def public @declare_request_storage(%capacity: i64, %root: buffer) {
   func.call @request_storage(%capacity, %root) : (i64, buffer)
+  func.return
+}
+
+// Two command stages recorded back to back; the sequence names them in order.
+func.def public @stage_sequence() {
+  %first_root = buffer.constant utf8("first_root") : buffer
+  %second_root = buffer.constant utf8("second_root") : buffer
+  %first_tag = scalar.constant 1 : i64
+  %second_tag = scalar.constant 2 : i64
+  %first = func.call @stage(%first_root, %first_tag) : (buffer, i64) -> (i32)
+  %second = func.call @stage(%second_root, %second_tag) : (buffer, i64) -> (i32)
+  %sequence = func.call @sequence(%first, %second) : (i32, i32) -> (i32)
+  func.return
+}
+
+func.def public @stage_sequence_swapped() {
+  %first_root = buffer.constant utf8("first_root") : buffer
+  %second_root = buffer.constant utf8("second_root") : buffer
+  %first_tag = scalar.constant 1 : i64
+  %second_tag = scalar.constant 2 : i64
+  %first = func.call @stage(%first_root, %first_tag) : (buffer, i64) -> (i32)
+  %second = func.call @stage(%second_root, %second_tag) : (buffer, i64) -> (i32)
+  %sequence = func.call @sequence(%second, %first) : (i32, i32) -> (i32)
+  func.return
+}
+
+func.def public @sequence_of_direct() {
+  %root = buffer.constant utf8("stage_root") : buffer
+  %tag = scalar.constant 0 : i64
+  %command = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %direct = func.call @dispatch(%root, %tag) : (buffer, i64) -> (i32)
+  %sequence = func.call @sequence(%command, %direct) : (i32, i32) -> (i32)
+  func.return
+}
+
+func.def public @sequence_of_missing() {
+  %root = buffer.constant utf8("stage_root") : buffer
+  %tag = scalar.constant 0 : i64
+  %command = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %missing = scalar.constant 5 : i32
+  %sequence = func.call @sequence(%command, %missing) : (i32, i32) -> (i32)
+  func.return
+}
+
+func.def public @sequence_of_sequence() {
+  %root = buffer.constant utf8("stage_root") : buffer
+  %tag = scalar.constant 0 : i64
+  %first = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %second = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %inner = func.call @sequence(%first, %second) : (i32, i32) -> (i32)
+  %outer = func.call @sequence(%inner, %first) : (i32, i32) -> (i32)
+  func.return
+}
+
+func.def public @sequence_config() {
+  %root = buffer.constant utf8("stage_root") : buffer
+  %tag = scalar.constant 0 : i64
+  %first = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %second = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %sequence = func.call @sequence(%first, %second) : (i32, i32) -> (i32)
+  %key = buffer.constant utf8("feature.enabled") : buffer
+  %value = buffer.constant utf8("true") : buffer
+  func.call @config(%sequence, %key, %value) : (i32, buffer, buffer)
+  func.return
+}
+
+func.def public @sequence_workspace_limit() {
+  %root = buffer.constant utf8("stage_root") : buffer
+  %tag = scalar.constant 0 : i64
+  %first = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %second = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %sequence = func.call @sequence(%first, %second) : (i32, i32) -> (i32)
+  %bytes = scalar.constant 4096 : i64
+  func.call @workspace_limit(%sequence, %bytes) : (i32, i64)
   func.return
 }

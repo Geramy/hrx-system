@@ -45,6 +45,26 @@ loom_cc_library(
     ],
 )
 
+# Executes hand-built transfer programs on the task device by default;
+# --hal_device selects another registered driver.
+loom_cc_test(
+    name = "hal_command_buffer_test",
+    srcs = ["hal_command_buffer_test.cc"],
+    deps = [
+        ":hal_command_buffer",
+        ":program",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base:core_headers",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/driver",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
 loom_cc_test(
     name = "program_test",
     srcs = ["program_test.cc"],

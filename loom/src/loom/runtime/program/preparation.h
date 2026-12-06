@@ -55,6 +55,9 @@ bool loom_runtime_preparation_parameter_equal(
 typedef enum loom_runtime_preparation_stage_kind_e {
   LOOM_RUNTIME_PREPARATION_STAGE_COMMAND = 0,
   LOOM_RUNTIME_PREPARATION_STAGE_DISPATCH = 1,
+  // Earlier command stages recorded back to back into one command buffer.
+  // Nothing is compiled for the stage itself; see `sequence` below.
+  LOOM_RUNTIME_PREPARATION_STAGE_SEQUENCE = 2,
 } loom_runtime_preparation_stage_kind_t;
 
 // Immutable stage declaration produced by a model's source program.
@@ -73,6 +76,10 @@ typedef struct loom_runtime_preparation_stage_t {
   iree_host_size_t parameter_count;
   // Owned checkpoint declarations in source registration order.
   const loom_runtime_preparation_parameter_t* parameters;
+  // For a sequence: capture-local indices of the earlier command stages it
+  // records, in execution order. Its model buffers are the first stage's
+  // followed by the second's. Unused by other kinds.
+  uint32_t sequence[2];
 } loom_runtime_preparation_stage_t;
 
 // Declarations with no device or VM ownership after construction.
@@ -159,6 +166,8 @@ enum loom_runtime_preparation_flag_bits_e {
   LOOM_RUNTIME_PREPARATION_FLAG_FEEDBACK = 1u << 4,
   // Allows retained request ranges when the service owns range admission.
   LOOM_RUNTIME_PREPARATION_FLAG_REQUEST_STORAGE = 1u << 5,
+  // Allows stage sequences when the service records and binds them.
+  LOOM_RUNTIME_PREPARATION_FLAG_STAGE_SEQUENCES = 1u << 6,
 };
 typedef uint32_t loom_runtime_preparation_flags_t;
 
@@ -191,6 +200,7 @@ void loom_runtime_preparation_module_recycle(
 // |arguments|. The source imports runner-private "prepare" capabilities:
 //   stage(buffer root, i64 tag) -> i32 stage
 //   dispatch(buffer root, i64 tag) -> i32 stage
+//   sequence(i32 first, i32 second) -> i32 stage
 //   config(i32 stage, buffer key, buffer value)
 //   config_i64(i32 stage, buffer key, i64 value)
 //   workspace_limit(i32 stage, i64 bytes)
@@ -241,6 +251,13 @@ void loom_runtime_preparation_module_recycle(
 // any returned references. The source program is destroyed before return.
 // dispatch declares a buffer-only kernel with a source-specialized launch
 // configuration. stage declares a command program with parameter reflection.
+// sequence declares a stage executing two distinct command stages, declared
+// earlier in the same capture, back to back in one submission with a full
+// barrier between them. Each keeps its own compiled code, configuration,
+// parameters, push constants and private workspace; its model buffers are the
+// first stage's followed by the second's. It accepts no configuration,
+// parameters or workspace limit of its own and requires the stage-sequence
+// capability.
 // No device compilation, allocation or parameter IO occurs here.
 // flags selects declaration capabilities; unsupported declarations fail at
 // their source call. memory_forecast selects one host entry in the control
@@ -336,10 +353,11 @@ iree_string_view_t loom_runtime_preparation_bind_parameters(
 bool loom_runtime_preparation_equal(const loom_runtime_preparation_t* lhs,
                                     const loom_runtime_preparation_t* rhs);
 
-// Exact compiler inputs in declaration order: product kind, root, and config
-// spelling. Checkpoint identity, selection tags, and workspace limits do not
-// specialize code. A consumer reusing these products still checks the new
-// declaration's workspace limit and binds its selected checkpoint storage.
+// Exact compiler inputs in declaration order: product kind, root, config
+// spelling and sequence elements. Checkpoint identity, selection tags, and
+// workspace limits do not specialize code. A consumer reusing these products
+// still checks the new declaration's workspace limit and binds its selected
+// checkpoint storage.
 bool loom_runtime_preparation_code_equal(const loom_runtime_preparation_t* lhs,
                                          const loom_runtime_preparation_t* rhs);
 

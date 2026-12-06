@@ -29,6 +29,9 @@ typedef struct loom_serve_text_stage_t {
   uint32_t fixed_buffer_count;
   // Owned views of immutable parameter groups, in reflected fixed-root order.
   iree_hal_buffer_t** fixed_buffers;
+  // For a stage sequence: the two earlier command stages of the same table
+  // recorded back to back into |command|; NULL for compiled stages.
+  const struct loom_serve_text_stage_t* sequence[2];
 } loom_serve_text_stage_t;
 
 // Checkpoint domains shared by every stage and retained by one model residency.

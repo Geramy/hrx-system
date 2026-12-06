@@ -84,6 +84,43 @@ iree_status_t loom_cmd_program_hal_command_buffer_create_repeated(
     iree_allocator_t scratch_allocator,
     iree_hal_command_buffer_t** out_command_buffer);
 
+// One distinct program recorded by
+// loom_cmd_program_hal_command_buffer_create_sequence.
+typedef struct loom_cmd_program_hal_sequence_element_t {
+  // Parsed program, borrowed only while recording.
+  const loom_cmd_program_t* program;
+  // Number of fixed roots; must match the program's requirements.
+  iree_host_size_t fixed_buffer_count;
+  // Fixed roots in the program's dense requirement order.
+  const iree_hal_buffer_binding_t* fixed_bindings;
+  // Binding-table slot added to every rebindable root index of this program.
+  uint32_t binding_table_base;
+  // Number of entries; must match the program's requirements.
+  iree_host_size_t entry_count;
+  // Program-local entries in dense requirement order.
+  const loom_cmd_program_hal_entry_t* entries;
+} loom_cmd_program_hal_sequence_element_t;
+
+// Records |element_count| complete programs, in order, into one reusable HAL
+// command buffer so that one queue submission executes all of them. Each
+// program keeps its own fixed roots, entries, push constants and rebindable
+// slots [binding_table_base, binding_table_base + rebindable_binding_count);
+// slot ranges may not overlap and |binding_capacity| covers all of them.
+// Before the first wave of every later program the recording places a full
+// execution and memory barrier from all command-process, dispatch and transfer
+// work to the same stages with every access scope, so each program observes
+// all writes of the programs before it exactly as a separately submitted
+// command buffer would. One external acquire precedes the first program and
+// one release follows the last. Other contracts match
+// loom_cmd_program_hal_command_buffer_create.
+iree_status_t loom_cmd_program_hal_command_buffer_create_sequence(
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, iree_host_size_t binding_capacity,
+    iree_host_size_t element_count,
+    const loom_cmd_program_hal_sequence_element_t* elements,
+    iree_allocator_t scratch_allocator,
+    iree_hal_command_buffer_t** out_command_buffer);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

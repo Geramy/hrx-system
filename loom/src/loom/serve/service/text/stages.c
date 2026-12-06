@@ -60,6 +60,30 @@ static iree_status_t loom_serve_text_check_layouts(
       &first->parameters[0];
   for (iree_host_size_t i = 0; i < stage_count; ++i) {
     const loom_cmd_program_t* program = stages[i].program;
+    if (stages[i].sequence[0]) {
+      if (i < shared_count) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "shared stages cannot be stage sequences");
+      }
+      uint32_t binding_count = 0;
+      for (int j = 0; j < 2; ++j) {
+        const loom_cmd_program_t* element = stages[i].sequence[j]->program;
+        if (!element) {
+          return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                  "stage sequence %zu needs command stages", i);
+        }
+        binding_count +=
+            element->requirements.rebindable_binding_count -
+            (element->requirements.transient.required_byte_length != 0);
+      }
+      if (binding_count > TEXT_RUNNER_BINDING_CAPACITY) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "stage sequence %zu exceeds the runner "
+                                "binding capacity",
+                                i);
+      }
+      continue;
+    }
     if (!program) {
       if (i < shared_count) {
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -116,13 +140,27 @@ static iree_status_t loom_serve_text_check_layouts(
 }
 
 static iree_status_t loom_serve_text_stages_initialize(
-    iree_host_size_t stage_count, loom_serve_text_stage_t* stages,
-    iree_allocator_t host_allocator, iree_host_size_t* out_root_count) {
+    const loom_runtime_preparation_t* preparation, iree_host_size_t stage_count,
+    loom_serve_text_stage_t* stages, iree_allocator_t host_allocator,
+    iree_host_size_t* out_root_count) {
   iree_status_t status = iree_ok_status();
   *out_root_count = 0;
   for (iree_host_size_t i = 0; i < stage_count && iree_status_is_ok(status);
        ++i) {
     loom_serve_text_stage_t* stage = &stages[i];
+    const loom_runtime_preparation_stage_t* declaration =
+        loom_runtime_preparation_stage(preparation, i);
+    if (declaration->kind == LOOM_RUNTIME_PREPARATION_STAGE_SEQUENCE) {
+      // Preparation admits only earlier command stages of the same capture.
+      for (int j = 0; j < 2; ++j) {
+        if (declaration->sequence[j] >= i) {
+          return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                  "stage sequence %zu names a later stage", i);
+        }
+        stage->sequence[j] = &stages[declaration->sequence[j]];
+      }
+      continue;
+    }
     const uint32_t count =
         stage->program ? stage->program->requirements.fixed_buffer_count : 0;
     if (count) {
@@ -148,7 +186,7 @@ iree_status_t loom_serve_text_stages_bind(
     iree_allocator_t host_allocator) {
   iree_host_size_t root_count = 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_stages_initialize(
-      stage_count, stages, host_allocator, &root_count));
+      preparation, stage_count, stages, host_allocator, &root_count));
   IREE_RETURN_IF_ERROR(loom_serve_text_check_layouts(preparation, shared_count,
                                                      stage_count, stages));
   IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(host_allocator, root_count,
@@ -226,7 +264,7 @@ iree_status_t loom_serve_text_stages_rebind(
     iree_allocator_t host_allocator) {
   iree_host_size_t root_count = 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_stages_initialize(
-      stage_count, stages, host_allocator, &root_count));
+      preparation, stage_count, stages, host_allocator, &root_count));
   IREE_RETURN_IF_ERROR(loom_serve_text_check_layouts(preparation, shared_count,
                                                      stage_count, stages));
   for (iree_host_size_t i = 0; i < stage_count; ++i) {
@@ -319,6 +357,16 @@ static void loom_serve_text_record_execute(loomc_task_t* base,
       task->status = loom_runtime_jit_stage_record(
           stage->compiled, job->queue_family, job->mode, NULL,
           stage->fixed_buffers, &stage->command);
+    } else if (stage->sequence[0]) {
+      // Elements' fixed roots are bound before recording starts; their own
+      // commands may still be recording concurrently and are not read here.
+      const loom_runtime_jit_stage_t* elements[2] = {
+          stage->sequence[0]->compiled, stage->sequence[1]->compiled};
+      iree_hal_buffer_t* const* fixed_buffers[2] = {
+          stage->sequence[0]->fixed_buffers, stage->sequence[1]->fixed_buffers};
+      task->status = loom_runtime_jit_stage_record_sequence(
+          IREE_ARRAYSIZE(elements), elements, fixed_buffers, job->queue_family,
+          job->mode, &stage->command);
     }
   }
   if (!iree_status_is_ok(task->status)) {
@@ -382,6 +430,25 @@ iree_status_t loom_serve_text_stages_record_async(
 
 loom_runtime_stage_t loom_serve_text_stage_binding(
     const loom_serve_text_stage_t* stage) {
+  if (stage->sequence[0]) {
+    const loom_cmd_program_requirements_t* first =
+        &stage->sequence[0]->program->requirements;
+    const loom_cmd_program_requirements_t* second =
+        &stage->sequence[1]->program->requirements;
+    const uint16_t first_count =
+        (uint16_t)(first->rebindable_binding_count -
+                   (first->transient.required_byte_length != 0));
+    const uint16_t second_count =
+        (uint16_t)(second->rebindable_binding_count -
+                   (second->transient.required_byte_length != 0));
+    return (loom_runtime_stage_t){
+        .command_buffer = stage->command,
+        .binding_count = first_count + second_count,
+        .transient = first->transient,
+        .sequence = {.binding_count = second_count,
+                     .transient = second->transient},
+    };
+  }
   if (!stage->program) {
     loom_runtime_dispatch_t* dispatch =
         loom_runtime_jit_stage_dispatch(stage->compiled);

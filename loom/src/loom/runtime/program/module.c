@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "iree/base/alignment.h"
 #include "iree/vm/reflection.h"
 
 typedef struct loom_runtime_module_t {
@@ -83,6 +84,70 @@ static void loom_runtime_module_destroy(iree_vm_module_t* base) {
   iree_allocator_free(module->host_allocator, module);
 }
 
+static uint64_t loom_runtime_module_align(uint64_t value, uint64_t alignment) {
+  return alignment > 1 ? iree_align_uint64(value, alignment) : value;
+}
+
+loom_runtime_stage_layout_t loom_runtime_stage_layout(
+    const loom_runtime_stage_t* stage) {
+  loom_runtime_stage_layout_t layout = {0};
+  const uint16_t second_count = stage->sequence.binding_count;
+  const uint16_t first_count = stage->binding_count - second_count;
+  const loom_cmd_program_transient_requirement_t* transients[2] = {
+      &stage->transient, &stage->sequence.transient};
+  const uint16_t counts[2] = {first_count, second_count};
+  uint16_t slot_base = 0;
+  uint64_t offset = 0;
+  uint64_t alignment = 0;
+  for (int i = 0; i < 2; ++i) {
+    const loom_cmd_program_transient_requirement_t* transient = transients[i];
+    const bool has_workspace = transient->required_byte_length != 0;
+    if (has_workspace) {
+      offset = loom_runtime_module_align(offset, transient->minimum_alignment);
+      layout.workspaces[i].slot =
+          slot_base + (uint16_t)iree_min(transient->binding_index, counts[i]);
+      layout.workspaces[i].offset = offset;
+      layout.workspaces[i].length = transient->required_byte_length;
+      offset += transient->required_byte_length;
+      alignment = iree_max(alignment, transient->minimum_alignment);
+    }
+    slot_base += counts[i] + has_workspace;
+  }
+  layout.table_count = slot_base;
+  layout.workspace = iree_hal_make_pool_reservation_request(offset, alignment);
+  return layout;
+}
+
+uint16_t loom_runtime_stage_binding_slot(const loom_runtime_stage_t* stage,
+                                         uint16_t index) {
+  const uint16_t first_count =
+      stage->binding_count - stage->sequence.binding_count;
+  const bool first_workspace = stage->transient.required_byte_length != 0;
+  if (index < first_count) {
+    return index + (first_workspace && index >= stage->transient.binding_index);
+  }
+  const uint16_t local = index - first_count;
+  const bool second_workspace =
+      stage->sequence.transient.required_byte_length != 0;
+  return first_count + first_workspace + local +
+         (second_workspace && local >= stage->sequence.transient.binding_index);
+}
+
+// A sequence is a recorded command whose second program's buffers are a
+// suffix of the stage's buffers.
+static iree_status_t loom_runtime_module_check_sequence(
+    const loom_runtime_stage_t* stage) {
+  const bool is_sequence = stage->sequence.binding_count != 0 ||
+                           stage->sequence.transient.required_byte_length != 0;
+  if (is_sequence && (!stage->command_buffer || stage->dispatch ||
+                      stage->sequence.binding_count > stage->binding_count)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "stage sequence requires a recorded command whose "
+                            "second program's buffers follow the first's");
+  }
+  return iree_ok_status();
+}
+
 static iree_status_t loom_runtime_module_execute(
     const loom_runtime_module_t* module,
     const iree_vm_module_function_start_params_t* params, uint64_t* out_value) {
@@ -100,7 +165,8 @@ static iree_status_t loom_runtime_module_execute(
   }
   iree_hal_buffer_binding_t* bindings =
       (iree_hal_buffer_binding_t*)params->execution.process_storage;
-  const bool has_workspace = stage->transient.required_byte_length != 0;
+  const loom_runtime_stage_layout_t layout = loom_runtime_stage_layout(stage);
+  const bool has_workspace = layout.workspace.allocation_size != 0;
   iree_status_t status = iree_ok_status();
   for (uint16_t i = 0; i < stage->binding_count && iree_status_is_ok(status);
        ++i) {
@@ -113,28 +179,28 @@ static iree_status_t loom_runtime_module_execute(
       status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                                 "runner stage buffer %u is null", i);
     } else {
-      const uint16_t slot =
-          i + (has_workspace && i >= stage->transient.binding_index);
-      bindings[slot] = (iree_hal_buffer_binding_t){
-          buffer, 0, iree_hal_buffer_byte_length(buffer)};
+      bindings[loom_runtime_stage_binding_slot(stage, i)] =
+          (iree_hal_buffer_binding_t){buffer, 0,
+                                      iree_hal_buffer_byte_length(buffer)};
     }
   }
+  // One queue allocation serves every program of the stage; a sequence binds
+  // each program's private workspace to its own disjoint range.
   iree_hal_buffer_t* workspace = NULL;
   if (iree_status_is_ok(status) && has_workspace) {
-    const iree_hal_pool_reservation_request_t request = {
-        .allocation_size = stage->transient.required_byte_length,
-        .min_alignment = stage->transient.minimum_alignment,
-    };
-    status = loom_runtime_execution_alloca(module->execution, 1, &request,
-                                           &workspace);
-    if (iree_status_is_ok(status)) {
-      bindings[stage->transient.binding_index] = (iree_hal_buffer_binding_t){
-          workspace, 0, stage->transient.required_byte_length};
+    status = loom_runtime_execution_alloca(module->execution, 1,
+                                           &layout.workspace, &workspace);
+    for (int i = 0; i < 2 && iree_status_is_ok(status); ++i) {
+      if (layout.workspaces[i].length) {
+        bindings[layout.workspaces[i].slot] =
+            (iree_hal_buffer_binding_t){workspace, layout.workspaces[i].offset,
+                                        layout.workspaces[i].length};
+      }
     }
   }
   if (iree_status_is_ok(status)) {
-    const iree_hal_buffer_binding_table_t table = {
-        stage->binding_count + has_workspace, bindings};
+    const iree_hal_buffer_binding_table_t table = {layout.table_count,
+                                                   bindings};
     if (stage->dispatch) {
       iree_hal_buffer_ref_t* scratch =
           (iree_hal_buffer_ref_t*)((uint8_t*)params->execution.process_storage +
@@ -305,10 +371,13 @@ iree_status_t loom_runtime_module_bind_stages(
                               "replacement stage %zu exceeds binding capacity",
                               i);
     }
+    IREE_RETURN_IF_ERROR(loom_runtime_module_check_sequence(&stages[i]));
+    const loom_runtime_stage_layout_t layout =
+        loom_runtime_stage_layout(&stages[i]);
     workspace_length =
-        iree_max(workspace_length, stages[i].transient.required_byte_length);
+        iree_max(workspace_length, layout.workspace.allocation_size);
     workspace_alignment =
-        iree_max(workspace_alignment, stages[i].transient.minimum_alignment);
+        iree_max(workspace_alignment, layout.workspace.min_alignment);
   }
   loom_runtime_stage_t* replacement = NULL;
   IREE_RETURN_IF_ERROR(
@@ -353,12 +422,14 @@ iree_status_t loom_runtime_module_create(const iree_hal_vm_types_t* types,
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "runner stage exceeds binding capacity");
     }
-    const loom_cmd_program_transient_requirement_t* transient =
-        &options.stages.values[i].transient;
+    IREE_RETURN_IF_ERROR(
+        loom_runtime_module_check_sequence(&options.stages.values[i]));
+    const loom_runtime_stage_layout_t layout =
+        loom_runtime_stage_layout(&options.stages.values[i]);
     workspace_length =
-        iree_max(workspace_length, transient->required_byte_length);
+        iree_max(workspace_length, layout.workspace.allocation_size);
     workspace_alignment =
-        iree_max(workspace_alignment, transient->minimum_alignment);
+        iree_max(workspace_alignment, layout.workspace.min_alignment);
   }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_reserve_workspace(
       execution, workspace_length, workspace_alignment));
@@ -382,8 +453,9 @@ iree_status_t loom_runtime_module_create(const iree_hal_vm_types_t* types,
                  .export_count = export_count,
                  .callable_type_count = export_count},
   };
+  // A stage sequence inserts one private workspace slot per program.
   module->descriptor.process_storage_size =
-      (options.binding_capacity + 1) * sizeof(iree_hal_buffer_binding_t) +
+      (options.binding_capacity + 2) * sizeof(iree_hal_buffer_binding_t) +
       options.binding_capacity * sizeof(iree_hal_buffer_ref_t);
   iree_status_t status = iree_allocator_clone(
       host_allocator,

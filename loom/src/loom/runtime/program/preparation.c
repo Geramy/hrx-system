@@ -39,6 +39,7 @@ typedef enum loom_runtime_preparation_function_e {
   LOOM_RUNTIME_PREPARATION_FUNCTION_HOST_STORAGE,
   LOOM_RUNTIME_PREPARATION_FUNCTION_FEEDBACK,
   LOOM_RUNTIME_PREPARATION_FUNCTION_REQUEST_STORAGE,
+  LOOM_RUNTIME_PREPARATION_FUNCTION_SEQUENCE,
   LOOM_RUNTIME_PREPARATION_FUNCTION_COUNT,
 } loom_runtime_preparation_function_t;
 
@@ -337,6 +338,50 @@ static iree_status_t loom_runtime_preparation_add_stage(
   }
   IREE_RETURN_IF_ERROR(loom_runtime_preparation_copy_string(
       preparation, root, &stage->declaration.root));
+  iree_vm_call_value_result_store(call, 0, first_stage + index);
+  return iree_ok_status();
+}
+
+// A sequence names two command stages already declared by this capture. It
+// owns no root, configuration or parameters: each element keeps its own.
+static iree_status_t loom_runtime_preparation_add_sequence(
+    loom_runtime_preparation_t* preparation, const iree_vm_call_packet_t* call,
+    uint32_t first_stage) {
+  uint32_t elements[2] = {0};
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t ordinal =
+        (uint32_t)iree_vm_call_value_argument_load(call, i);
+    if (ordinal < first_stage ||
+        ordinal - first_stage >= preparation->stage_count) {
+      return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "stage sequence element %u is not a stage "
+                              "declared by this capture",
+                              ordinal);
+    }
+    elements[i] = ordinal - first_stage;
+    if (preparation->stages[elements[i]].declaration.kind !=
+        LOOM_RUNTIME_PREPARATION_STAGE_COMMAND) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "stage sequence element %u is not a command "
+                              "stage",
+                              ordinal);
+    }
+  }
+  if (preparation->stage_count == INT32_MAX - first_stage) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "preparation requires an addressable stage");
+  }
+  if (preparation->stage_count == preparation->stage_capacity) {
+    IREE_RETURN_IF_ERROR(loom_runtime_preparation_grow_array(
+        preparation, preparation->stage_count, sizeof(*preparation->stages),
+        &preparation->stage_capacity, (void**)&preparation->stages));
+  }
+  const iree_host_size_t index = preparation->stage_count++;
+  loom_runtime_preparation_stage_storage_t* stage = &preparation->stages[index];
+  *stage = (loom_runtime_preparation_stage_storage_t){0};
+  stage->declaration.kind = LOOM_RUNTIME_PREPARATION_STAGE_SEQUENCE;
+  stage->declaration.sequence[0] = elements[0];
+  stage->declaration.sequence[1] = elements[1];
   iree_vm_call_value_result_store(call, 0, first_stage + index);
   return iree_ok_status();
 }
@@ -838,6 +883,13 @@ static iree_status_t loom_runtime_preparation_module_start(
         IREE_STATUS_INVALID_ARGUMENT,
         "parameter declarations are unavailable in this preparation capture");
   }
+  if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_SEQUENCE &&
+      !iree_any_bit_set(module->capture.flags,
+                        LOOM_RUNTIME_PREPARATION_FLAG_STAGE_SEQUENCES)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "stage sequences are unavailable in this preparation capture");
+  }
   if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_MEMORY_FORECAST &&
       !iree_any_bit_set(module->capture.flags,
                         LOOM_RUNTIME_PREPARATION_FLAG_MEMORY_FORECAST)) {
@@ -857,6 +909,7 @@ static iree_status_t loom_runtime_preparation_module_start(
   }
   if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_STAGE ||
       function == LOOM_RUNTIME_PREPARATION_FUNCTION_DISPATCH ||
+      function == LOOM_RUNTIME_PREPARATION_FUNCTION_SEQUENCE ||
       function == LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE ||
       function == LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE_APPEND ||
       function == LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE_SCOPE ||
@@ -926,6 +979,9 @@ static iree_status_t loom_runtime_preparation_module_start(
                                 "host entry declared twice");
       }
       status = loom_runtime_preparation_copy_string(preparation, root, entry);
+    } else if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_SEQUENCE) {
+      status = loom_runtime_preparation_add_sequence(
+          preparation, call, module->capture.first_stage);
     } else if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE_SCOPE) {
       status = loom_runtime_preparation_add_scope(preparation, call);
     } else if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_PARAMETER_ARENA) {
@@ -951,6 +1007,11 @@ static iree_status_t loom_runtime_preparation_module_start(
     }
     loom_runtime_preparation_stage_storage_t* stage =
         &preparation->stages[index - module->capture.first_stage];
+    if (stage->declaration.kind == LOOM_RUNTIME_PREPARATION_STAGE_SEQUENCE) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "stage sequence %u takes its configuration from its stages", index);
+    }
     if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_PARAMETER) {
       status = loom_runtime_preparation_add_parameter(preparation, stage, call);
     } else if (function == LOOM_RUNTIME_PREPARATION_FUNCTION_PARAMETER_BANK) {
@@ -989,6 +1050,8 @@ static const iree_vm_module_signature_type_t preparation_stage_results[] = {
 static const iree_vm_module_signature_type_t
     preparation_memory_forecast_arguments[] = {
         {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0}};
+static const iree_vm_module_signature_type_t preparation_sequence_arguments[] =
+    {{IREE_VM_SCALAR_TYPE_I32, 0}, {IREE_VM_SCALAR_TYPE_I32, 0}};
 static const iree_vm_module_signature_type_t
     preparation_workspace_limit_arguments[] = {{IREE_VM_SCALAR_TYPE_I32, 0},
                                                {IREE_VM_SCALAR_TYPE_I64, 0}};
@@ -1036,6 +1099,9 @@ static const iree_vm_module_callable_type_declaration_t
                                      0, 1, 0}}},
         {.signature = {.arguments = {preparation_scope_arguments, 1, 0, 1, 0},
                        .results = {preparation_stage_results, 1, 1, 0, 0}}},
+        {.signature = {.arguments = {preparation_sequence_arguments, 2, 2, 0,
+                                     0},
+                       .results = {preparation_stage_results, 1, 1, 0, 0}}},
         {.signature = {.arguments = {preparation_workspace_limit_arguments, 2,
                                      2, 0, 0}}},
         {.signature = {.arguments = {preparation_storage_arguments, 2, 2, 0, 0},
@@ -1061,52 +1127,55 @@ static const iree_vm_module_export_declaration_t preparation_exports[] = {
      .callable_type_ordinal = 1,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_BIND_PARAMETERS},
     {.export_name = IREE_SVL("config"),
-     .callable_type_ordinal = 9,
+     .callable_type_ordinal = 10,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_CONFIG},
     {.export_name = IREE_SVL("config_i64"),
-     .callable_type_ordinal = 8,
+     .callable_type_ordinal = 9,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_CONFIG_I64},
     {.export_name = IREE_SVL("dispatch"),
-     .callable_type_ordinal = 6,
+     .callable_type_ordinal = 7,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_DISPATCH},
     {.export_name = IREE_SVL("feedback"),
      .callable_type_ordinal = 0,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_FEEDBACK},
     {.export_name = IREE_SVL("host_storage"),
-     .callable_type_ordinal = 4,
+     .callable_type_ordinal = 5,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_HOST_STORAGE},
     {.export_name = IREE_SVL("memory_forecast"),
      .callable_type_ordinal = 1,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_MEMORY_FORECAST},
     {.export_name = IREE_SVL("parameter"),
-     .callable_type_ordinal = 10,
+     .callable_type_ordinal = 11,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_PARAMETER},
     {.export_name = IREE_SVL("parameter_arena"),
      .callable_type_ordinal = 0,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_PARAMETER_ARENA},
     {.export_name = IREE_SVL("parameter_bank"),
-     .callable_type_ordinal = 11,
+     .callable_type_ordinal = 12,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_PARAMETER_BANK},
     {.export_name = IREE_SVL("request_storage"),
-     .callable_type_ordinal = 5,
+     .callable_type_ordinal = 6,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_REQUEST_STORAGE},
+    {.export_name = IREE_SVL("sequence"),
+     .callable_type_ordinal = 3,
+     .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_SEQUENCE},
     {.export_name = IREE_SVL("source"),
-     .callable_type_ordinal = 7,
+     .callable_type_ordinal = 8,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE},
     {.export_name = IREE_SVL("source_append"),
-     .callable_type_ordinal = 9,
+     .callable_type_ordinal = 10,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE_APPEND},
     {.export_name = IREE_SVL("source_scope"),
      .callable_type_ordinal = 2,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_SOURCE_SCOPE},
     {.export_name = IREE_SVL("stage"),
-     .callable_type_ordinal = 6,
+     .callable_type_ordinal = 7,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_STAGE},
     {.export_name = IREE_SVL("storage"),
-     .callable_type_ordinal = 4,
+     .callable_type_ordinal = 5,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_STORAGE},
     {.export_name = IREE_SVL("workspace_limit"),
-     .callable_type_ordinal = 3,
+     .callable_type_ordinal = 4,
      .function_ordinal = LOOM_RUNTIME_PREPARATION_FUNCTION_WORKSPACE_LIMIT},
 };
 
@@ -1181,7 +1250,7 @@ iree_status_t loom_runtime_preparation_module_create(
       .counts = {.function_count = LOOM_RUNTIME_PREPARATION_FUNCTION_COUNT,
                  .callable_type_count = IREE_ARRAYSIZE(preparation_callables),
                  .export_count = IREE_ARRAYSIZE(preparation_exports),
-                 .callable_fields = {.value_count = 23, .ref_count = 12}},
+                 .callable_fields = {.value_count = 26, .ref_count = 12}},
   };
   iree_status_t status = iree_vm_module_initialize(
       &preparation_module_vtable, &module->descriptor, &module->base);
@@ -1389,6 +1458,7 @@ static bool loom_runtime_preparation_stage_code_equal(
     const loom_runtime_preparation_stage_t* a,
     const loom_runtime_preparation_stage_t* b) {
   if (a->kind != b->kind || !iree_string_view_equal(a->root, b->root) ||
+      a->sequence[0] != b->sequence[0] || a->sequence[1] != b->sequence[1] ||
       a->config.flags != b->config.flags ||
       a->config.binding_count != b->config.binding_count ||
       !iree_string_view_equal(

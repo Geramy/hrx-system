@@ -27,7 +27,45 @@ typedef struct loom_runtime_stage_t {
   // Retained native stage, mutually exclusive with command_buffer. Direct
   // stages have no compiler-planned global transient workspace.
   loom_runtime_dispatch_t* dispatch;
+  // Second program of a stage sequence recorded into command_buffer after the
+  // first (loom_runtime_jit_stage_record_sequence). Its model buffers are the
+  // last |binding_count| of the stage's buffers; its binding-table slots follow
+  // every slot of the first program, including the first program's workspace.
+  // Both programs share one queue allocation and bind disjoint ranges of it.
+  // Zero buffers and no transient for an ordinary stage.
+  struct {
+    // Model-provided buffers of the second program, excluding workspace.
+    uint16_t binding_count;
+    // Second program's private binding, inserted by the runner when nonempty.
+    loom_cmd_program_transient_requirement_t transient;
+  } sequence;
 } loom_runtime_stage_t;
+
+// Binding-table placement of one runner call of |stage|.
+typedef struct loom_runtime_stage_layout_t {
+  // Binding-table entries, including private workspace slots.
+  uint16_t table_count;
+  // Single queue allocation shared by every private workspace of the stage;
+  // zero length when the stage has none.
+  iree_hal_pool_reservation_request_t workspace;
+  // Per program: table slot, byte offset into the allocation and byte length
+  // of its private workspace, or zero length when it has none.
+  struct {
+    uint16_t slot;
+    uint64_t offset;
+    uint64_t length;
+  } workspaces[2];
+} loom_runtime_stage_layout_t;
+
+// Computes the placement of |stage|. Each program's workspace starts at a
+// multiple of its own minimum alignment within the shared allocation, whose
+// alignment is the larger of the two.
+loom_runtime_stage_layout_t loom_runtime_stage_layout(
+    const loom_runtime_stage_t* stage);
+
+// Binding-table slot of the stage's |index|th model buffer.
+uint16_t loom_runtime_stage_binding_slot(const loom_runtime_stage_t* stage,
+                                         uint16_t index);
 
 // Cold capabilities shared by every invocation of one model program.
 typedef struct loom_runtime_module_options_t {

@@ -104,7 +104,8 @@ static void loom_serve_text_variant_recorded(void* user_data,
     variant->bindings[i] = loom_serve_text_stage_binding(&variant->stages[i]);
     variant->workspace_bytes =
         iree_max(variant->workspace_bytes,
-                 variant->bindings[i].transient.required_byte_length);
+                 loom_runtime_stage_layout(&variant->bindings[i])
+                     .workspace.allocation_size);
   }
   variant->ready = iree_status_is_ok(status);
   loom_runtime_jit_release(job->jit);
@@ -122,7 +123,7 @@ static void loom_serve_text_variant_compiled(void* user_data,
   loom_serve_text_variant_job_t* job = user_data;
   for (iree_host_size_t i = 0; i < stages->count; ++i) {
     job->variant->stages[i].compiled = stages->values[i];
-    if (iree_status_is_ok(status)) {
+    if (iree_status_is_ok(status) && stages->values[i]) {
       job->variant->stages[i].program =
           loom_runtime_jit_stage_program(stages->values[i]);
     }

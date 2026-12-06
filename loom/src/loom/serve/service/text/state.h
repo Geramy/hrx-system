@@ -28,6 +28,9 @@ enum {
   TEXT_TOKENS = 4,
   TEXT_PROGRESS = 5,
   TEXT_BINDING_COUNT = 6,
+  // Model buffers one runner call may bind: a single stage binds at most 7,
+  // and a stage sequence binds both of its stages' buffers.
+  TEXT_RUNNER_BINDING_CAPACITY = 14,
 };
 
 enum loom_serve_text_state_flag_bits_e {

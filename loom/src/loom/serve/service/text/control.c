@@ -112,7 +112,7 @@ iree_status_t loom_serve_text_control_initialize(
   };
   const loom_runtime_module_options_t options = {
       .owned_hal_arguments = owned_hal_arguments,
-      .binding_capacity = 7,
+      .binding_capacity = TEXT_RUNNER_BINDING_CAPACITY,
       .stages = {stage_count, stages},
       .feedback = {IREE_ARRAYSIZE(feedback), feedback},
   };

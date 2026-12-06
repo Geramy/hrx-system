@@ -1781,6 +1781,74 @@ iree_status_t loom_runtime_jit_stage_record(
   return status;
 }
 
+iree_status_t loom_runtime_jit_stage_record_sequence(
+    iree_host_size_t stage_count, const loom_runtime_jit_stage_t* const* stages,
+    iree_hal_buffer_t* const* const* fixed_buffers,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode,
+    iree_hal_command_buffer_t** out_command) {
+  if (stage_count == 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "stage sequence needs a stage");
+  }
+  for (iree_host_size_t i = 0; i < stage_count; ++i) {
+    if (!stages[i] || stages[i]->dispatch) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "stage sequence element %" PRIhsz " is not a command stage", i);
+    }
+  }
+  IREE_TRACE_ZONE_BEGIN(z0);
+  iree_arena_allocator_t arena;
+  iree_arena_initialize(stages[0]->block_pool, &arena);
+  const iree_allocator_t scratch_allocator = iree_arena_allocator(&arena);
+  loom_cmd_program_hal_sequence_element_t* elements = NULL;
+  iree_status_t status = iree_allocator_malloc_array(
+      scratch_allocator, stage_count, sizeof(*elements), (void**)&elements);
+  uint64_t binding_capacity = 0;
+  for (iree_host_size_t i = 0; i < stage_count && iree_status_is_ok(status);
+       ++i) {
+    const loom_runtime_jit_stage_t* stage = stages[i];
+    const iree_host_size_t fixed_buffer_count =
+        stage->program.requirements.fixed_buffer_count;
+    iree_hal_buffer_binding_t* fixed_bindings = NULL;
+    if (fixed_buffer_count != 0) {
+      status = iree_allocator_malloc_array(
+          scratch_allocator, fixed_buffer_count, sizeof(*fixed_bindings),
+          (void**)&fixed_bindings);
+    }
+    for (iree_host_size_t j = 0;
+         j < fixed_buffer_count && iree_status_is_ok(status); ++j) {
+      fixed_bindings[j] = (iree_hal_buffer_binding_t){
+          .buffer = fixed_buffers[i][j],
+          .offset = 0,
+          .length = IREE_HAL_WHOLE_BUFFER,
+      };
+    }
+    if (binding_capacity > UINT32_MAX) {
+      status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "stage sequence binding table overflows");
+    }
+    elements[i] = (loom_cmd_program_hal_sequence_element_t){
+        .program = &stage->program,
+        .fixed_buffer_count = fixed_buffer_count,
+        .fixed_bindings = fixed_bindings,
+        .binding_table_base = (uint32_t)binding_capacity,
+        .entry_count = stage->entry_count,
+        .entries = stage->entries,
+    };
+    binding_capacity += stage->program.requirements.rebindable_binding_count;
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_cmd_program_hal_command_buffer_create_sequence(
+        queue_family, mode, (iree_host_size_t)binding_capacity, stage_count,
+        elements, scratch_allocator, out_command);
+  }
+  iree_arena_deinitialize(&arena);
+  IREE_TRACE_ZONE_END(z0);
+  return status;
+}
+
 static iree_status_t loom_runtime_jit_compile_vm_source(
     loomc_target_environment_t* target_environment,
     const loom_runtime_sources_t* sources, loomc_source_t* source,

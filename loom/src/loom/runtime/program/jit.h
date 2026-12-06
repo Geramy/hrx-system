@@ -221,6 +221,20 @@ iree_status_t loom_runtime_jit_stage_record(
     iree_hal_buffer_t* const* fixed_buffers,
     iree_hal_command_buffer_t** out_command);
 
+// Records |stage_count| complete compiled command stages back to back into one
+// reusable command buffer, with a full barrier before each later stage (see
+// loom_cmd_program_hal_command_buffer_create_sequence). Each stage keeps its
+// own fixed roots from |fixed_buffers|[i], entries and push constants. Stage
+// i's rebindable slots start after all rebindable slots of stages 0..i-1,
+// including their private workspace slots, so the binding table is the
+// concatenation of each stage's own table. Direct stages are rejected.
+iree_status_t loom_runtime_jit_stage_record_sequence(
+    iree_host_size_t stage_count, const loom_runtime_jit_stage_t* const* stages,
+    iree_hal_buffer_t* const* const* fixed_buffers,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode,
+    iree_hal_command_buffer_t** out_command);
+
 // Links the model's portable VM source against the declared library providers
 // and compiles named roots into one image. The entry source is primary input;
 // library-private symbols remain private. The entry may also occur in sources.

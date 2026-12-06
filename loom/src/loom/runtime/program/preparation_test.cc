@@ -131,6 +131,79 @@ TEST_F(PreparationTest, WorkspaceLimitConstrainsCompilerReflection) {
                             stage, stage->workspace_limit_bytes + 1));
 }
 
+TEST_F(PreparationTest, StageSequenceNamesEarlierCommandStagesInOrder) {
+  IREE_ASSERT_OK(loom_runtime_preparation_allocate(
+      target_environment, environment, &sources,
+      iree_make_cstring_view(FLAG_boundary_source), IREE_SV("stage_sequence"),
+      LOOM_RUNTIME_PREPARATION_FLAG_PARAMETERS |
+          LOOM_RUNTIME_PREPARATION_FLAG_STAGE_SEQUENCES,
+      iree_vm_variant_span_empty(), iree_vm_variant_span_empty(),
+      iree_vm_module_span_empty(), &compilation, host_allocator, &preparation));
+  ASSERT_EQ(loom_runtime_preparation_stage_count(preparation), 3u);
+  const auto* first = loom_runtime_preparation_stage(preparation, 0);
+  const auto* second = loom_runtime_preparation_stage(preparation, 1);
+  const auto* sequence = loom_runtime_preparation_stage(preparation, 2);
+  EXPECT_EQ(first->kind, LOOM_RUNTIME_PREPARATION_STAGE_COMMAND);
+  EXPECT_EQ(second->kind, LOOM_RUNTIME_PREPARATION_STAGE_COMMAND);
+  EXPECT_EQ(sequence->kind, LOOM_RUNTIME_PREPARATION_STAGE_SEQUENCE);
+  EXPECT_EQ(sequence->sequence[0], 0u);
+  EXPECT_EQ(sequence->sequence[1], 1u);
+  EXPECT_EQ(sequence->root.size, 0u);
+  EXPECT_EQ(sequence->parameter_count, 0u);
+  EXPECT_EQ(sequence->config.binding_count, 0u);
+
+  // Element order is part of code identity.
+  loom_runtime_preparation_t* swapped = nullptr;
+  IREE_ASSERT_OK(loom_runtime_preparation_allocate(
+      target_environment, environment, &sources,
+      iree_make_cstring_view(FLAG_boundary_source),
+      IREE_SV("stage_sequence_swapped"),
+      LOOM_RUNTIME_PREPARATION_FLAG_PARAMETERS |
+          LOOM_RUNTIME_PREPARATION_FLAG_STAGE_SEQUENCES,
+      iree_vm_variant_span_empty(), iree_vm_variant_span_empty(),
+      iree_vm_module_span_empty(), &compilation, host_allocator, &swapped));
+  EXPECT_EQ(loom_runtime_preparation_stage(swapped, 2)->sequence[0], 1u);
+  EXPECT_FALSE(loom_runtime_preparation_code_equal(preparation, swapped));
+  EXPECT_FALSE(loom_runtime_preparation_equal(preparation, swapped));
+  loom_runtime_preparation_free(swapped);
+}
+
+TEST_F(PreparationTest, StageSequenceRequiresCapabilityAndCommandStages) {
+  struct loom_runtime_test_preparation_case_t {
+    // Source entry that reaches a sequence declaration failure.
+    const char* entry;
+    // Capture flags offered to the source.
+    loom_runtime_preparation_flags_t flags;
+    // Terminal error from the declaration boundary.
+    iree_status_code_t code;
+  };
+  const loom_runtime_preparation_flags_t sequences =
+      LOOM_RUNTIME_PREPARATION_FLAG_PARAMETERS |
+      LOOM_RUNTIME_PREPARATION_FLAG_STAGE_SEQUENCES;
+  const loom_runtime_test_preparation_case_t cases[] = {
+      {"stage_sequence", LOOM_RUNTIME_PREPARATION_FLAG_PARAMETERS,
+       IREE_STATUS_INVALID_ARGUMENT},
+      {"sequence_of_direct", sequences, IREE_STATUS_INVALID_ARGUMENT},
+      {"sequence_of_missing", sequences, IREE_STATUS_OUT_OF_RANGE},
+      {"sequence_of_sequence", sequences, IREE_STATUS_INVALID_ARGUMENT},
+      {"sequence_config", sequences, IREE_STATUS_INVALID_ARGUMENT},
+      {"sequence_workspace_limit", sequences, IREE_STATUS_INVALID_ARGUMENT},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.entry);
+    IREE_EXPECT_STATUS_IS(
+        test.code,
+        loom_runtime_preparation_allocate(
+            target_environment, environment, &sources,
+            iree_make_cstring_view(FLAG_boundary_source),
+            iree_make_cstring_view(test.entry), test.flags,
+            iree_vm_variant_span_empty(), iree_vm_variant_span_empty(),
+            iree_vm_module_span_empty(), &compilation, host_allocator,
+            &preparation));
+    EXPECT_EQ(preparation, nullptr);
+  }
+}
+
 TEST_F(PreparationTest, CatalogGrowthPreservesEveryDeclaration) {
   // Bound the regression's failure mode: unconditional doubling would ask for
   // gigabytes before reporting a catalog that only needs kilobytes.

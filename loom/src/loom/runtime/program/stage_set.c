@@ -92,7 +92,7 @@ static void loom_runtime_stage_set_compiled(void* user_data,
                                             loom_runtime_jit_stage_t* stage) {
   loom_runtime_stage_set_entry_t* entry = user_data;
   loom_runtime_stage_set_job_t* job = entry->job;
-  if (iree_status_is_ok(status)) {
+  if (iree_status_is_ok(status) && stage) {
     const loom_cmd_program_t* program = loom_runtime_jit_stage_program(stage);
     if (program) {
       status = loom_runtime_preparation_stage_check_workspace(
@@ -113,6 +113,11 @@ static void loom_runtime_stage_set_submit(loom_runtime_stage_set_job_t* job) {
         loom_runtime_preparation_stage(job->preparation, i);
     loom_runtime_stage_set_entry_t* entry = &job->entries[i];
     iree_atomic_ref_count_inc(&job->ref_count);
+    if (declaration->kind == LOOM_RUNTIME_PREPARATION_STAGE_SEQUENCE) {
+      // A sequence reuses its elements' compiled code; its slot stays NULL.
+      loom_runtime_stage_set_compiled(entry, iree_ok_status(), NULL);
+      continue;
+    }
     status = declaration->kind == LOOM_RUNTIME_PREPARATION_STAGE_DISPATCH
                  ? loom_runtime_jit_compile_dispatch_async(
                        job->jit, loom_runtime_jit_task_sink(job->jit),
