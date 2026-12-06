@@ -60,6 +60,10 @@ typedef struct loom_serve_text_service_options_t {
   // One or two device-fed epochs between transport/admission observations.
   // Two requires drafting; output credit and speculative residency cover both.
   iree_host_size_t continuation_epochs;
+  // Largest number of active requests that still draft; more decode with
+  // ordinary batched spans. Zero drafts at every count. Each scheduling turn
+  // chooses again without recompiling or reloading the model.
+  iree_host_size_t draft_stream_limit;
 } loom_serve_text_service_options_t;
 
 typedef struct loom_serve_text_service_t loom_serve_text_service_t;

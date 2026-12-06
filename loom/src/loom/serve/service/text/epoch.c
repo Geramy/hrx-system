@@ -8,6 +8,30 @@
 
 #include <string.h>
 
+loom_serve_text_epoch_options_t loom_serve_text_epoch_turn_options(
+    const loom_serve_text_epoch_options_t* options,
+    iree_host_size_t active_count) {
+  loom_serve_text_epoch_options_t turn = *options;
+  if (options->draft_stream_limit &&
+      active_count > options->draft_stream_limit) {
+    turn.draft_depth = 0;
+  }
+  return turn;
+}
+
+loom_serve_ready_span_t loom_serve_text_epoch_decode_ready(
+    const loom_serve_text_epoch_options_t* options,
+    iree_host_size_t output_count, iree_host_size_t position) {
+  // A final single output cannot amortize drafting. Near the context limit,
+  // ordinary decode avoids writing speculative KV beyond allocated capacity.
+  const iree_host_size_t width = options->draft_depth + 1;
+  if (options->draft_depth && output_count > 1 &&
+      options->context_capacity - position >= width) {
+    return (loom_serve_ready_span_t){width, width};
+  }
+  return (loom_serve_ready_span_t){1, 1};
+}
+
 iree_status_t loom_serve_text_epoch_initialize(
     iree_host_size_t span_capacity, iree_allocator_t host_allocator,
     loom_serve_text_epoch_t* out_epoch) {

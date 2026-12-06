@@ -369,6 +369,7 @@ Native capacity fields are:
 | `admission_overtakes` | `rows` | Successful fitting admissions allowed to pass a blocked oldest request; zero selects FIFO. |
 | `max_tokens` | `512` | Default request output limit, fitting a positive signed 32-bit count. Prompt and output together must fit the configured context. |
 | `draft_depth` | `0` | Maximum proposals after each anchor, from 0 through 15. The model source determines how many it can supply from its predictor or accepted history. |
+| `draft_stream_limit` | `1` | Largest number of active requests that still use drafting. More active requests decode one token per step in a larger batch. Zero drafts at any concurrency. |
 | `continuation_epochs` | `1` | Device-fed epochs per scheduling turn, either 1 or 2. |
 
 Context and prefill capacities fit positive signed 32-bit counts. Packed token capacity may exceed
@@ -395,9 +396,22 @@ page IDs can address at most `UINT32_MAX` pages. Physical admission, not the
 logical address range, decides whether competing live demand fits. Offloaded
 histories release resident page IDs and do not consume that address space.
 
-Two-epoch continuation requires nonzero draft depth. A source can impose tighter
-shape limits or reject unsupported drafting modes. Endpoint capacities are
-nonnegative and their combined native index space must fit signed 32-bit indices.
+Drafting helps most when few requests are active: verifying several proposals
+uses device capacity that a lone request would leave idle. With many active
+requests, an ordinary batched decode step already shares each weight read
+across requests, and drafting adds work for proposals that may be rejected.
+The server therefore decides at every scheduling turn, counting the requests
+that hold a session row, including those waiting for their client to read
+output. Switching does not recompile programs or reload weights. Each turn
+starts after the previous one has kept its accepted proposals and discarded
+the rest, so retained session state never includes a rejected proposal. A
+request at its final output token, or one too near its context limit to verify
+a full span, decodes normally at any concurrency.
+
+Two-epoch continuation requires nonzero draft depth. A turn above
+`draft_stream_limit` still continues prompts on the device but does not draft.
+A source can impose tighter shape limits or reject unsupported drafting modes.
+Endpoint capacities are nonnegative and their combined native index space must fit signed 32-bit indices.
 
 A minimal text deployment automatically retains useful shared prefixes and
 displaced named conversations. During preparation, the server evaluates the
@@ -494,7 +508,8 @@ Sequence definitions share text's `rows`, `max_sessions`, `context_capacity`,
 known positions, rounded to cache blocks; it does not reserve generated tokens.
 Execution uses packed epochs and the same row/cache/checkpoint ownership.
 
-`tokenizer`, `max_tokens`, `draft_depth`, `continuation_epochs`,
+`tokenizer`, `max_tokens`, `draft_depth`, `draft_stream_limit`,
+`continuation_epochs`,
 `prefix_cache_capacity`, `cache_target_bytes`, and `image` are not sequence fields.
 Sequence cache counts default to zero. Reuse is explicit
 through a retained sequence handle or a named checkpoint, not automatic chat

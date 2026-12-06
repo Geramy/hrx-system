@@ -69,10 +69,12 @@ typedef struct loom_serve_text_configuration_t {
   iree_host_size_t cache_target_bytes;
   // Default output limit when a request omits max_tokens.
   iree_host_size_t max_tokens;
-  // Proposed tokens after each anchor (0-7), validated by the model source.
+  // Proposed tokens after each anchor (0-15), validated by the model source.
   iree_host_size_t draft_depth;
   // Device-fed epochs per scheduling turn, one or two.
   iree_host_size_t continuation_epochs;
+  // Largest active request count that still drafts; zero drafts at any count.
+  iree_host_size_t draft_stream_limit;
 } loom_serve_text_configuration_t;
 
 typedef struct loom_serve_image_configuration_t {

@@ -240,6 +240,7 @@ typedef enum loom_serve_model_definition_field_e {
   DEFINITION_MAX_TOKENS,
   DEFINITION_DRAFT_DEPTH,
   DEFINITION_CONTINUATION_EPOCHS,
+  DEFINITION_DRAFT_STREAM_LIMIT,
   DEFINITION_CHECKPOINT,
   DEFINITION_ADAPTER,
   DEFINITION_WIDTH,
@@ -272,7 +273,8 @@ static iree_status_t loom_serve_model_configuration_text(
       .prefix_cache_capacity = encodes ? 0 : LOOM_SERVE_TEXT_CACHE_AUTOMATIC,
       .cache_target_bytes = IREE_HOST_SIZE_MAX,
       .max_tokens = encodes ? 0 : 512,
-      .continuation_epochs = 1};
+      .continuation_epochs = 1,
+      .draft_stream_limit = 1};
   if (!card) {
     IREE_RETURN_IF_ERROR(loom_serve_model_configuration_string(
         &fields[DEFINITION_WEIGHTS], host_allocator, &text->weights));
@@ -333,6 +335,9 @@ static iree_status_t loom_serve_model_configuration_text(
   IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
       &fields[DEFINITION_CONTINUATION_EPOCHS], 1, 2,
       &text->continuation_epochs));
+  IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
+      &fields[DEFINITION_DRAFT_STREAM_LIMIT], 0, INT32_MAX,
+      &text->draft_stream_limit));
   if (!pending && (text->prefill_capacity < text->draft_depth + 1 ||
                    (text->continuation_epochs == 2 && !text->draft_depth))) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -422,6 +427,10 @@ static iree_status_t loom_serve_model_configuration_definition_parse(
                                           IREE_JSON_VALUE_TYPE_NUMBER,
                                           .kinds =
                                               (1u << LOOM_SERVICE_KIND_TEXT)},
+      [DEFINITION_DRAFT_STREAM_LIMIT] = {"draft_stream_limit",
+                                         IREE_JSON_VALUE_TYPE_NUMBER,
+                                         .kinds =
+                                             (1u << LOOM_SERVICE_KIND_TEXT)},
       [DEFINITION_CHECKPOINT] = {"checkpoint", IREE_JSON_VALUE_TYPE_STRING,
                                  .kinds = (1u << LOOM_SERVICE_KIND_IMAGE)},
       [DEFINITION_ADAPTER] = {"adapter", IREE_JSON_VALUE_TYPE_STRING,

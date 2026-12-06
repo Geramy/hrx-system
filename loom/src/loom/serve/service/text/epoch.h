@@ -28,6 +28,9 @@ typedef struct loom_serve_text_epoch_options_t {
   iree_host_size_t continuation_epochs;
   // Proposed tokens after the known anchor; zero disables drafting.
   iree_host_size_t draft_depth;
+  // Largest number of active requests that still draft. Above it, decode uses
+  // ordinary batched spans. Zero drafts at every count.
+  iree_host_size_t draft_stream_limit;
   // Packed, isolated or matched execution of the selected partition.
   loom_service_text_schedule_mode_t schedule_mode;
   // Whether known inputs and verifiers may share a cohort.
@@ -115,6 +118,24 @@ typedef struct loom_serve_text_epoch_t {
     uint32_t* output_limits;
   } planning;
 } loom_serve_text_epoch_t;
+
+// Returns the choices for one scheduling turn with active_count requests
+// holding rows: options unchanged, or with zero draft_depth above
+// draft_stream_limit. Both choices use the same prepared programs, and the
+// result applies to readiness and to epoch_prepare alike. A turn begins only
+// after the previous epoch's completion has committed accepted proposals and
+// returned rejected ones, so changing the choice between turns leaves no
+// speculative state behind. Ordinary spans keep draft state current.
+loom_serve_text_epoch_options_t loom_serve_text_epoch_turn_options(
+    const loom_serve_text_epoch_options_t* options,
+    iree_host_size_t active_count);
+
+// Readiness of a credited decode row with output_count remaining outputs at
+// consumed position: one complete verifier when options draft, otherwise an
+// ordinary length-one span.
+loom_serve_ready_span_t loom_serve_text_epoch_decode_ready(
+    const loom_serve_text_epoch_options_t* options,
+    iree_host_size_t output_count, iree_host_size_t position);
 
 // Allocates one reusable host block for up to span_capacity spans in a single
 // submission. The planner reuses this storage for each admitted cohort.

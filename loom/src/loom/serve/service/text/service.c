@@ -403,17 +403,10 @@ static iree_status_t loom_serve_text_prepare_ready(
     *out_ready = (loom_serve_ready_span_t){
         session->request.input.count - session->request.input.offset, 1};
   } else {
-    // A final single output cannot amortize drafting. Near the context limit,
-    // ordinary decode avoids writing speculative KV beyond allocated capacity.
-    const iree_host_size_t width = service->scheduling.draft_depth + 1;
-    const bool verify =
-        service->scheduling.draft_depth &&
-        session->request.chat.max_tokens - session->request.output_count > 1 &&
-        service->scheduling.context_capacity -
-                loom_serve_text_row_position(session->row) >=
-            width;
-    *out_ready = verify ? (loom_serve_ready_span_t){width, width}
-                        : (loom_serve_ready_span_t){1, 1};
+    *out_ready = loom_serve_text_epoch_decode_ready(
+        &service->turn,
+        session->request.chat.max_tokens - session->request.output_count,
+        loom_serve_text_row_position(session->row));
   }
   return iree_ok_status();
 }
@@ -477,7 +470,7 @@ static iree_status_t loom_serve_text_submit_epoch(
   }
   loom_serve_text_continuation_t continuation;
   service->cursor = loom_serve_text_epoch_prepare(
-      &service->scheduling, rows, service->row_count, plan, scheduled,
+      &service->turn, rows, service->row_count, plan, scheduled,
       &service->epoch, &continuation);
   loom_serve_text_observe(service, "execute");
   const iree_time_t start = iree_time_now();
@@ -933,6 +926,7 @@ iree_status_t loom_serve_text_service_allocate(
           .packing_mode = options->packing_mode,
           .continuation_epochs = options->continuation_epochs,
           .draft_depth = draft_depth,
+          .draft_stream_limit = options->draft_stream_limit,
           .token_capacity = token_capacity,
           .span_capacity = span_capacity ? span_capacity : options->row_count}};
   loom_serve_text_heartbeat_initialize(&service->heartbeat);
@@ -1220,6 +1214,12 @@ static iree_status_t loom_serve_text_advance_work(
     *out_progress = true;
     return status;
   }
+  iree_host_size_t active_count = 0;
+  for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+    active_count += service->sessions[i]->request.consumer.self != NULL;
+  }
+  service->turn =
+      loom_serve_text_epoch_turn_options(&service->scheduling, active_count);
   loom_serve_ready_span_t* ready = service->ready;
   memset(ready, 0, service->row_count * sizeof(*ready));
   for (iree_host_size_t i = 0;

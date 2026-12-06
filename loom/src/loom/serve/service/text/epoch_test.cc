@@ -238,6 +238,152 @@ TEST(TextEpochTest, PublishesTheFirstTokenWhenOnlyOneRequestIsReady) {
   }
 }
 
+TEST(TextEpochTest, TurnOptionsDraftOnlyWithinTheStreamLimit) {
+  loom_serve_text_epoch_options_t options = {
+      .context_capacity = 64,
+      .chunk_size = 8,
+      .continuation_epochs = 2,
+      .draft_depth = 3,
+      .draft_stream_limit = 2,
+      .token_capacity = 16,
+      .span_capacity = 4,
+  };
+  for (iree_host_size_t active : {0u, 1u, 2u}) {
+    SCOPED_TRACE(active);
+    EXPECT_EQ(loom_serve_text_epoch_turn_options(&options, active).draft_depth,
+              3u);
+  }
+  for (iree_host_size_t active : {3u, 64u}) {
+    SCOPED_TRACE(active);
+    const auto turn = loom_serve_text_epoch_turn_options(&options, active);
+    EXPECT_EQ(turn.draft_depth, 0u);
+    EXPECT_EQ(turn.draft_stream_limit, 2u);
+    EXPECT_EQ(turn.continuation_epochs, 2u);
+    EXPECT_EQ(turn.context_capacity, 64u);
+    EXPECT_EQ(turn.token_capacity, 16u);
+  }
+  options.draft_stream_limit = 0;
+  EXPECT_EQ(loom_serve_text_epoch_turn_options(&options, 4096).draft_depth, 3u);
+  options.draft_depth = 0;
+  EXPECT_EQ(loom_serve_text_epoch_turn_options(&options, 1).draft_depth, 0u);
+}
+
+TEST(TextEpochTest, DecodeReadinessDraftsOnlyWhenItCanAmortize) {
+  loom_serve_text_epoch_options_t options = {
+      .context_capacity = 64,
+      .draft_depth = 3,
+  };
+  auto ready = [&](iree_host_size_t output_count, iree_host_size_t position) {
+    const auto span =
+        loom_serve_text_epoch_decode_ready(&options, output_count, position);
+    EXPECT_EQ(span.token_count, span.minimum_count);
+    return span.token_count;
+  };
+  EXPECT_EQ(ready(9, 10), 4u);
+  EXPECT_EQ(ready(2, 60), 4u);
+  EXPECT_EQ(ready(1, 10), 1u);
+  EXPECT_EQ(ready(9, 61), 1u);
+  options.draft_depth = 0;
+  EXPECT_EQ(ready(9, 10), 1u);
+}
+
+// One request keeps decoding while others arrive and leave. Each turn plans
+// from that turn's active count alone; no planner state carries between turns.
+TEST(TextEpochTest, ActiveStreamCountSwitchesDraftingBetweenTurns) {
+  const loom_serve_text_epoch_options_t options = {
+      .context_capacity = 64,
+      .chunk_size = 8,
+      .continuation_epochs = 2,
+      .draft_depth = 3,
+      .draft_stream_limit = 1,
+      .token_capacity = 16,
+      .span_capacity = 4,
+  };
+  const struct {
+    iree_host_size_t active;
+    bool drafts;
+  } turns[] = {{1, true}, {3, false}, {4, false}, {1, true}, {2, false}};
+  Epoch epoch(options.span_capacity);
+  for (const auto& step : turns) {
+    SCOPED_TRACE(step.active);
+    const loom_serve_text_epoch_options_t turn =
+        loom_serve_text_epoch_turn_options(&options, step.active);
+    std::vector<loom_serve_text_epoch_row_t> rows(step.active);
+    std::vector<loom_serve_ready_span_t> ready(step.active);
+    for (iree_host_size_t i = 0; i < step.active; ++i) {
+      rows[i] = {.output_count = 9,
+                 .position = 10 + i,
+                 .token = static_cast<int32_t>(20 + i)};
+      ready[i] = loom_serve_text_epoch_decode_ready(&turn, rows[i].output_count,
+                                                    rows[i].position);
+    }
+    std::vector<loom_serve_packed_span_t> scheduled(step.active);
+    const auto plan = loom_serve_pack_spans(
+        step.active, ready.data(), turn.token_capacity, turn.span_capacity,
+        turn.chunk_size, 0, scheduled.data());
+    ASSERT_EQ(plan.span_count, step.active);
+    loom_serve_text_continuation_t next;
+    loom_serve_text_epoch_prepare(&turn, rows.data(), step.active, &plan,
+                                  scheduled.data(), &epoch, &next);
+    EXPECT_EQ(epoch.proposal_count, step.drafts ? step.active : 0u);
+    EXPECT_EQ(epoch.input_count, step.drafts ? 4 * step.active : step.active);
+    EXPECT_EQ(epoch.device_epochs, step.drafts ? 2u : 1u);
+    EXPECT_EQ(next.span_count, step.drafts ? step.active : 0u);
+    for (iree_host_size_t i = 0; i < step.active; ++i) {
+      EXPECT_EQ(epoch.spans[i].token_count, step.drafts ? 4u : 1u);
+      EXPECT_EQ(epoch.spans[i].flags,
+                step.drafts ? (kSelect | kPropose) : kSelect);
+      EXPECT_EQ(*epoch.spans[i].token_ids, rows[i].token);
+      EXPECT_EQ(epoch.output_limits[i], step.drafts ? 8u : 0u);
+    }
+  }
+}
+
+// A turn above the limit may still continue a prompt on device, but it never
+// promotes the prompt's first output to speculation.
+TEST(TextEpochTest, UndraftedTurnContinuesOnlyKnownInput) {
+  const loom_serve_text_epoch_options_t options = {
+      .context_capacity = 64,
+      .chunk_size = 8,
+      .continuation_epochs = 2,
+      .draft_depth = 3,
+      .draft_stream_limit = 1,
+      .token_capacity = 16,
+      .span_capacity = 4,
+  };
+  const int32_t tokens[12] = {};
+  const loom_serve_text_epoch_row_t rows[] = {
+      {.input_tokens = tokens, .input_count = 12, .output_count = 9},
+      {.input_tokens = tokens, .input_count = 2, .output_count = 9},
+      {.output_count = 9, .position = 5, .token = 7}};
+  const loom_serve_packed_span_t scheduled[] = {{0, 8}, {1, 2}, {2, 1}};
+  const loom_serve_packing_plan_t plan = {.span_count = 3, .token_count = 11};
+  Epoch epoch(IREE_ARRAYSIZE(scheduled));
+  loom_serve_text_continuation_t next;
+  const auto turn = loom_serve_text_epoch_turn_options(&options, 3);
+  loom_serve_text_epoch_prepare(&turn, rows, 3, &plan, scheduled, &epoch,
+                                &next);
+  EXPECT_EQ(epoch.proposal_count, 0u);
+  ASSERT_EQ(next.span_count, 1u);
+  EXPECT_EQ(next.spans[0].row_index, 0u);
+  EXPECT_EQ(next.spans[0].token_count, 4u);
+  EXPECT_EQ(next.spans[0].flags, kSelect);
+  EXPECT_EQ(next.output_limits[0], 0u);
+  EXPECT_EQ(epoch.continued_prefill_count, 4u);
+
+  // The same cohort within the limit promotes the finished prompt.
+  const auto drafting = loom_serve_text_epoch_turn_options(&options, 1);
+  loom_serve_text_epoch_prepare(&drafting, rows, 3, &plan, scheduled, &epoch,
+                                &next);
+  ASSERT_EQ(next.span_count, 3u);
+  bool promoted = false;
+  for (iree_host_size_t i = 0; i < next.span_count; ++i) {
+    promoted |= next.spans[i].row_index == 1 &&
+                next.spans[i].flags == (kSelect | kPropose);
+  }
+  EXPECT_TRUE(promoted);
+}
+
 TEST(TextEpochTest, IsolatedStagesScheduleOnlyTheFirstInput) {
   for (auto mode : {LOOM_SERVICE_TEXT_SCHEDULE_ISOLATED,
                     LOOM_SERVICE_TEXT_SCHEDULE_MATCHED}) {
