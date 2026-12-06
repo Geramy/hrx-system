@@ -9,8 +9,10 @@ only in memory and need MSL 4.1. MSL calls them `metal_fp8_e5m2_format`,
 `metal_fp8_e4m3_format` and `metal_fp4_e2m1_format`.
 
 **Subnormal numbers.** Arithmetic on `f32` treats numbers below 2^-126 as zero,
-in inputs and in results. No compiler option changes this. Loads, stores and
-bit casts keep them. Arithmetic on `f16` keeps subnormal numbers.
+in inputs and in results. No compiler option changes this. It includes
+comparisons, rounding and logarithms: rounding a tiny positive number up gives 0,
+not 1. Loads, stores and bit casts keep subnormal numbers, and so does arithmetic
+on `f16`.
 
 **Brain float.** A `bf16` value converts to `f32` exactly. The reverse direction
 rounds, and `air.convert` to `bf16` replaces subnormal results by zero. `bf16`

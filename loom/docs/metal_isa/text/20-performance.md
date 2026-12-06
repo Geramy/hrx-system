@@ -16,7 +16,7 @@ bits of them.
 
 !figure tile_chart: f16 matrix multiplication with matmul2d, by tile of the result
 
-Four rules keep the neural accelerator busy:
+Six rules keep the neural accelerator busy:
 
 - **Give each SIMD-group a 32x32 tile of the result or more.** With 16x32, the
   rate falls to 31 to 39 TFLOP/s; with 16x16, to 16 to 25.
@@ -27,6 +27,13 @@ Four rules keep the neural accelerator busy:
   instructions per SIMD-group for each 32x32x32 product. Unpacking quantized
   weights can take more. If the weights are used for many rows, unpack them once
   into threadgroup memory: in one kernel this was 1.3 to 1.5 times faster.
+- **Keep the loop over K rolled.** A kernel that unrolled it inside each block of
+  unpacked weights ran out of registers. Rolled, it was 1.21 times as fast; with
+  one tile per SIMD-group as well, 1.31 times; and 1.40 times when it also loaded
+  the next block ahead. The results were the same bit for bit.
+- **Watch the registers.** Values that do not fit go to slower memory. A kernel for
+  mixtures of experts moved about 500 bytes per thread that way. Rewritten with a
+  simpler loop and contiguous loads, it moved 48, and went from 36 to 48 TFLOP/s.
 
 ## Memory
 
@@ -51,7 +58,9 @@ A model with 800 dispatches per token spends 2 to 3 milliseconds on them.
 ## Measuring
 
 - Use inputs of 384 MB or more in total, cycled so that no input is in the cache.
-- Compare two kernels in alternation, several times, on an idle machine.
+- Compare two kernels in alternation, several times, on an idle machine. Compare
+  neighboring runs only: after some two minutes of full load, speed has dropped by
+  12 to 17%, probably from heat.
 - Measure the kernel in the program as well. Orders of small kernels have changed
   between a benchmark and the program.
 - Fewer instructions do not mean less time. Versions with 30% fewer have been

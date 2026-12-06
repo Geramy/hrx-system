@@ -139,6 +139,8 @@ result = x[0] + x[1] + ... + x[31]
 - The order is not defined, so the sum of floating-point values may differ in the
   last bits from a sum computed in lane order.
 - Loom builds sums of `bf16` and 64-bit integers from shuffles.
+- Sums and products of `f32` treat subnormal numbers as zero. Loom rejects them if
+  the operation asks to preserve subnormal numbers.
 @end
 
 @entry simd-minmax

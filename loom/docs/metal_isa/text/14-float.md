@@ -179,8 +179,9 @@ title: Remainder and fraction
 air: T @air.fmod.T(T a, T b)
 air: T @air.fract.T(T x)
 msl: `fmod`, `fract`
+loom: `scalar.remf`, `vector.remf`
 covers: air.(fast_)?fmod air.(fast_)?fract
-examples: msl/float_fmod.metal
+examples: msl/float_fmod.metal loom/float_fmod.loom
 ---
 `fmod` is the remainder of a division, with the sign of *a*. `fract` is the part
 of *x* above its floor, always less than 1.
@@ -190,6 +191,8 @@ fract = x - floor(x)
 @notes
 - `fast_fmod` has no stated accuracy. Use the precise form if the quotient can be
   large.
+- `air.fmod.f16` returns 0 where the result should be -0. Loom computes the
+  remainder of narrow types in `f32`, where it is exact.
 @end
 
 @entry float-exponent
@@ -266,12 +269,14 @@ air: T @air.log2.T(T x)
 air: T @air.log10.T(T x)
 air: float @air.fast_log.f32(float x)
 msl: `log`, `log2`, `log10`
-loom: `scalar.logf<afn>`, `scalar.log2f<afn>`, and the same names in `vector`
+loom: `scalar.logf<afn>`, `scalar.log2f<afn>`, `scalar.log10f<afn>`, `scalar.log1pf<afn>`, and the same names in `vector`
 covers: air.(fast_)?log air.(fast_)?log2 air.(fast_)?log10
 examples: msl/float_log.metal loom/float_log.loom
 ---
 The logarithm of *x* to base *e*, 2 or 10. The fast versions are undefined for
 negative numbers.
+@notes
+- Loom's `log1pf`, the logarithm of 1 + *x*, is built from `log`.
 @end
 
 @entry float-pow
