@@ -57,7 +57,7 @@ static bool loom_metal_singleton_element(loom_type_t type,
 
 // A scalar and a 1-lane vector of the same element share one AIR value (the
 // AIR writer spells vector<1xT> as T), so a singleton alias that forwards a
-// scalar register as a 1-lane vector needs no conversion at a block edge.
+// scalar register as a 1-lane vector only changes its Low type at a block edge.
 static bool loom_metal_value_carriers_match(loom_type_t actual_type,
                                             loom_type_t required_type) {
   if (!loom_low_type_is_register(actual_type) ||
@@ -100,11 +100,30 @@ iree_status_t loom_metal_prepare_control_operand(
     return iree_ok_status();
   }
   if (loom_metal_value_carriers_match(actual_type, required_type)) {
-    // Forwarded unchanged by loom_metal_emit_control_operand (NULL plan).
+    // Retyped by loom_metal_emit_control_operand (NULL plan).
     return iree_ok_status();
   }
   return loom_low_lower_emit_source_type_unsupported(
       context, source_terminator, IREE_SV("operand"), source_type);
+}
+
+static iree_status_t loom_metal_build_control_conversion(
+    loom_low_lower_context_t* context, const loom_op_t* source_terminator,
+    uint16_t descriptor_ref, const loom_value_id_t* operands,
+    iree_host_size_t operand_count, loom_type_t result_type,
+    loom_value_id_t* out_low_value_id) {
+  const loom_low_descriptor_set_t* descriptor_set =
+      loom_low_lower_context_descriptor_set(context);
+  loom_op_t* op = NULL;
+  IREE_RETURN_IF_ERROR(loom_low_build_resolved_descriptor_op(
+      loom_low_lower_context_builder(context), descriptor_set,
+      loom_low_descriptor_set_descriptor_at(descriptor_set, descriptor_ref),
+      /*access_flags=*/0, operands, operand_count,
+      loom_named_attr_slice_empty(), &result_type, /*result_count=*/1,
+      /*tied_results=*/NULL, /*tied_result_count=*/0,
+      source_terminator->location, &op));
+  *out_low_value_id = loom_value_slice_get(loom_low_op_results(op), 0);
+  return iree_ok_status();
 }
 
 iree_status_t loom_metal_emit_control_operand(
@@ -112,11 +131,20 @@ iree_status_t loom_metal_emit_control_operand(
     const loom_op_t* source_terminator, loom_value_id_t source_value_id,
     loom_value_id_t low_value_id, loom_type_t required_low_type,
     const void* plan, loom_value_id_t* out_low_value_id) {
-  if (!loom_type_is_buffer(loom_module_value_type(
-          loom_low_lower_context_module(context), source_value_id))) {
+  const loom_module_t* module = loom_low_lower_context_module(context);
+  const loom_type_t source_type =
+      loom_module_value_type(module, source_value_id);
+  if (loom_type_equal(source_type, loom_type_scalar(LOOM_SCALAR_TYPE_INDEX))) {
     return loom_metal_index_emit_control_operand(
         user_data, context, source_terminator, source_value_id, low_value_id,
         required_low_type, plan, out_low_value_id);
+  }
+  if (loom_metal_value_carriers_match(
+          loom_module_value_type(module, low_value_id), required_low_type)) {
+    return loom_metal_build_control_conversion(
+        context, source_terminator, METAL_AIR_CORE_DESCRIPTOR_REF_BITCAST,
+        &low_value_id, /*operand_count=*/1, required_low_type,
+        out_low_value_id);
   }
   *out_low_value_id = low_value_id;
   const uint16_t descriptor_ref =
@@ -126,16 +154,7 @@ iree_status_t loom_metal_emit_control_operand(
                             "Metal control operand conversion was not "
                             "prepared");
   }
-  const loom_low_descriptor_set_t* descriptor_set =
-      loom_low_lower_context_descriptor_set(context);
-  loom_op_t* null_op = NULL;
-  IREE_RETURN_IF_ERROR(loom_low_build_resolved_descriptor_op(
-      loom_low_lower_context_builder(context), descriptor_set,
-      loom_low_descriptor_set_descriptor_at(descriptor_set, descriptor_ref),
-      /*access_flags=*/0, /*operands=*/NULL, /*operand_count=*/0,
-      loom_named_attr_slice_empty(), &required_low_type, /*result_count=*/1,
-      /*tied_results=*/NULL, /*tied_result_count=*/0,
-      source_terminator->location, &null_op));
-  *out_low_value_id = loom_value_slice_get(loom_low_op_results(null_op), 0);
-  return iree_ok_status();
+  return loom_metal_build_control_conversion(
+      context, source_terminator, descriptor_ref, /*operands=*/NULL,
+      /*operand_count=*/0, required_low_type, out_low_value_id);
 }

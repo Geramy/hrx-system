@@ -1,7 +1,7 @@
 // A 1-lane vector is carried as its scalar in AIR. Constant splats,
 // SIMD-group reductions and exchanges of 1-lane vectors lower to their scalar
-// forms, and a scalar forwarded as a 1-lane vector crosses a block edge
-// without conversion.
+// forms, and a scalar forwarded as a 1-lane vector is retyped at a block edge
+// by a bitcast that emits no AIR.
 // RUN: emit source-low output=low
 
 metal.target<apple9> @target
@@ -52,15 +52,77 @@ low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, 
   %37 = const 4 : reg<metal.value : offset>
   %38 = ptr.offset.device %input, %37
   %single = load.device %38 {alignment = 4} : reg<metal.value : f32>
-  low.br ^_bb3(%single: reg<metal.value : f32>)
+  %40 = bitcast %single : reg<metal.value : vector<1xf32>>
+  low.br ^_bb3(%40: reg<metal.value : vector<1xf32>>)
 ^_bb2:
   low.br ^_bb3(%zero: reg<metal.value : vector<1xf32>>)
 ^_bb3(%partial: reg<metal.value : vector<1xf32>>):
   %total = simd.sum %partial : reg<metal.value : vector<1xf32>>
   %offset = const 1 : reg<metal.value : i32>
   %scalar = simd.shuffle_xor %total, %offset : reg<metal.value : vector<1xf32>>
-  %43 = const 0 : reg<metal.value : offset>
-  %44 = ptr.offset.device %output, %43
-  store.device %44, %scalar {alignment = 4}
+  %44 = const 0 : reg<metal.value : offset>
+  %45 = ptr.offset.device %output, %44
+  store.device %45, %scalar {alignment = 4}
+  return
+}
+
+// ====
+
+// The reverse: a lane extracted from a 1-lane vector crosses as its scalar. A
+// bf16 value stays in its encoding.
+metal.target<apple9> @target
+
+kernel.def target(@target) @singleton_as_scalar() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %input, %output = buffer.assume.noalias %input_arg, %output_arg : buffer, buffer
+  %c0 = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %values = buffer.view %input[%origin] : buffer -> view<2xbf16>
+  %flag = view.load %values[%c0] : view<2xbf16> -> bf16
+  %threshold = scalar.constant 0.0 : bf16
+  %positive = scalar.cmpf ogt, %flag, %threshold : bf16
+  %result = scf.if %positive -> (bf16) {
+    %c1 = index.constant 1 : index
+    %single = vector.load %values[%c1] : view<2xbf16> -> vector<1xbf16>
+    %offset = scalar.constant 1 : i32
+    %lanes = scalar.constant 32 : i32
+    %neighbor, %valid = kernel.subgroup.shuffle<xor> %single, %offset, %lanes : vector<1xbf16>, i32, i32
+    %scalar = vector.extract %neighbor[%c0] : vector<1xbf16> -> bf16
+    scf.yield %scalar : bf16
+  } else {
+    scf.yield %threshold : bf16
+  }
+  %results = buffer.view %output[%origin] : buffer -> view<1xbf16>
+  view.store %result, %results[%c0] : bf16, view<1xbf16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @singleton_as_scalar() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %29 = const 0 : reg<metal.value : offset>
+  %30 = ptr.offset.device %input, %29
+  %flag = load.device %30 {alignment = 2} : reg<metal.value : bf16>
+  %threshold = const 0 : reg<metal.value : bf16>
+  %positive = fcmp.ogt %flag, %threshold : reg<metal.value : i1>
+  low.cond_br %positive, ^_bb1, ^_bb2 : reg<metal.value : i1>
+^_bb1:
+  %34 = const 2 : reg<metal.value : offset>
+  %35 = ptr.offset.device %input, %34
+  %single = load.device %35 {alignment = 2} : reg<metal.value : bf16>
+  %offset = const 1 : reg<metal.value : i32>
+  %scalar = simd.shuffle_xor %single, %offset : reg<metal.value : vector<1xbf16>>
+  %39 = bitcast %scalar : reg<metal.value : bf16>
+  low.br ^_bb3(%39: reg<metal.value : bf16>)
+^_bb2:
+  low.br ^_bb3(%threshold: reg<metal.value : bf16>)
+^_bb3(%result: reg<metal.value : bf16>):
+  %40 = const 0 : reg<metal.value : offset>
+  %41 = ptr.offset.device %output, %40
+  store.device %41, %result {alignment = 2}
   return
 }
