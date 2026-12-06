@@ -60,10 +60,11 @@ enum loom_metal_matrix_feature_bits_e {
   // simdgroup_matrix 8x8 multiply-accumulate on the shader cores.
   LOOM_METAL_MATRIX_FEATURE_SIMDGROUP_MATRIX = 1u << 0,
   // Metal 4 tensor-operation matmul2d (MetalPerformancePrimitives) on the GPU
-  // neural accelerators, through the macOS 26.2 cooperative-tensor helpers
-  // (`__tensorops_impl_matmul2d_op_cooperative_tensor_*`). The macOS 26.0
-  // helpers give wrong results for register operands, and the 27.0 `_v2`
-  // forms (4-bit, fp8, block scales) need macOS 27.
+  // neural accelerators. Register operands are emitted as the family 10
+  // 16x16x16 multiply-accumulate intrinsics that the macOS 26.2
+  // cooperative-tensor helpers (`__tensorops_impl_matmul2d_op_*`) reduce to.
+  // The macOS 26.0 helpers give wrong results for register operands, and the
+  // 27.0 `_v2` forms (4-bit, fp8, block scales) need macOS 27.
   LOOM_METAL_MATRIX_FEATURE_TENSOR_OPS = 1u << 1,
 };
 

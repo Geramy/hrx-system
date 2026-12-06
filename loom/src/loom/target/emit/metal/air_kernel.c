@@ -3184,127 +3184,42 @@ static iree_status_t loom_metal_air_emit_simdgroup_matrix_mma(
 // Metal 4 tensor operations
 //===----------------------------------------------------------------------===//
 
-// MetalPerformancePrimitives matmul2d is a set of `__tensorops_impl_*`
-// declarations in the "air.externally_defined" section, resolved by Apple's
-// pipeline compiler; these are not air.* intrinsics. Loom emits the macOS
-// 26.2 helper ABI (operand-indexed `_cooperative_tensor_*` helpers) under its
-// macOS 26.0 triple: the helper names select the ABI. Each cooperative tensor
-// lives in a private array of exactly its per-lane elements; an oversized
-// array measured 30.4 vs 54.6 TFLOP/s, see bd-28z.8.7.7.
-#define LOOM_METAL_AIR_TENSOR_OPS_PREFIX "__tensorops_impl_matmul2d_op_"
-#define LOOM_METAL_AIR_TENSOR_OPS_MAX_ARGS 13u
-
-// __tensor_ops_datatype codes of MPPTensorOpsTypes.h.
-#define LOOM_METAL_AIR_TENSOR_OPS_F16 0x10000010u
-#define LOOM_METAL_AIR_TENSOR_OPS_BF16 0x90000010u
-#define LOOM_METAL_AIR_TENSOR_OPS_F32 0x10000020u
-#define LOOM_METAL_AIR_TENSOR_OPS_I8 0x20000008u
-#define LOOM_METAL_AIR_TENSOR_OPS_I32 0x20000020u
+// A register matmul2d (MetalPerformancePrimitives execution_simdgroup over
+// cooperative tensors) is emitted as the 16x16x16 neural-accelerator
+// intrinsics its run helper reduces to on apple10 (libTensorOps.rtlib,
+// __tensorops_impl_matmul2d_op_run_cooperative_*). Every operand is a
+// row-major grid of 16x16 blocks, block b in lanes [8b, 8b+8), which is also
+// the intrinsics' operand layout. For each K block in ascending order the
+// helper updates every accumulator block (N outer, M inner); a 16-bit
+// accumulator widens to float once before the first product and rounds once
+// after the last. The helper ABI instead routed every element through a
+// private cooperative-tensor array that Apple's compiler did not promote:
+// 17,844 vs 878 bytes of GPU code for one f16 32x32x32 op (bd-28z.8.21.19).
 
 typedef struct loom_metal_air_tensor_ops_operand_t {
-  // Element type code and the spelling used in run-function names.
-  uint32_t datatype;
-  const char* spelling;
-  loom_metal_air_type_t element_type;
+  loom_scalar_type_t element_type;
+  // Elements per lane: R*C/32 for an RxC operand.
   uint32_t element_count;
-  uint32_t element_bytes;
-  // i8* to the cooperative tensor's private storage.
-  loom_metal_air_value_t storage;
 } loom_metal_air_tensor_ops_operand_t;
 
-typedef struct loom_metal_air_tensor_ops_t {
-  loom_metal_air_kernel_state_t* state;
-  loom_metal_air_block_t block;
-  loom_metal_air_tensor_ops_operand_t operands[3];
-  // matmul2d_descriptor scalars: m, n, k, transpose_left, transpose_right,
-  // relaxed_precision, mode.
-  loom_metal_air_value_t descriptor[7];
-  // matmul2d_descriptor {i32 m, n, k; i8 transposes, relaxed; i32 mode} in
-  // memory, for the run function.
-  loom_metal_air_value_t descriptor_pointer;
-  loom_metal_air_value_t threads;
-  loom_metal_air_type_t byte_pointer_type;
-} loom_metal_air_tensor_ops_t;
-
-static iree_status_t loom_metal_air_tensor_ops_call(
-    loom_metal_air_tensor_ops_t* ops, const char* suffix,
-    loom_metal_air_type_t result_type, const loom_metal_air_value_t* args,
-    iree_host_size_t arg_count, loom_metal_air_value_t* out_value) {
-  loom_metal_air_kernel_state_t* state = ops->state;
-  loom_metal_air_type_t param_types[LOOM_METAL_AIR_TENSOR_OPS_MAX_ARGS];
-  IREE_ASSERT(arg_count <= IREE_ARRAYSIZE(param_types));
-  for (iree_host_size_t i = 0; i < arg_count; ++i) {
-    param_types[i] = loom_metal_air_value_type(state->air, args[i]);
-  }
-  if (result_type == LOOM_METAL_AIR_NONE) {
-    IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
-        state->air, LOOM_METAL_AIR_TYPE_VOID, &result_type));
-  }
-  loom_metal_air_type_t function_type = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_function(
-      state->air, result_type, param_types, arg_count, &function_type));
-  loom_metal_air_attribute_list_t attrs = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_attrs(state, LOOM_METAL_AIR_ATTRS_BARRIER, &attrs));
-  char name[128];
-  snprintf(name, sizeof(name), "%s%s", LOOM_METAL_AIR_TENSOR_OPS_PREFIX,
-           suffix);
-  loom_metal_air_value_t callee = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_module_get_or_declare_externally_defined_function(
-          state->air, iree_make_cstring_view(name), function_type, attrs,
-          &callee));
-  // Not `tail`: the callees read and write the caller's private storage.
-  const loom_metal_air_call_options_t options = {
-      .attributes = LOOM_METAL_AIR_NONE,
-      .fast_math_flags = 0,
-      .tail = false,
-  };
-  return loom_metal_air_build_call(state->air, ops->block, callee, args,
-                                   arg_count, &options, out_value);
-}
-
-// Describes a cooperative tensor of |element_type| elements carried as AIR
-// vector |type|. bf16 travels as its i16 encoding (loom_metal_air_scalar_type)
-// and is stored into the cooperative tensor as those bits.
-static bool loom_metal_air_tensor_ops_operand_type(
-    loom_metal_air_kernel_state_t* state, loom_metal_air_type_t type,
+// Describes the operand |value| of element type |element_type|; false unless
+// it is a vector of f16, bf16 (carried as i16), f32, i8 or i32.
+static bool loom_metal_air_tensor_ops_operand(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_value_t value,
     loom_scalar_type_t element_type,
     loom_metal_air_tensor_ops_operand_t* out_operand) {
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, value);
   if (loom_metal_air_type_kind(state->air, type) !=
       LOOM_METAL_AIR_TYPE_VECTOR) {
     return false;
   }
-  const loom_metal_air_type_t element = loom_metal_air_scalar_of(state, type);
-  *out_operand = (loom_metal_air_tensor_ops_operand_t){
-      .element_type = element,
-      .element_count = (uint32_t)loom_metal_air_type_count(state->air, type),
-  };
   switch (element_type) {
     case LOOM_SCALAR_TYPE_F16:
-      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_F16;
-      out_operand->spelling = "f16";
-      out_operand->element_bytes = 2;
-      break;
     case LOOM_SCALAR_TYPE_BF16:
-      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_BF16;
-      out_operand->spelling = "b16";
-      out_operand->element_bytes = 2;
-      break;
     case LOOM_SCALAR_TYPE_F32:
-      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_F32;
-      out_operand->spelling = "f32";
-      out_operand->element_bytes = 4;
-      break;
     case LOOM_SCALAR_TYPE_I8:
-      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_I8;
-      out_operand->spelling = "i8";
-      out_operand->element_bytes = 1;
-      break;
     case LOOM_SCALAR_TYPE_I32:
-      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_I32;
-      out_operand->spelling = "i32";
-      out_operand->element_bytes = 4;
       break;
     default:
       return false;
@@ -3316,114 +3231,17 @@ static bool loom_metal_air_tensor_ops_operand_type(
     iree_status_ignore(status);
     return false;
   }
-  return element == expected;
-}
-
-// Appends (operand index, descriptor scalars) and returns the argument count.
-static iree_host_size_t loom_metal_air_tensor_ops_prefix(
-    loom_metal_air_tensor_ops_t* ops, loom_metal_air_value_t operand_index,
-    loom_metal_air_value_t* args) {
-  args[0] = operand_index;
-  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ops->descriptor); ++i) {
-    args[1 + i] = ops->descriptor[i];
+  if (loom_metal_air_scalar_of(state, type) != expected) {
+    return false;
   }
-  return 1 + IREE_ARRAYSIZE(ops->descriptor);
+  *out_operand = (loom_metal_air_tensor_ops_operand_t){
+      .element_type = element_type,
+      .element_count = (uint32_t)loom_metal_air_type_count(state->air, type),
+  };
+  return true;
 }
 
-static iree_status_t loom_metal_air_tensor_ops_datatypes(
-    loom_metal_air_tensor_ops_t* ops, loom_metal_air_value_t* args) {
-  for (int i = 0; i < 3; ++i) {
-    IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(
-        ops->state, ops->operands[i].datatype, &args[i]));
-  }
-  return iree_ok_status();
-}
-
-// __tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer:
-// element |index| of cooperative tensor |operand|; index 0xFFFF returns the
-// storage pointer the run function takes.
-static iree_status_t loom_metal_air_tensor_ops_element_pointer(
-    loom_metal_air_tensor_ops_t* ops, uint32_t operand, uint32_t index,
-    loom_metal_air_value_t* out_pointer) {
-  loom_metal_air_kernel_state_t* state = ops->state;
-  loom_metal_air_value_t args[LOOM_METAL_AIR_TENSOR_OPS_MAX_ARGS];
-  loom_metal_air_value_t operand_index = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_const_i32(state, operand, &operand_index));
-  iree_host_size_t count =
-      loom_metal_air_tensor_ops_prefix(ops, operand_index, args);
-  args[count++] = ops->operands[operand].storage;
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(state->air, state->i16_type,
-                                                index, &args[count++]));
-  IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_datatypes(ops, &args[count]));
-  count += 3;
-  return loom_metal_air_tensor_ops_call(
-      ops, "cooperative_tensor_get_element_pointer", ops->byte_pointer_type,
-      args, count, out_pointer);
-}
-
-static iree_status_t loom_metal_air_tensor_ops_element_address(
-    loom_metal_air_tensor_ops_t* ops, uint32_t operand, uint32_t index,
-    loom_metal_air_value_t* out_pointer) {
-  loom_metal_air_kernel_state_t* state = ops->state;
-  loom_metal_air_value_t byte_pointer = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_element_pointer(
-      ops, operand, index, &byte_pointer));
-  loom_metal_air_type_t pointer_type = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
-      state->air, ops->operands[operand].element_type,
-      LOOM_METAL_AIR_ADDRESS_SPACE_PRIVATE, &pointer_type));
-  return loom_metal_air_build_cast(state->air, ops->block,
-                                   LOOM_METAL_AIR_CAST_BITCAST, byte_pointer,
-                                   pointer_type, out_pointer);
-}
-
-// Allocates and initializes cooperative tensor |operand| and stores the lane
-// elements of |value| into it.
-static iree_status_t loom_metal_air_tensor_ops_fill(
-    loom_metal_air_tensor_ops_t* ops, uint32_t operand,
-    loom_metal_air_value_t value) {
-  loom_metal_air_kernel_state_t* state = ops->state;
-  loom_metal_air_tensor_ops_operand_t* entry = &ops->operands[operand];
-  loom_metal_air_type_t array_type = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_array(
-      state->air, entry->element_type, entry->element_count, &array_type));
-  loom_metal_air_value_t array = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_alloca(state->air, state->blocks[0],
-                                                   array_type, 16, &array));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
-      state->air, ops->block, LOOM_METAL_AIR_CAST_BITCAST, array,
-      ops->byte_pointer_type, &entry->storage));
-
-  loom_metal_air_value_t args[LOOM_METAL_AIR_TENSOR_OPS_MAX_ARGS];
-  loom_metal_air_value_t operand_index = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_const_i32(state, operand, &operand_index));
-  iree_host_size_t count =
-      loom_metal_air_tensor_ops_prefix(ops, operand_index, args);
-  args[count++] = entry->storage;
-  IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_datatypes(ops, &args[count]));
-  count += 3;
-  args[count++] = ops->threads;
-  IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_call(
-      ops, "cooperative_tensor_init", LOOM_METAL_AIR_NONE, args, count, NULL));
-
-  for (uint32_t i = 0; i < entry->element_count; ++i) {
-    loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, i, &index));
-    loom_metal_air_value_t element = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_element(
-        state->air, ops->block, value, index, &element));
-    loom_metal_air_value_t address = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_tensor_ops_element_address(ops, operand, i, &address));
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_store(
-        state->air, ops->block, element, address, entry->element_bytes));
-  }
-  return iree_ok_status();
-}
-
-// Recovers M, N and K of a register matmul2d (lower/matrix.c
+// Recovers M, N and K of a register matmul2d (records/matrix.c
 // kLoomMetalTensorOpsShapes) from the per-lane element counts: an RxC operand
 // holds R*C/32 elements per lane, and M, N and K are each 16 or 32.
 static bool loom_metal_air_tensor_ops_shape(uint32_t lhs, uint32_t rhs,
@@ -3443,111 +3261,250 @@ static bool loom_metal_air_tensor_ops_shape(uint32_t lhs, uint32_t rhs,
   return false;
 }
 
-// acc += lhs * rhs as one matmul2d<descriptor, execution_simdgroup> over
-// cooperative tensors, multiply_accumulate mode, full precision.
+// Returns the 8 lanes [8 * block, 8 * block + 8) of |value|.
+static iree_status_t loom_metal_air_tensor_ops_block(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t value, uint32_t index,
+    loom_metal_air_value_t* out_value) {
+  int32_t mask[8];
+  for (int32_t i = 0; i < 8; ++i) {
+    mask[i] = (int32_t)(8 * index) + i;
+  }
+  return loom_metal_air_build_shuffle_vector(
+      state->air, block, value, value, mask, IREE_ARRAYSIZE(mask), out_value);
+}
+
+// Bitcasts the i16-carried bf16 vector |value| to the bfloat vector the
+// intrinsics take, at the point of use (bf16 values travel as i16; see
+// loom_metal_air_scalar_type).
+static iree_status_t loom_metal_air_tensor_ops_as_bfloat(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t value, loom_metal_air_value_t* out_value) {
+  loom_metal_air_type_t bfloat_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+      state->air, LOOM_METAL_AIR_TYPE_BFLOAT, &bfloat_type));
+  loom_metal_air_type_t vector_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_like(
+      state, loom_metal_air_value_type(state->air, value), bfloat_type,
+      &vector_type));
+  return loom_metal_air_build_cast(state->air, block,
+                                   LOOM_METAL_AIR_CAST_BITCAST, value,
+                                   vector_type, out_value);
+}
+
+// Returns accumulator block |value| in the intrinsics' accumulator type:
+// float for f16, bf16 and f32 accumulators, i32 for i32.
+static iree_status_t loom_metal_air_tensor_ops_widen(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_scalar_type_t element_type, loom_metal_air_value_t value,
+    loom_metal_air_value_t* out_value) {
+  if (element_type == LOOM_SCALAR_TYPE_F32 ||
+      element_type == LOOM_SCALAR_TYPE_I32) {
+    *out_value = value;
+    return iree_ok_status();
+  }
+  if (element_type == LOOM_SCALAR_TYPE_BF16) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_tensor_ops_as_bfloat(state, block, value, &value));
+  }
+  loom_metal_air_type_t float_element = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+      state->air, LOOM_METAL_AIR_TYPE_FLOAT, &float_element));
+  loom_metal_air_type_t float_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_like(
+      state, loom_metal_air_value_type(state->air, value), float_element,
+      &float_type));
+  return loom_metal_air_build_cast(state->air, block, LOOM_METAL_AIR_CAST_FPEXT,
+                                   value, float_type, out_value);
+}
+
+// Inverse of loom_metal_air_tensor_ops_widen: rounds a float accumulator
+// block back to f16 or bf16 (the bf16 result as its i16 encoding).
+static iree_status_t loom_metal_air_tensor_ops_narrow(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_scalar_type_t element_type, loom_metal_air_value_t value,
+    loom_metal_air_value_t* out_value) {
+  if (element_type == LOOM_SCALAR_TYPE_F32 ||
+      element_type == LOOM_SCALAR_TYPE_I32) {
+    *out_value = value;
+    return iree_ok_status();
+  }
+  loom_metal_air_type_t narrow_element = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+      state->air,
+      element_type == LOOM_SCALAR_TYPE_BF16 ? LOOM_METAL_AIR_TYPE_BFLOAT
+                                            : LOOM_METAL_AIR_TYPE_HALF,
+      &narrow_element));
+  loom_metal_air_type_t narrow_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_like(
+      state, loom_metal_air_value_type(state->air, value), narrow_element,
+      &narrow_type));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(state->air, block,
+                                                 LOOM_METAL_AIR_CAST_FPTRUNC,
+                                                 value, narrow_type, &value));
+  if (element_type != LOOM_SCALAR_TYPE_BF16) {
+    *out_value = value;
+    return iree_ok_status();
+  }
+  loom_metal_air_type_t bits_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_like(state, narrow_type,
+                                                state->i16_type, &bits_type));
+  return loom_metal_air_build_cast(state->air, block,
+                                   LOOM_METAL_AIR_CAST_BITCAST, value,
+                                   bits_type, out_value);
+}
+
+// Concatenates |count| (1, 2 or 4) 8-lane blocks in order.
+static iree_status_t loom_metal_air_tensor_ops_concat(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_metal_air_value_t* blocks, uint32_t count,
+    loom_metal_air_value_t* out_value) {
+  int32_t mask[32];
+  for (int32_t i = 0; i < 32; ++i) {
+    mask[i] = i;
+  }
+  for (uint32_t width = 8; count > 1; width *= 2, count /= 2) {
+    for (uint32_t i = 0; i < count / 2; ++i) {
+      IREE_RETURN_IF_ERROR(loom_metal_air_build_shuffle_vector(
+          state->air, block, blocks[2 * i], blocks[2 * i + 1], mask, 2 * width,
+          &blocks[i]));
+    }
+  }
+  *out_value = blocks[0];
+  return iree_ok_status();
+}
+
+// acc += lhs * rhs over register operands, multiply_accumulate mode, full
+// precision, no transposes.
 static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
     loom_metal_air_kernel_state_t* state,
     const loom_metal_air_packet_t* packet) {
-  loom_metal_air_tensor_ops_t ops = {.state = state, .block = packet->block};
+  loom_metal_air_tensor_ops_operand_t operands[3];
   for (int i = 0; i < 3; ++i) {
-    if (!loom_metal_air_tensor_ops_operand_type(
-            state, loom_metal_air_value_type(state->air, packet->operands[i]),
+    if (!loom_metal_air_tensor_ops_operand(
+            state, packet->operands[i],
             loom_metal_air_low_value_element_type(
                 state, loom_op_const_operands(packet->op)[i]),
-            &ops.operands[i])) {
+            &operands[i])) {
       return loom_metal_air_reject(
           state, packet->op, "f16, bf16, f32, i8 or i32 cooperative tensors");
     }
   }
+  const loom_scalar_type_t input_type = operands[0].element_type;
+  const loom_scalar_type_t accumulator_type = operands[2].element_type;
+  const bool is_integer = input_type == LOOM_SCALAR_TYPE_I8;
+  if (operands[1].element_type != input_type ||
+      is_integer != (accumulator_type == LOOM_SCALAR_TYPE_I32) ||
+      (!is_integer && accumulator_type != LOOM_SCALAR_TYPE_F32 &&
+       accumulator_type != input_type)) {
+    return loom_metal_air_reject(
+        state, packet->op,
+        "f16, bf16 or i8 inputs with an f32, i32 or input-typed accumulator");
+  }
   uint32_t mnk[3] = {0};
-  if (!loom_metal_air_tensor_ops_shape(ops.operands[0].element_count,
-                                       ops.operands[1].element_count,
-                                       ops.operands[2].element_count, mnk)) {
+  if (!loom_metal_air_tensor_ops_shape(operands[0].element_count,
+                                       operands[1].element_count,
+                                       operands[2].element_count, mnk)) {
     return loom_metal_air_reject(state, packet->op,
                                  "a tensor_ops matmul2d register shape");
   }
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
-      state->air, state->i8_type, LOOM_METAL_AIR_ADDRESS_SPACE_PRIVATE,
-      &ops.byte_pointer_type));
-  const uint32_t transpose_left = 0, transpose_right = 0, relaxed = 0;
-  const uint32_t multiply_accumulate = 1;
+  const uint32_t mb_count = mnk[0] / 16;
+  const uint32_t nb_count = mnk[1] / 16;
+  const uint32_t kb_count = mnk[2] / 16;
+  const loom_metal_air_block_t block = packet->block;
+
+  // Operand blocks: lhs (mb, kb) at mb * kb_count + kb, rhs (kb, nb) at
+  // kb * nb_count + nb, accumulator (mb, nb) at mb * nb_count + nb.
+  loom_metal_air_value_t lhs[4];
+  loom_metal_air_value_t rhs[4];
+  loom_metal_air_value_t accumulator[4];
+  for (uint32_t i = 0; i < mb_count * kb_count; ++i) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
+        state, block, packet->operands[0], i, &lhs[i]));
+    if (input_type == LOOM_SCALAR_TYPE_BF16) {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_air_tensor_ops_as_bfloat(state, block, lhs[i], &lhs[i]));
+    }
+  }
+  for (uint32_t i = 0; i < kb_count * nb_count; ++i) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
+        state, block, packet->operands[1], i, &rhs[i]));
+    if (input_type == LOOM_SCALAR_TYPE_BF16) {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_air_tensor_ops_as_bfloat(state, block, rhs[i], &rhs[i]));
+    }
+  }
+  for (uint32_t i = 0; i < mb_count * nb_count; ++i) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
+        state, block, packet->operands[2], i, &accumulator[i]));
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_widen(
+        state, block, accumulator_type, accumulator[i], &accumulator[i]));
+  }
+
+  // air.simdgroup_matrix_16x16x16_[widening_]multiply_accumulate.<f.f|s.s>.
+  //     <acc>.<lhs>.<rhs>.<acc>(lhs, transpose, rhs, transpose, acc)
+  const loom_metal_air_type_t accumulator_block_type =
+      loom_metal_air_value_type(state->air, accumulator[0]);
+  const loom_metal_air_type_t input_block_type =
+      loom_metal_air_value_type(state->air, lhs[0]);
+  char name[128];
+  snprintf(name, sizeof(name), "air.simdgroup_matrix_16x16x16_%s.",
+           is_integer ? "widening_multiply_accumulate.s.s"
+                      : "multiply_accumulate.f.f");
+  loom_metal_air_append_type_suffix(state, accumulator_block_type, name,
+                                    sizeof(name));
+  const loom_metal_air_type_t suffix_types[3] = {
+      input_block_type, input_block_type, accumulator_block_type};
   for (int i = 0; i < 3; ++i) {
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_const_i32(state, mnk[i], &ops.descriptor[i]));
+    const size_t length = strlen(name);
+    snprintf(name + length, sizeof(name) - length, ".");
+    loom_metal_air_append_type_suffix(state, suffix_types[i], name,
+                                      sizeof(name));
   }
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
-      state->air, state->i8_type, transpose_left, &ops.descriptor[3]));
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
-      state->air, state->i8_type, transpose_right, &ops.descriptor[4]));
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(state->air, state->i8_type,
-                                                relaxed, &ops.descriptor[5]));
+  loom_metal_air_type_t param_types[5] = {input_block_type, state->i1_type,
+                                          input_block_type, state->i1_type,
+                                          accumulator_block_type};
+  loom_metal_air_type_t function_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_function(
+      state->air, accumulator_block_type, param_types,
+      IREE_ARRAYSIZE(param_types), &function_type));
+  loom_metal_air_attribute_list_t attrs = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(
-      loom_metal_air_const_i32(state, multiply_accumulate, &ops.descriptor[6]));
-
-  // The descriptor in memory as five words: the three i8 flags pack into the
-  // fourth word's low bytes, the mode is the fifth.
-  loom_metal_air_type_t descriptor_type = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_array(state->air, state->i32_type, 5,
-                                                 &descriptor_type));
-  loom_metal_air_value_t words[5];
-  const uint32_t word_values[5] = {
-      mnk[0], mnk[1], mnk[2],
-      transpose_left | (transpose_right << 8) | (relaxed << 16),
-      multiply_accumulate};
-  for (int i = 0; i < 5; ++i) {
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_const_i32(state, word_values[i], &words[i]));
-  }
-  loom_metal_air_value_t descriptor_value = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_const_aggregate(
-      state->air, descriptor_type, words, 5, &descriptor_value));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_alloca(state->air, state->blocks[0],
-                                                   descriptor_type, 4,
-                                                   &ops.descriptor_pointer));
-  IREE_RETURN_IF_ERROR(loom_metal_air_build_store(
-      state->air, packet->block, descriptor_value, ops.descriptor_pointer, 4));
-
-  IREE_RETURN_IF_ERROR(loom_metal_air_call(
-      state, packet->block, "air.get_simdgroup_size.i32", state->i32_type, NULL,
-      0, LOOM_METAL_AIR_ATTRS_PURE, &ops.threads));
-
-  for (uint32_t i = 0; i < 3; ++i) {
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_tensor_ops_fill(&ops, i, packet->operands[i]));
+      loom_metal_air_attrs(state, LOOM_METAL_AIR_ATTRS_CONVERGENT, &attrs));
+  loom_metal_air_value_t callee = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_module_get_or_declare_function(
+      state->air, iree_make_cstring_view(name), function_type, attrs, &callee));
+  loom_metal_air_value_t no_transpose = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i1_type, 0, &no_transpose));
+  // The helper's float calls carry `fast`; matching them keeps the backend's
+  // view of the products unchanged.
+  const loom_metal_air_call_options_t options = {
+      .attributes = LOOM_METAL_AIR_NONE,
+      .fast_math_flags = is_integer ? 0 : LOOM_METAL_AIR_FMF_FAST,
+      .tail = true,
+  };
+  for (uint32_t kb = 0; kb < kb_count; ++kb) {
+    for (uint32_t nb = 0; nb < nb_count; ++nb) {
+      for (uint32_t mb = 0; mb < mb_count; ++mb) {
+        loom_metal_air_value_t* target = &accumulator[mb * nb_count + nb];
+        const loom_metal_air_value_t args[5] = {
+            lhs[mb * kb_count + kb], no_transpose, rhs[kb * nb_count + nb],
+            no_transpose, *target};
+        IREE_RETURN_IF_ERROR(
+            loom_metal_air_build_call(state->air, block, callee, args,
+                                      IREE_ARRAYSIZE(args), &options, target));
+      }
+    }
   }
 
-  loom_metal_air_value_t run_args[5];
-  run_args[0] = ops.descriptor_pointer;
-  for (uint32_t i = 0; i < 3; ++i) {
-    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_element_pointer(
-        &ops, i, 0xFFFFu, &run_args[1 + i]));
+  for (uint32_t i = 0; i < mb_count * nb_count; ++i) {
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_narrow(
+        state, block, accumulator_type, accumulator[i], &accumulator[i]));
   }
-  run_args[4] = ops.threads;
-  char run_name[64];
-  snprintf(run_name, sizeof(run_name), "run_cooperative_%s_%s_%s",
-           ops.operands[0].spelling, ops.operands[1].spelling,
-           ops.operands[2].spelling);
-  IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_call(
-      &ops, run_name, LOOM_METAL_AIR_NONE, run_args, 5, NULL));
-
-  const loom_metal_air_tensor_ops_operand_t* result = &ops.operands[2];
-  const loom_metal_air_type_t result_type =
-      loom_metal_air_value_type(state->air, packet->operands[2]);
   loom_metal_air_value_t value = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(
-      loom_metal_air_const_undef(state->air, result_type, &value));
-  for (uint32_t i = 0; i < result->element_count; ++i) {
-    loom_metal_air_value_t address = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_tensor_ops_element_address(&ops, 2, i, &address));
-    loom_metal_air_value_t element = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_load(
-        state->air, packet->block, address, result->element_bytes, &element));
-    loom_metal_air_value_t index = LOOM_METAL_AIR_NONE;
-    IREE_RETURN_IF_ERROR(loom_metal_air_const_i32(state, i, &index));
-    IREE_RETURN_IF_ERROR(loom_metal_air_build_insert_element(
-        state->air, packet->block, value, element, index, &value));
-  }
+  IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_concat(
+      state, block, accumulator, mb_count * nb_count, &value));
   return loom_metal_air_finish(state, packet, value);
 }
 
