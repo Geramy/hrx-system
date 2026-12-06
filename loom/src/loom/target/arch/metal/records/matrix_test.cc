@@ -26,9 +26,10 @@ constexpr loom_target_matrix_element_type_t kI32 =
 constexpr uint8_t kApple9 = 1;
 constexpr uint8_t kApple10 = 2;
 
-loom_target_condition_outcome_t Evaluate(
+loom_target_condition_outcome_t EvaluateMixed(
     uint8_t selector, uint32_t m, uint32_t n, uint32_t k,
-    loom_target_matrix_element_type_t input,
+    loom_target_matrix_element_type_t lhs,
+    loom_target_matrix_element_type_t rhs,
     loom_target_matrix_element_type_t accumulator) {
   loom_target_facts_t facts = {};
   facts.selector = selector;
@@ -36,11 +37,18 @@ loom_target_condition_outcome_t Evaluate(
       .m = m,
       .n = n,
       .k = k,
-      .lhs = input,
-      .rhs = input,
+      .lhs = lhs,
+      .rhs = rhs,
       .accumulator = accumulator,
   };
   return loom_metal_target_facts_evaluate_matrix_mma(&facts, &query);
+}
+
+loom_target_condition_outcome_t Evaluate(
+    uint8_t selector, uint32_t m, uint32_t n, uint32_t k,
+    loom_target_matrix_element_type_t input,
+    loom_target_matrix_element_type_t accumulator) {
+  return EvaluateMixed(selector, m, n, k, input, input, accumulator);
 }
 
 TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
@@ -48,7 +56,8 @@ TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
                                 {32, 32, 16}, {16, 32, 32}, {32, 16, 32},
                                 {32, 32, 32}};
   const loom_target_matrix_element_type_t types[][2] = {
-      {kF16, kF32}, {kBF16, kF32}, {kF16, kF16}, {kBF16, kBF16}, {kI8, kI32}};
+      {kF16, kF32},   {kBF16, kF32}, {kF16, kF16},
+      {kBF16, kBF16}, {kF32, kF32},  {kI8, kI32}};
   for (const auto& shape : shapes) {
     for (const auto& type : types) {
       EXPECT_EQ(
@@ -57,6 +66,33 @@ TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
           << shape[0] << "x" << shape[1] << "x" << shape[2];
     }
   }
+}
+
+TEST(MetalMatrixCapabilityTest, TensorOpsMixFloatInputs) {
+  const loom_target_matrix_element_type_t floats[] = {kF16, kBF16, kF32};
+  for (auto lhs : floats) {
+    for (auto rhs : floats) {
+      EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, lhs, rhs, kF32),
+                LOOM_TARGET_CONDITION_MATCH);
+      EXPECT_EQ(EvaluateMixed(kApple9, 16, 32, 32, lhs, rhs, kF32),
+                LOOM_TARGET_CONDITION_REJECT);
+      // The 16x16x16 and 8x8x8 simdgroup_matrix tiles take one input type.
+      if (lhs != rhs) {
+        EXPECT_EQ(EvaluateMixed(kApple10, 16, 16, 16, lhs, rhs, kF32),
+                  LOOM_TARGET_CONDITION_REJECT);
+        EXPECT_EQ(EvaluateMixed(kApple10, 8, 8, 8, lhs, rhs, kF32),
+                  LOOM_TARGET_CONDITION_REJECT);
+      }
+    }
+  }
+  // 16-bit accumulators take only inputs of their own type, and integer inputs
+  // do not mix with floating-point ones.
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kF32, kF32, kF16),
+            LOOM_TARGET_CONDITION_REJECT);
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kBF16, kF32, kBF16),
+            LOOM_TARGET_CONDITION_REJECT);
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kI8, kF32, kF32),
+            LOOM_TARGET_CONDITION_REJECT);
 }
 
 TEST(MetalMatrixCapabilityTest, WideTensorOpsNeedNeuralAccelerators) {
@@ -103,8 +139,7 @@ TEST(MetalMatrixCapabilityTest, RejectsShapesWithoutNativeMultiplyAccumulate) {
   // Family 9 has no neural accelerators.
   EXPECT_EQ(Evaluate(kApple9, 16, 32, 16, kF16, kF32),
             LOOM_TARGET_CONDITION_REJECT);
-  // No cooperative helper takes f32 inputs.
-  EXPECT_EQ(Evaluate(kApple10, 16, 32, 16, kF32, kF32),
+  EXPECT_EQ(Evaluate(kApple9, 16, 32, 16, kF32, kF32),
             LOOM_TARGET_CONDITION_REJECT);
   // i8 inputs accumulate only in i32, and only on the neural accelerators.
   EXPECT_EQ(Evaluate(kApple10, 32, 32, 32, kI8, kF32),

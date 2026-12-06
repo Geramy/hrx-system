@@ -3374,8 +3374,8 @@ static iree_status_t loom_metal_air_tensor_ops_concat(
   return iree_ok_status();
 }
 
-// acc += lhs * rhs over register operands, multiply_accumulate mode, full
-// precision, no transposes.
+// acc += lhs * rhs over register operands, multiply_accumulate mode, no
+// transposes.
 static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
     loom_metal_air_kernel_state_t* state,
     const loom_metal_air_packet_t* packet) {
@@ -3390,16 +3390,20 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
           state, packet->op, "f16, bf16, f32, i8 or i32 cooperative tensors");
     }
   }
-  const loom_scalar_type_t input_type = operands[0].element_type;
+  const loom_scalar_type_t lhs_type = operands[0].element_type;
+  const loom_scalar_type_t rhs_type = operands[1].element_type;
   const loom_scalar_type_t accumulator_type = operands[2].element_type;
-  const bool is_integer = input_type == LOOM_SCALAR_TYPE_I8;
-  if (operands[1].element_type != input_type ||
+  const bool is_integer = lhs_type == LOOM_SCALAR_TYPE_I8;
+  if (is_integer != (rhs_type == LOOM_SCALAR_TYPE_I8) ||
+      lhs_type == LOOM_SCALAR_TYPE_I32 || rhs_type == LOOM_SCALAR_TYPE_I32 ||
       is_integer != (accumulator_type == LOOM_SCALAR_TYPE_I32) ||
+      accumulator_type == LOOM_SCALAR_TYPE_I8 ||
       (!is_integer && accumulator_type != LOOM_SCALAR_TYPE_F32 &&
-       accumulator_type != input_type)) {
-    return loom_metal_air_reject(
-        state, packet->op,
-        "f16, bf16 or i8 inputs with an f32, i32 or input-typed accumulator");
+       (accumulator_type != lhs_type || accumulator_type != rhs_type))) {
+    return loom_metal_air_reject(state, packet->op,
+                                 "i8 inputs with an i32 accumulator, or f16, "
+                                 "bf16 or f32 inputs with an f32 or "
+                                 "input-typed accumulator");
   }
   uint32_t mnk[3] = {0};
   if (!loom_metal_air_tensor_ops_shape(operands[0].element_count,
@@ -3421,7 +3425,7 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   for (uint32_t i = 0; i < mb_count * kb_count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
         state, block, packet->operands[0], i, &lhs[i]));
-    if (input_type == LOOM_SCALAR_TYPE_BF16) {
+    if (lhs_type == LOOM_SCALAR_TYPE_BF16) {
       IREE_RETURN_IF_ERROR(
           loom_metal_air_tensor_ops_as_bfloat(state, block, lhs[i], &lhs[i]));
     }
@@ -3429,7 +3433,7 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   for (uint32_t i = 0; i < kb_count * nb_count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
         state, block, packet->operands[1], i, &rhs[i]));
-    if (input_type == LOOM_SCALAR_TYPE_BF16) {
+    if (rhs_type == LOOM_SCALAR_TYPE_BF16) {
       IREE_RETURN_IF_ERROR(
           loom_metal_air_tensor_ops_as_bfloat(state, block, rhs[i], &rhs[i]));
     }
@@ -3445,8 +3449,10 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   //     <acc>.<lhs>.<rhs>.<acc>(lhs, transpose, rhs, transpose, acc)
   const loom_metal_air_type_t accumulator_block_type =
       loom_metal_air_value_type(state->air, accumulator[0]);
-  const loom_metal_air_type_t input_block_type =
+  const loom_metal_air_type_t lhs_block_type =
       loom_metal_air_value_type(state->air, lhs[0]);
+  const loom_metal_air_type_t rhs_block_type =
+      loom_metal_air_value_type(state->air, rhs[0]);
   char name[128];
   snprintf(name, sizeof(name), "air.simdgroup_matrix_16x16x16_%s.",
            is_integer ? "widening_multiply_accumulate.s.s"
@@ -3454,15 +3460,15 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   loom_metal_air_append_type_suffix(state, accumulator_block_type, name,
                                     sizeof(name));
   const loom_metal_air_type_t suffix_types[3] = {
-      input_block_type, input_block_type, accumulator_block_type};
+      lhs_block_type, rhs_block_type, accumulator_block_type};
   for (int i = 0; i < 3; ++i) {
     const size_t length = strlen(name);
     snprintf(name + length, sizeof(name) - length, ".");
     loom_metal_air_append_type_suffix(state, suffix_types[i], name,
                                       sizeof(name));
   }
-  loom_metal_air_type_t param_types[5] = {input_block_type, state->i1_type,
-                                          input_block_type, state->i1_type,
+  loom_metal_air_type_t param_types[5] = {lhs_block_type, state->i1_type,
+                                          rhs_block_type, state->i1_type,
                                           accumulator_block_type};
   loom_metal_air_type_t function_type = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_type_function(

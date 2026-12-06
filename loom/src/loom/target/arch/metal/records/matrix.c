@@ -55,21 +55,46 @@ static const loom_metal_tensor_ops_shape_t kLoomMetalTensorOpsShapes[] = {
 };
 
 typedef struct loom_metal_tensor_ops_types_t {
-  loom_contract_numeric_type_t input;
+  loom_contract_numeric_type_t lhs;
+  loom_contract_numeric_type_t rhs;
   loom_contract_numeric_type_t accumulator;
 } loom_metal_tensor_ops_types_t;
 
-// Input and accumulator types with `run_cooperative_<in>_<in>_<acc>` helpers in
-// the macOS 26.2 ABI; the emitter calls the 16x16x16 intrinsics those helpers
-// reduce to. i8 operands and i32 accumulators use the same 16x16-block layout
-// as the 16-bit types (bd-28z.8.21.19). ui8_ui8_i32 also exists, but vector.mma
-// operands carry no signedness.
+// Operand types with `run_cooperative_<lhs>_<rhs>_<acc>` helpers in the macOS
+// 26.2 ABI; the emitter calls the 16x16x16 intrinsics those helpers reduce to.
+// i8 operands and i32 accumulators use the same 16x16-block layout as the
+// floating-point types (bd-28z.8.21.19). ui8_ui8_i32 also exists, but
+// vector.mma operands carry no signedness.
+//
+// Helpers with an f32 input reach the intrinsic only when the descriptor sets
+// relaxed_precision, and otherwise run 8x8 simdgroup_matrix products. The
+// hardware may therefore round f32 inputs below f32 precision
+// (bd-28z.8.23.8); 8x8x8 vector.mma keeps the full-precision products.
 static const loom_metal_tensor_ops_types_t kLoomMetalTensorOpsTypes[] = {
-    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F16},
-    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_BF16},
-    {LOOM_CONTRACT_NUMERIC_I8, LOOM_CONTRACT_NUMERIC_I32},
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F16,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_BF16,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F16,
+     LOOM_CONTRACT_NUMERIC_F16},
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_BF16,
+     LOOM_CONTRACT_NUMERIC_BF16},
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_BF16,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F16,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_F32, LOOM_CONTRACT_NUMERIC_F32,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F32,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_F32, LOOM_CONTRACT_NUMERIC_BF16,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F32,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_F32, LOOM_CONTRACT_NUMERIC_F16,
+     LOOM_CONTRACT_NUMERIC_F32},
+    {LOOM_CONTRACT_NUMERIC_I8, LOOM_CONTRACT_NUMERIC_I8,
+     LOOM_CONTRACT_NUMERIC_I32},
 };
 
 bool loom_metal_tensor_ops_matmul_shape_is_supported(int64_t m, int64_t n,
@@ -91,7 +116,7 @@ bool loom_metal_tensor_ops_matmul_types_are_supported(
   for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(kLoomMetalTensorOpsTypes);
        ++i) {
     const loom_metal_tensor_ops_types_t* types = &kLoomMetalTensorOpsTypes[i];
-    if (lhs == types->input && rhs == types->input &&
+    if (lhs == types->lhs && rhs == types->rhs &&
         accumulator == types->accumulator && result == types->accumulator) {
       return true;
     }
