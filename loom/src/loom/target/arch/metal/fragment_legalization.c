@@ -19,6 +19,11 @@
 #define LOOM_METAL_WAVE32_TILE 16
 #define LOOM_METAL_WAVE32_SOURCE_ELEMENTS 16
 #define LOOM_METAL_WAVE32_RESULT_ELEMENTS 8
+// Elements of a 16x16 tensor-operation block held by one lane, as two rows of
+// contiguous elements.
+#define LOOM_METAL_TENSOR_BLOCK_ELEMENTS 8
+#define LOOM_METAL_TENSOR_BLOCK_ROWS 2
+#define LOOM_METAL_TENSOR_BLOCK_RUN 4
 
 static bool loom_metal_value_is_index_constant(const loom_module_t* module,
                                                loom_value_id_t value,
@@ -240,6 +245,128 @@ static iree_status_t loom_metal_wave32_element_loads(
   return iree_ok_status();
 }
 
+// Indices of the two runs of contiguous elements that a lane holds of a 16x16
+// tensor-operation block. Lane L starts both at column 4*(L%2) + 8*((L/8)%2);
+// the rows are ((L/2)%4) + 4*(L/16) and eight rows later.
+static iree_status_t loom_metal_tensor_block_runs(
+    loom_builder_t* builder, const loom_metal_fragment_access_t* access,
+    loom_location_id_t location,
+    loom_value_id_t out_indices[LOOM_METAL_TENSOR_BLOCK_ROWS][2]) {
+  loom_op_t* op = NULL;
+  IREE_RETURN_IF_ERROR(loom_kernel_subgroup_lane_id_build(
+      builder, loom_type_scalar(LOOM_SCALAR_TYPE_INDEX), location, &op));
+  const loom_value_id_t lane = loom_kernel_subgroup_lane_id_result(op);
+  // Each term is (lane / divisor) % modulus * scale.
+  static const struct {
+    uint8_t axis;
+    uint8_t divisor;
+    uint8_t modulus;
+    uint8_t scale;
+  } kTerms[] = {{0, 2, 4, 1}, {0, 16, 2, 4}, {1, 1, 2, 4}, {1, 8, 2, 8}};
+  loom_value_id_t origin[2] = {access->origin[0], access->origin[1]};
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(kTerms); ++i) {
+    loom_value_id_t divisor = LOOM_VALUE_ID_INVALID;
+    loom_value_id_t modulus = LOOM_VALUE_ID_INVALID;
+    loom_value_id_t scale = LOOM_VALUE_ID_INVALID;
+    IREE_RETURN_IF_ERROR(loom_metal_index_constant(builder, kTerms[i].divisor,
+                                                   location, &divisor));
+    IREE_RETURN_IF_ERROR(loom_metal_index_constant(builder, kTerms[i].modulus,
+                                                   location, &modulus));
+    IREE_RETURN_IF_ERROR(loom_metal_index_constant(builder, kTerms[i].scale,
+                                                   location, &scale));
+    IREE_RETURN_IF_ERROR(
+        loom_index_div_build(builder, lane, divisor, location, &op));
+    IREE_RETURN_IF_ERROR(loom_index_rem_build(
+        builder, loom_index_div_result(op), modulus, location, &op));
+    IREE_RETURN_IF_ERROR(loom_index_mul_build(
+        builder, loom_index_rem_result(op), scale, location, &op));
+    loom_value_id_t* axis_origin = &origin[kTerms[i].axis];
+    IREE_RETURN_IF_ERROR(loom_metal_index_add(builder, *axis_origin,
+                                              loom_index_mul_result(op),
+                                              location, axis_origin));
+  }
+  loom_value_id_t eight = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(loom_metal_index_constant(
+      builder, LOOM_METAL_WAVE32_TILE / 2, location, &eight));
+  out_indices[0][0] = origin[0];
+  out_indices[0][1] = origin[1];
+  out_indices[1][1] = origin[1];
+  return loom_metal_index_add(builder, origin[0], eight, location,
+                              &out_indices[1][0]);
+}
+
+static loom_type_t loom_metal_tensor_block_run_type(
+    loom_scalar_type_t element_type) {
+  return loom_type_shaped_1d(
+      LOOM_TYPE_VECTOR, element_type,
+      loom_dim_pack_static(LOOM_METAL_TENSOR_BLOCK_RUN), 0);
+}
+
+static iree_status_t loom_metal_tensor_block_load(
+    loom_builder_t* builder, const loom_metal_fragment_access_t* access,
+    loom_scalar_type_t element_type, loom_type_t result_type,
+    loom_location_id_t location, loom_value_id_t* out_value) {
+  loom_value_id_t indices[LOOM_METAL_TENSOR_BLOCK_ROWS][2];
+  IREE_RETURN_IF_ERROR(
+      loom_metal_tensor_block_runs(builder, access, location, indices));
+  const int64_t dynamic[2] = {INT64_MIN, INT64_MIN};
+  loom_value_id_t runs[LOOM_METAL_TENSOR_BLOCK_ROWS];
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(runs); ++i) {
+    loom_op_t* load = NULL;
+    IREE_RETURN_IF_ERROR(loom_vector_load_build(
+        builder, 0, 0, access->view, indices[i], 2, dynamic, 2, 0, 0,
+        loom_metal_tensor_block_run_type(element_type), location, &load));
+    runs[i] = loom_vector_load_result(load);
+  }
+  loom_op_t* concat = NULL;
+  IREE_RETURN_IF_ERROR(loom_vector_concat_build(
+      builder, 0, runs, IREE_ARRAYSIZE(runs), result_type, location, &concat));
+  *out_value = loom_vector_concat_result(concat);
+  return iree_ok_status();
+}
+
+static iree_status_t loom_metal_tensor_block_store(
+    loom_builder_t* builder, const loom_metal_fragment_access_t* access,
+    loom_value_id_t value, loom_scalar_type_t element_type,
+    loom_location_id_t location) {
+  loom_value_id_t indices[LOOM_METAL_TENSOR_BLOCK_ROWS][2];
+  IREE_RETURN_IF_ERROR(
+      loom_metal_tensor_block_runs(builder, access, location, indices));
+  const int64_t dynamic[2] = {INT64_MIN, INT64_MIN};
+  for (int64_t i = 0; i < LOOM_METAL_TENSOR_BLOCK_ROWS; ++i) {
+    loom_value_id_t elements[LOOM_METAL_TENSOR_BLOCK_RUN];
+    for (int64_t e = 0; e < LOOM_METAL_TENSOR_BLOCK_RUN; ++e) {
+      const int64_t position = i * LOOM_METAL_TENSOR_BLOCK_RUN + e;
+      loom_op_t* extract = NULL;
+      IREE_RETURN_IF_ERROR(loom_vector_extract_build(
+          builder, value, NULL, 0, &position, 1,
+          loom_type_scalar(element_type), location, &extract));
+      elements[e] = loom_vector_extract_result(extract);
+    }
+    loom_op_t* run = NULL;
+    IREE_RETURN_IF_ERROR(loom_vector_from_elements_build(
+        builder, elements, IREE_ARRAYSIZE(elements),
+        loom_metal_tensor_block_run_type(element_type), location, &run));
+    loom_op_t* store = NULL;
+    IREE_RETURN_IF_ERROR(loom_vector_store_build(
+        builder, 0, 0, loom_vector_from_elements_result(run), access->view,
+        indices[i], 2, dynamic, 2, 0, 0, location, &store));
+  }
+  return iree_ok_status();
+}
+
+// True when an lhs or rhs payload holds a lane's share of a 16x16
+// tensor-operation block. Its runs are contiguous only in a row-major view.
+static bool loom_metal_fragment_is_tensor_block(const loom_module_t* module,
+                                                loom_vector_role_t role,
+                                                loom_type_t payload_type,
+                                                loom_value_id_t view) {
+  return (role == LOOM_VECTOR_ROLE_LHS || role == LOOM_VECTOR_ROLE_RHS) &&
+         loom_metal_is_wave32_payload(payload_type,
+                                      LOOM_METAL_TENSOR_BLOCK_ELEMENTS) &&
+         !loom_type_has_encoding(loom_module_value_type(module, view));
+}
+
 static iree_status_t loom_metal_rewrite_fragment_load(loom_rewriter_t* rewriter,
                                                       loom_op_t* op,
                                                       bool* out_rewritten) {
@@ -252,9 +379,12 @@ static iree_status_t loom_metal_rewrite_fragment_load(loom_rewriter_t* rewriter,
       role == LOOM_VECTOR_ROLE_LHS || role == LOOM_VECTOR_ROLE_RHS;
   const uint64_t element_count = is_source ? LOOM_METAL_WAVE32_SOURCE_ELEMENTS
                                            : LOOM_METAL_WAVE32_RESULT_ELEMENTS;
+  const bool is_tensor_block = loom_metal_fragment_is_tensor_block(
+      module, role, result_type, loom_vector_fragment_load_view(op));
   if (loom_vector_fragment_load_blocks_is_present(op) ||
       loom_vector_fragment_load_auxiliary(op).count != 0 ||
-      !loom_metal_is_wave32_payload(result_type, element_count) ||
+      !(is_tensor_block ||
+        loom_metal_is_wave32_payload(result_type, element_count)) ||
       !loom_metal_value_is_index_constant(
           module, loom_vector_fragment_load_rows(op), LOOM_METAL_WAVE32_TILE) ||
       !loom_metal_value_is_index_constant(module,
@@ -280,10 +410,16 @@ static iree_status_t loom_metal_rewrite_fragment_load(loom_rewriter_t* rewriter,
     return iree_ok_status();
   }
   loom_metal_wave32_lane_t lane = {0};
-  IREE_RETURN_IF_ERROR(loom_metal_wave32_lane(builder, location, &lane));
+  if (!is_tensor_block) {
+    IREE_RETURN_IF_ERROR(loom_metal_wave32_lane(builder, location, &lane));
+  }
 
   loom_value_id_t payload_value = LOOM_VALUE_ID_INVALID;
-  if (role == LOOM_VECTOR_ROLE_LHS &&
+  if (is_tensor_block) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_tensor_block_load(builder, &access, element_type,
+                                     result_type, location, &payload_value));
+  } else if (role == LOOM_VECTOR_ROLE_LHS &&
       !loom_type_has_encoding(loom_module_value_type(module, view))) {
     // The lane's lhs row is contiguous in a row-major view: one vector load.
     IREE_RETURN_IF_ERROR(loom_metal_wave32_lhs_row_load(
@@ -311,7 +447,11 @@ static iree_status_t loom_metal_rewrite_fragment_store(
   const loom_module_t* module = rewriter->module;
   const loom_value_id_t value = loom_vector_fragment_store_value(op);
   const loom_type_t value_type = loom_module_value_type(module, value);
-  if (loom_vector_fragment_store_role(op) != LOOM_VECTOR_ROLE_RESULT ||
+  const bool is_tensor_block = loom_metal_fragment_is_tensor_block(
+      module, loom_vector_fragment_store_role(op), value_type,
+      loom_vector_fragment_store_view(op));
+  if ((loom_vector_fragment_store_role(op) != LOOM_VECTOR_ROLE_RESULT &&
+       !is_tensor_block) ||
       loom_vector_fragment_store_blocks_is_present(op) ||
       !loom_metal_is_wave32_payload(value_type,
                                     LOOM_METAL_WAVE32_RESULT_ELEMENTS) ||
@@ -329,9 +469,10 @@ static iree_status_t loom_metal_rewrite_fragment_store(
       loom_type_element_type(loom_module_value_type(module, view));
   // A narrower view element selects the store-boundary conversion as an
   // ordinary rounding fptrunc of each element.
-  const bool narrows = element_type == LOOM_SCALAR_TYPE_F32 &&
-                       (view_element_type == LOOM_SCALAR_TYPE_F16 ||
-                        view_element_type == LOOM_SCALAR_TYPE_BF16);
+  const bool narrows =
+      !is_tensor_block && element_type == LOOM_SCALAR_TYPE_F32 &&
+      (view_element_type == LOOM_SCALAR_TYPE_F16 ||
+       view_element_type == LOOM_SCALAR_TYPE_BF16);
   if (view_element_type != element_type && !narrows) {
     return iree_ok_status();
   }
@@ -344,6 +485,13 @@ static iree_status_t loom_metal_rewrite_fragment_store(
   IREE_RETURN_IF_ERROR(
       loom_metal_fragment_access(rewriter, op, location, &access, &supported));
   if (!supported) {
+    return iree_ok_status();
+  }
+  if (is_tensor_block) {
+    IREE_RETURN_IF_ERROR(loom_metal_tensor_block_store(
+        builder, &access, value, element_type, location));
+    IREE_RETURN_IF_ERROR(loom_rewriter_erase(rewriter, op));
+    *out_rewritten = true;
     return iree_ok_status();
   }
   loom_metal_wave32_lane_t lane = {0};

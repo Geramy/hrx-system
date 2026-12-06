@@ -168,7 +168,6 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/integer/wide/observations.loom:@wide_dynamic_lane_values": "TARGET/002",
     "numeric/integer/wide/observations.loom:@wide_scalar_values": "TARGET/002",
     "numeric/matrix/nvfp4.loom:@nvfp4_matrix_values": "TARGET/001",
-    "numeric/matrix/publication.loom:@matrix_publication_values": "TARGET/002",
     "numeric/vector/constants.loom:@vector_f64_constant_selection_values": "TARGET/002",
     "numeric/vector/constants.loom:@vector_float_constant_values": "TARGET/002",
     "numeric/vector/dynamic_windows.loom:@large_captured_tail_values": "TARGET/002",

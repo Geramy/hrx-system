@@ -1,0 +1,81 @@
+// RUN: emit source-low output=low
+
+// A lane's share of a 16x16 tensor-operation block is two runs of four
+// contiguous elements, eight rows apart.
+metal.target<apple10> @target
+
+kernel.def target(@target) @copy_block() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %source = buffer.view %input[%origin] : buffer -> view<16x24xf16>
+  %destination = buffer.view %output[%origin] : buffer -> view<16x16xf16>
+  %block = vector.fragment.load<lhs> %source[%c0, %c0] shape [%c16, %c16] : view<16x24xf16> -> vector<8xf16>
+  vector.fragment.store<lhs> %block, %destination[%c0, %c0] shape [%c16, %c16] : vector<8xf16>, view<16x16xf16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @copy_block() asm {
+  %input = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %output = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %129 = thread_index_in_simdgroup : reg<metal.value : index>
+  %130 = const 1 : reg<metal.value : index>
+  %131 = lshr %129, %130 : reg<metal.value : index>
+  %132 = const 3 : reg<metal.value : index>
+  %133 = and %131, %132 : reg<metal.value : index>
+  %134 = const 4 : reg<metal.value : index>
+  %135 = lshr %129, %134 : reg<metal.value : index>
+  %136 = mul %135, %134 : reg<metal.value : index>
+  %137 = add %136, %133 : reg<metal.value : index>
+  %138 = and %129, %130 : reg<metal.value : index>
+  %139 = const 2 : reg<metal.value : index>
+  %140 = shl %138, %139 : reg<metal.value : index>
+  %141 = const 8 : reg<metal.value : index>
+  %142 = lshr %129, %132 : reg<metal.value : index>
+  %143 = and %142, %130 : reg<metal.value : index>
+  %144 = mul %143, %141 : reg<metal.value : index>
+  %145 = add %144, %140 : reg<metal.value : index>
+  %146 = sext %137
+  %147 = const 48 : reg<metal.value : offset>
+  %148 = mul %146, %147
+  %149 = sext %143
+  %150 = const 4 : reg<metal.value : offset>
+  %151 = shl %149, %150
+  %152 = add %148, %151
+  %153 = sext %138
+  %154 = const 3 : reg<metal.value : offset>
+  %155 = shl %153, %154
+  %156 = add %152, %155
+  %157 = ptr.offset.device %input, %156
+  %158 = load.device %157 {alignment = 2} : reg<metal.value : vector<4xf16>>
+  %170 = const 384 : reg<metal.value : offset>
+  %171 = add %156, %170
+  %172 = ptr.offset.device %input, %171
+  %173 = load.device %172 {alignment = 2} : reg<metal.value : vector<4xf16>>
+  %174 = sext %145
+  %175 = const 1 : reg<metal.value : offset>
+  %176 = shl %174, %175
+  %177 = sext %135
+  %178 = const 7 : reg<metal.value : offset>
+  %179 = shl %177, %178
+  %180 = add %176, %179
+  %181 = sext %133
+  %182 = const 5 : reg<metal.value : offset>
+  %183 = shl %181, %182
+  %184 = add %180, %183
+  %185 = ptr.offset.device %output, %184
+  store.device %185, %158 {alignment = 2}
+  %188 = shl %146, %182
+  %192 = add %188, %151
+  %196 = add %192, %155
+  %197 = const 256 : reg<metal.value : offset>
+  %198 = add %196, %197
+  %199 = ptr.offset.device %output, %198
+  store.device %199, %173 {alignment = 2}
+  return
+}
