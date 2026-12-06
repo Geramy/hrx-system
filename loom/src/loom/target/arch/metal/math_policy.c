@@ -201,6 +201,16 @@ static const loom_target_math_policy_direct_rule_t
         [LOOM_TARGET_MATH_OP_DIVF] = LOOM_METAL_MATH_NATIVE_RULE(
             LOOM_TARGET_MATH_RECIPE_UNKNOWN,
             LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
+        // air.fmod is exact in f32. In f16 it loses the sign of a zero.
+        [LOOM_TARGET_MATH_OP_REMF] = LOOM_TARGET_MATH_POLICY_DIRECT_RULE(
+            LOOM_SCALAR_TYPE_SET_F32, LOOM_TARGET_MATH_LANE_DOMAIN_SET_ALL,
+            LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,
+            LOOM_TARGET_MATH_RECIPE_UNKNOWN,
+            LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,
+            LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,
+            LOOM_METAL_MATH_EVALUATION_NONE,
+            LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT,
+            LOOM_METAL_MATH_CONSTRAINT_NONE),
         [LOOM_TARGET_MATH_OP_CEILF] = LOOM_METAL_MATH_NATIVE_RULE(
             LOOM_TARGET_MATH_RECIPE_UNKNOWN,
             LOOM_METAL_MATH_CONSTRAINT_OP_NATIVE_FLOAT),
@@ -250,6 +260,9 @@ enum loom_metal_math_rule_e {
   LOOM_METAL_MATH_RULE_WIDEN_FP8 = 0,
   // bf16 arithmetic widens to f32 and rounds back.
   LOOM_METAL_MATH_RULE_WIDEN_BF16,
+  // Narrow remainders widen to f32. The remainder of two narrow values is a
+  // value of their type, so rounding it back is exact.
+  LOOM_METAL_MATH_RULE_REMAINDER_WIDEN_NARROW,
   // Strict f32 square root as the precise AIR library function: correctly
   // rounded for normal inputs, subnormal inputs flushed to signed zero.
   LOOM_METAL_MATH_RULE_SQRT_PRECISE_F32,
@@ -280,6 +293,15 @@ static const loom_target_math_policy_rule_t
             {
                 .match = LOOM_METAL_MATH_MATCH(
                     LOOM_SCALAR_TYPE_SET_BF16,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
+                .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
+                .decision_constraint =
+                    LOOM_METAL_MATH_CONSTRAINT_RECIPE_WIDEN_F32_ROUND,
+            },
+        [LOOM_METAL_MATH_RULE_REMAINDER_WIDEN_NARROW] =
+            {
+                .match = LOOM_METAL_MATH_MATCH(
+                    LOOM_SCALAR_TYPE_SET_FLOAT_LE16,
                     LOOM_TARGET_MATH_FASTMATH_FLAG_NONE),
                 .recipe = LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND,
                 .decision_constraint =
@@ -372,6 +394,9 @@ static const loom_target_math_policy_rule_span_t
         [LOOM_TARGET_MATH_OP_SUBF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
         [LOOM_TARGET_MATH_OP_MULF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
         [LOOM_TARGET_MATH_OP_DIVF] = LOOM_METAL_MATH_ARITHMETIC_SPAN,
+        [LOOM_TARGET_MATH_OP_REMF] = LOOM_METAL_MATH_SPAN(
+            LOOM_METAL_MATH_RULE_REMAINDER_WIDEN_NARROW, 1,
+            LOOM_METAL_MATH_CONSTRAINT_ELEMENT_NATIVE_FLOAT),
         [LOOM_TARGET_MATH_OP_CEILF] = LOOM_METAL_MATH_WIDEN_SPAN,
         [LOOM_TARGET_MATH_OP_FLOORF] = LOOM_METAL_MATH_WIDEN_SPAN,
         [LOOM_TARGET_MATH_OP_ROUNDEVENF] = LOOM_METAL_MATH_WIDEN_SPAN,

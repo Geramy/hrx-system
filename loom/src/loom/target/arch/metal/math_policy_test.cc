@@ -104,6 +104,24 @@ TEST(MetalMathPolicyTest, ArithmeticIsNativeAndBfloatWidens) {
   }
 }
 
+TEST(MetalMathPolicyTest, RemainderIsNativeInF32AndWidensNarrow) {
+  for (int lanes : {0, 4}) {
+    SCOPED_TRACE(lanes);
+    EXPECT_EQ(Query(LOOM_TARGET_MATH_OP_REMF, LOOM_SCALAR_TYPE_F32, lanes,
+                    LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
+                  .action,
+              LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+    for (auto element : {LOOM_SCALAR_TYPE_F16, LOOM_SCALAR_TYPE_BF16,
+                         LOOM_SCALAR_TYPE_F8E4M3, LOOM_SCALAR_TYPE_F8E5M2}) {
+      SCOPED_TRACE(element);
+      const auto decision = Query(LOOM_TARGET_MATH_OP_REMF, element, lanes,
+                                  LOOM_TARGET_MATH_FASTMATH_FLAG_NONE);
+      EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+      EXPECT_EQ(decision.recipe, LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
+    }
+  }
+}
+
 TEST(MetalMathPolicyTest, Float8ArithmeticWidensButRoundingDoesNot) {
   for (auto element : {LOOM_SCALAR_TYPE_F8E4M3, LOOM_SCALAR_TYPE_F8E5M2}) {
     SCOPED_TRACE(element);

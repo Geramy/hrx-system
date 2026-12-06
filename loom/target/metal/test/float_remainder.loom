@@ -1,0 +1,159 @@
+// Floating-point remainder is exact: a computation from the rounded quotient is
+// wrong once the quotient exceeds the significand. Each row holds the sign and
+// significand, then the exponent, of a numerator and of a denominator. Every
+// result is zero or normal.
+func.def inline @operand_f32(%bits: i32, %exponent_bits: i32, %mask: i32, %base: i32, %significand: i32) -> (f32) {
+  %c23 = scalar.constant 23 : i32
+  %offset = scalar.andi %exponent_bits, %mask : i32
+  %biased = scalar.addi %base, %offset : i32
+  %exponent = scalar.shli %biased, %c23 : i32
+  %fraction = scalar.andi %bits, %significand : i32
+  %word = scalar.ori %fraction, %exponent : i32
+  %value = scalar.bitcast %word : i32 to f32
+  func.return %value : f32
+}
+
+// Quotients reach 2^101.
+func.def inline @operands_f32(%input: buffer, %row: index) -> (f32, f32) {
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %input[%origin] : buffer -> view<256x4xi32>
+  %w0 = view.load %rows[%row, 0] : view<256x4xi32> -> i32
+  %w1 = view.load %rows[%row, 1] : view<256x4xi32> -> i32
+  %w2 = view.load %rows[%row, 2] : view<256x4xi32> -> i32
+  %w3 = view.load %rows[%row, 3] : view<256x4xi32> -> i32
+  %c31 = scalar.constant 31 : i32
+  %c80 = scalar.constant 80 : i32
+  %c107 = scalar.constant 107 : i32
+  %c127 = scalar.constant 127 : i32
+  // Sign and 23 fraction bits.
+  %significand = scalar.constant -2139095041 : i32
+  %numerator = func.call @operand_f32(%w0, %w1, %c127, %c80, %significand) : (i32, i32, i32, i32, i32) -> (f32)
+  %denominator = func.call @operand_f32(%w2, %w3, %c31, %c107, %significand) : (i32, i32, i32, i32, i32) -> (f32)
+  func.return %numerator, %denominator : f32, f32
+}
+
+// Quotients reach 2^18. Every operand is exact in f16, and each remainder of
+// two f16 values is exact in f16.
+func.def inline @operands_f16(%input: buffer, %row: index) -> (f32, f32) {
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %input[%origin] : buffer -> view<256x4xi32>
+  %w0 = view.load %rows[%row, 0] : view<256x4xi32> -> i32
+  %w1 = view.load %rows[%row, 1] : view<256x4xi32> -> i32
+  %w2 = view.load %rows[%row, 2] : view<256x4xi32> -> i32
+  %w3 = view.load %rows[%row, 3] : view<256x4xi32> -> i32
+  %c7 = scalar.constant 7 : i32
+  %c15 = scalar.constant 15 : i32
+  %c124 = scalar.constant 124 : i32
+  %c127 = scalar.constant 127 : i32
+  // Sign and 10 fraction bits.
+  %significand = scalar.constant -2139103232 : i32
+  %numerator = func.call @operand_f32(%w0, %w1, %c15, %c127, %significand) : (i32, i32, i32, i32, i32) -> (f32)
+  %denominator = func.call @operand_f32(%w2, %w3, %c7, %c124, %significand) : (i32, i32, i32, i32, i32) -> (f32)
+  func.return %numerator, %denominator : f32, f32
+}
+
+// The vector form reverses the numerator's sign in its second lane.
+kernel.def @remainder_f32() {
+  %unit = index.constant 1 : index
+  %items = index.constant 256 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%items, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 255)] : index
+  %results = buffer.view %output[%origin] : buffer -> view<256x3xf32>
+  %a, %b = func.call @operands_f32(%input, %item) : (buffer, index) -> (f32, f32)
+  %scalar = scalar.remf %a, %b : f32
+  view.store %scalar, %results[%item, 0] : f32, view<256x3xf32>
+  %negative = scalar.negf %a : f32
+  %numerators = vector.from_elements %a, %negative : vector<2xf32>
+  %denominators = vector.splat %b : vector<2xf32>
+  %lanes = vector.remf %numerators, %denominators : vector<2xf32>
+  vector.store %lanes, %results[%item, 1] : vector<2xf32>, view<256x3xf32>
+  kernel.return
+}
+
+func.def @remainder_f32_oracle(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %results = buffer.view %output[%origin] : buffer -> view<256x3xf32>
+  scf.for %item = [%c0 to %c256 step %c1] {
+    %a, %b = func.call @operands_f32(%input, %item) : (buffer, index) -> (f32, f32)
+    %remainder = scalar.remf %a, %b : f32
+    %negative = scalar.negf %remainder : f32
+    view.store %remainder, %results[%item, 0] : f32, view<256x3xf32>
+    view.store %remainder, %results[%item, 1] : f32, view<256x3xf32>
+    view.store %negative, %results[%item, 2] : f32, view<256x3xf32>
+  }
+  func.return
+}
+
+check.scenario @remainder_f32_values {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-2147483648 to 2147483647) : tensor<256x4xi32>
+    %output = check.generate.fill value(0.0) : tensor<256x3xf32>
+    check.compare<@remainder_f32, @remainder_f32_oracle>(%input, %output) : (tensor<256x4xi32>, tensor<256x3xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<256x3xf32>
+    }
+  }
+  check.return
+}
+
+// f16 and bf16 compute in f32.
+kernel.def @remainder_narrow() {
+  %unit = index.constant 1 : index
+  %items = index.constant 256 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%items, %unit, %unit) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 255)] : index
+  %results = buffer.view %output[%origin] : buffer -> view<256x2xf32>
+  %a, %b = func.call @operands_f16(%input, %item) : (buffer, index) -> (f32, f32)
+  %a16 = scalar.fptrunc %a : f32 to f16
+  %b16 = scalar.fptrunc %b : f32 to f16
+  %half = scalar.remf %a16, %b16 : f16
+  %half_wide = scalar.extf %half : f16 to f32
+  view.store %half_wide, %results[%item, 0] : f32, view<256x2xf32>
+  %a_brain = scalar.fptrunc %a : f32 to bf16
+  %b_brain = scalar.fptrunc %b : f32 to bf16
+  %brain = scalar.remf %a_brain, %b_brain : bf16
+  %brain_wide = scalar.extf %brain : bf16 to f32
+  view.store %brain_wide, %results[%item, 1] : f32, view<256x2xf32>
+  kernel.return
+}
+
+func.def @remainder_narrow_oracle(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %results = buffer.view %output[%origin] : buffer -> view<256x2xf32>
+  scf.for %item = [%c0 to %c256 step %c1] {
+    %a, %b = func.call @operands_f16(%input, %item) : (buffer, index) -> (f32, f32)
+    %half = scalar.remf %a, %b : f32
+    view.store %half, %results[%item, 0] : f32, view<256x2xf32>
+    %a_brain = scalar.fptrunc %a : f32 to bf16
+    %b_brain = scalar.fptrunc %b : f32 to bf16
+    %a_wide = scalar.extf %a_brain : bf16 to f32
+    %b_wide = scalar.extf %b_brain : bf16 to f32
+    %brain = scalar.remf %a_wide, %b_wide : f32
+    view.store %brain, %results[%item, 1] : f32, view<256x2xf32>
+  }
+  func.return
+}
+
+check.scenario @remainder_narrow_values {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-2147483648 to 2147483647) : tensor<256x4xi32>
+    %output = check.generate.fill value(0.0) : tensor<256x2xf32>
+    check.compare<@remainder_narrow, @remainder_narrow_oracle>(%input, %output) : (tensor<256x4xi32>, tensor<256x2xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<256x2xf32>
+    }
+  }
+  check.return
+}

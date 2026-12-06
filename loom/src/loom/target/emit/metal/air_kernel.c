@@ -3634,8 +3634,8 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_binop(state, packet,
                                        LOOM_METAL_AIR_BINOP_FDIV);
     case METAL_AIR_CORE_DESCRIPTOR_REF_FREM:
-      return loom_metal_air_emit_binop(state, packet,
-                                       LOOM_METAL_AIR_BINOP_FREM);
+      return loom_metal_air_emit_overloaded(state, packet, "air.fmod", 2,
+                                            LOOM_METAL_AIR_ATTRS_PURE);
     case METAL_AIR_CORE_DESCRIPTOR_REF_FMIN:
     case METAL_AIR_CORE_DESCRIPTOR_REF_FMAX: {
       const bool is_maximum = packet->ref == METAL_AIR_CORE_DESCRIPTOR_REF_FMAX;
