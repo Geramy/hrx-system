@@ -437,8 +437,8 @@ static bool loom_verify_definition_ref_is_visible(
 }
 
 // Validates a single SSA encoding reference embedded in a value's type.
-// If the type carries LOOM_ENCODING_FLAG_SSA, the encoding_id is a
-// value_id that must be in range and have type LOOM_TYPE_ENCODING. It must
+// If the type carries LOOM_ENCODING_FLAG_SSA, the attachment is a value_id
+// that must be in range and have type LOOM_TYPE_ENCODING. It must
 // also be defined in scope unless the reference is to a sibling result in the
 // current op type annotation or to a declaration-local global placeholder.
 static void loom_verify_encoding_ref(loom_verify_state_t* state,
@@ -449,7 +449,7 @@ static void loom_verify_encoding_ref(loom_verify_state_t* state,
   if (!loom_type_has_ssa_encoding(type)) {
     return;
   }
-  uint16_t encoding_value_id = loom_type_encoding_value_id(type);
+  const loom_value_id_t encoding_value_id = loom_type_encoding_value_id(type);
   if (encoding_value_id >= state->module->values.count) {
     char name_buffer[64];
     loom_diagnostic_param_t params[] = {

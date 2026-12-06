@@ -56,22 +56,21 @@ static bool loom_bytecode_read_complete_type(
     LOOM_BYTECODE_RETURN_IF_REJECTED(loom_bytecode_type_read_scoped_shape(
         materializer->decoder, cursor, kind, scope->value_count,
         LOOM_BYTECODE_ATTRIBUTE_TABLES(materializer)->encodings.count, &shape));
-    uint16_t target_encoding = 0;
+    loom_type_t attachment = {0};
     if (shape.attachment == LOOM_BYTECODE_ENCODING_ATTACHMENT_STATIC) {
 #if LOOM_BYTECODE_ATTRIBUTE_SELECTED
       LOOM_BYTECODE_RETURN_IF_REJECTED(
           loom_bytecode_selected_table_materialize_encoding(
-              materializer, shape.encoding_ordinal, &target_encoding));
+              materializer, shape.encoding_ordinal, &attachment.encoding_id));
 #else
-      target_encoding = (uint16_t)shape.encoding_ordinal;
+      attachment.encoding_id = (uint16_t)shape.encoding_ordinal;
 #endif
     } else if (shape.attachment == LOOM_BYTECODE_ENCODING_ATTACHMENT_SSA) {
       const loom_value_id_t value_id = scope->values[shape.encoding_ordinal];
-      if (value_id > UINT16_MAX) {
+      if (!loom_type_set_ssa_encoding(&attachment, value_id)) {
         return loom_bytecode_type_emit_invalid_scoped_record(
             materializer->decoder, cursor, IREE_SV("encoding_value"));
       }
-      target_encoding = (uint16_t)value_id;
     }
     for (uint8_t i = 0; i < shape.rank; ++i) {
       if (shape.dynamic_axes & (1u << i)) {
@@ -86,10 +85,8 @@ static bool loom_bytecode_read_complete_type(
       LOOM_BYTECODE_RETURN_IF_REJECTED(LOOM_BYTECODE_TYPE_PROJECT_COMPLETED(
           materializer, cursor, scope, shape.element_ordinal << 1, &element));
       loom_type_t type = loom_type_reference_view(
-          NULL, shape.rank, shape.dimensions, target_encoding,
-          shape.attachment == LOOM_BYTECODE_ENCODING_ATTACHMENT_SSA
-              ? LOOM_ENCODING_FLAG_SSA
-              : 0);
+          NULL, shape.rank, shape.dimensions, attachment.encoding_id,
+          attachment.encoding_flags);
       LOOM_BYTECODE_RETURN_IF_REJECTED(loom_bytecode_type_bind_reference_element(
           materializer->decoder, materializer->output_module, element,
           kind_offset, &type));
@@ -103,11 +100,8 @@ static bool loom_bytecode_read_complete_type(
         kind, shape.element_type, shape.rank,
         (shape.rank <= 2 ? LOOM_TYPE_FLAG_INLINE_DIMS : 0) |
             (!shape.dynamic_axes ? LOOM_TYPE_FLAG_ALL_STATIC : 0));
-    type.encoding_id = target_encoding;
-    type.encoding_flags =
-        shape.attachment == LOOM_BYTECODE_ENCODING_ATTACHMENT_SSA
-            ? LOOM_ENCODING_FLAG_SSA
-            : 0;
+    type.encoding_id = attachment.encoding_id;
+    type.encoding_flags = attachment.encoding_flags;
     if (kind == LOOM_TYPE_VIEW) {
       type = loom_type_view_with_alignment(type, shape.access_alignment);
     }

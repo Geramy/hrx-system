@@ -132,18 +132,13 @@ bool loom_type_shape_equal_after_value_remap(
 static bool loom_type_encoding_equal_after_value_remap(
     const loom_module_t* module, loom_type_t source_type,
     loom_type_t target_type, const loom_type_value_remap_t* remap) {
-  if (source_type.encoding_flags != target_type.encoding_flags) {
-    return false;
-  }
   if (!loom_type_has_ssa_encoding(source_type)) {
-    return source_type.encoding_id == target_type.encoding_id;
+    return loom_type_encoding_equals(source_type, target_type);
   }
-  loom_value_id_t remapped_value = loom_type_remap_value(
-      module, remap, (loom_value_id_t)loom_type_encoding_value_id(source_type));
-  if (remapped_value > UINT16_MAX) {
-    return false;
-  }
-  return (uint16_t)remapped_value == target_type.encoding_id;
+  return loom_type_has_ssa_encoding(target_type) &&
+         loom_type_remap_value(module, remap,
+                               loom_type_encoding_value_id(source_type)) ==
+             loom_type_encoding_value_id(target_type);
 }
 
 static bool loom_type_sequence_equal_after_value_remap(

@@ -85,13 +85,12 @@ static iree_status_t loom_ir_remap_leaf_type(loom_ir_remap_t* remap,
     loom_value_id_t target_value = LOOM_VALUE_ID_INVALID;
     IREE_RETURN_IF_ERROR(loom_ir_remap_resolve_value(
         remap, loom_type_encoding_value_id(source_type), &target_value));
-    if (target_value > UINT16_MAX) {
+    if (!loom_type_set_ssa_encoding(&target_type, target_value)) {
       return iree_make_status(
           IREE_STATUS_OUT_OF_RANGE,
-          "cannot store target value %%%u in a 16-bit SSA encoding reference",
+          "cannot store target value %%%u in an SSA encoding reference",
           (unsigned)target_value);
     }
-    target_type.encoding_id = (uint16_t)target_value;
   } else if (loom_type_has_static_encoding(source_type)) {
     target_type.encoding_id = target_encoding_id;
   }

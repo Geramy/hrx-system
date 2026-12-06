@@ -2000,6 +2000,26 @@ TEST_F(ParserTest, ViewDynamicLayoutRoundTrip) {
       << "dynamic view layouts should round-trip: " << text;
 }
 
+// Every padding value is itself a layout, so an encoding reference truncated to
+// 16 bits would bind another well-typed value without any diagnostic.
+TEST_F(ParserTest, SsaEncodingRejectsValueIdsItCannotStore) {
+  std::string source;
+  for (int i = 0; i < 66; ++i) {
+    source += "test.decl @pad" + std::to_string(i) + "(%v: encoding<layout>";
+    for (int j = 0; j < 1000; ++j) {
+      source += ", %v" + std::to_string(j) + ": encoding<layout>";
+    }
+    source += ")\n";
+  }
+  source +=
+      "test.decl @wide(%wide: encoding<layout>, %view: view<4xf32, %wide>)\n";
+  loom_module_t* module = nullptr;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_OUT_OF_RANGE,
+                        Parse(source.c_str(), &module));
+  EXPECT_EQ(module, nullptr);
+  loom_module_free(module);
+}
+
 TEST_F(ParserTest, EncodingRoleTypeRoundTrip) {
   std::string text = RoundTrip(
       "test.decl @encodings(%layout: encoding<layout>, "

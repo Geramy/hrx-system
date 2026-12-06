@@ -151,17 +151,16 @@ loom_remap_leaf_type(loom_type_remap_context_t* context, loom_type_t* type,
     const loom_value_id_t encoding = loom_type_encoding_value_id(*type);
     loom_value_id_t remapped_encoding;
     if (loom_remap_value(context, encoding, &remapped_encoding)) {
-      if (remapped_encoding > UINT16_MAX) {
+      if (!loom_type_set_ssa_encoding(type, remapped_encoding)) {
         if (!loom_remap_is_lookup(context)) {
           return iree_make_status(
               IREE_STATUS_OUT_OF_RANGE,
-              "cannot store value %%%u in a 16-bit SSA encoding reference",
+              "cannot store value %%%u in an SSA encoding reference",
               (unsigned)remapped_encoding);
         }
         *out_representable = false;
         return iree_ok_status();
       }
-      type->encoding_id = (uint16_t)remapped_encoding;
       changed = true;
     }
   }

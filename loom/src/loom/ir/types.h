@@ -912,8 +912,25 @@ static inline bool loom_type_has_static_encoding(loom_type_t type) {
 
 // Returns the SSA value_id for a dynamic encoding. Only valid when
 // loom_type_has_ssa_encoding() returns true.
-static inline uint16_t loom_type_encoding_value_id(loom_type_t type) {
+static inline loom_value_id_t loom_type_encoding_value_id(loom_type_t type) {
   return type.encoding_id;
+}
+
+// Largest SSA value ID an encoding attachment can reference.
+#define LOOM_TYPE_ENCODING_VALUE_ID_MAX ((loom_value_id_t)UINT16_MAX)
+
+// Attaches encoding-typed SSA value |value_id| to |type| in place of any prior
+// attachment. Returns false and leaves |type| unchanged when the ID exceeds
+// LOOM_TYPE_ENCODING_VALUE_ID_MAX. Callers must reject the program then: a
+// truncated ID names an unrelated value.
+IREE_MUST_USE_RESULT static inline bool loom_type_set_ssa_encoding(
+    loom_type_t* type, loom_value_id_t value_id) {
+  if (value_id > LOOM_TYPE_ENCODING_VALUE_ID_MAX) {
+    return false;
+  }
+  type->encoding_id = (uint16_t)value_id;
+  type->encoding_flags = LOOM_ENCODING_FLAG_SSA;
+  return true;
 }
 
 //===----------------------------------------------------------------------===//

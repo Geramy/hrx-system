@@ -79,8 +79,9 @@ static loom_type_t loom_low_source_workload_viewxi32_type(
   loom_type_t type = loom_type_shaped_1d(LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_I32,
                                          loom_dim_pack_static(element_count),
                                          /*encoding_id=*/0);
-  type.encoding_id = (uint16_t)layout_id;
-  type.encoding_flags = LOOM_ENCODING_FLAG_SSA;
+  if (!loom_type_set_ssa_encoding(&type, layout_id)) {
+    IREE_CHECK_UNREACHABLE("workload modules have few values");
+  }
   return type;
 }
 
@@ -100,8 +101,9 @@ static loom_type_t loom_low_source_workload_viewxf32_type(
   loom_type_t type = loom_type_shaped_1d(LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_F32,
                                          loom_dim_pack_static(element_count),
                                          /*encoding_id=*/0);
-  type.encoding_id = (uint16_t)layout_id;
-  type.encoding_flags = LOOM_ENCODING_FLAG_SSA;
+  if (!loom_type_set_ssa_encoding(&type, layout_id)) {
+    IREE_CHECK_UNREACHABLE("workload modules have few values");
+  }
   return type;
 }
 

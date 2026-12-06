@@ -427,8 +427,11 @@ loom_decision_truth_t loom_template_applicability_evaluate_input(
     const uint32_t expected = requirement->expected_is_argument
                                   ? arguments[requirement->expected]
                                   : (uint16_t)requirement->expected;
+    const bool actual_is_value = loom_type_has_ssa_encoding(type);
+    const uint32_t actual =
+        actual_is_value ? loom_type_encoding_value_id(type) : type.encoding_id;
     return loom_template_input_match_encoding(
-        module, type.encoding_id, loom_type_has_ssa_encoding(type), expected,
+        module, actual, actual_is_value, expected,
         requirement->expected_is_argument, facts);
   }
   const loom_predicate_t predicate = loom_input_requirement_dimension_predicate(

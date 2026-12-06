@@ -129,15 +129,13 @@ static loom_value_id_t loom_test_map_callee_value_id(
 static bool loom_test_signature_encoding_matches(
     const loom_test_callee_signature_t* signature, const loom_op_t* call_op,
     loom_type_t call_type, loom_type_t callee_type) {
-  if (call_type.encoding_flags != callee_type.encoding_flags) {
-    return false;
+  if (!loom_type_has_ssa_encoding(callee_type)) {
+    return loom_type_encoding_equals(call_type, callee_type);
   }
-  if (!iree_all_bits_set(callee_type.encoding_flags, LOOM_ENCODING_FLAG_SSA)) {
-    return call_type.encoding_id == callee_type.encoding_id;
-  }
-  return call_type.encoding_id ==
-         (uint16_t)loom_test_map_callee_value_id(signature, call_op,
-                                                 callee_type.encoding_id);
+  return loom_type_has_ssa_encoding(call_type) &&
+         loom_type_encoding_value_id(call_type) ==
+             loom_test_map_callee_value_id(
+                 signature, call_op, loom_type_encoding_value_id(callee_type));
 }
 
 static bool loom_test_signature_dim_matches(

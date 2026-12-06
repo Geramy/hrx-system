@@ -101,11 +101,14 @@ TEST_F(ShapedTypesWithModuleTest, ProjectsPipelinePayloadAndHandleFamilies) {
 
   // Both direct operation construction and flattened signatures enforce the
   // encoding representation limit before narrowing a module-local identity.
-  const loom_value_id_t maximum_dependencies[] = {11, UINT16_MAX};
+  const loom_value_id_t maximum_dependencies[] = {
+      11, LOOM_TYPE_ENCODING_VALUE_ID_MAX};
   auto maximum_tile =
       dynamic_tile.bind_type(maximum_dependencies, tile_storage);
-  EXPECT_EQ(loom_type_encoding_value_id(maximum_tile), UINT16_MAX);
-  const loom_value_id_t overflowing_dependencies[] = {11, UINT16_MAX + 1u};
+  EXPECT_EQ(loom_type_encoding_value_id(maximum_tile),
+            LOOM_TYPE_ENCODING_VALUE_ID_MAX);
+  const loom_value_id_t overflowing_dependencies[] = {
+      11, LOOM_TYPE_ENCODING_VALUE_ID_MAX + 1};
   try {
     dynamic_tile.bind_type(overflowing_dependencies, tile_storage);
     FAIL() << "encoding identity was truncated";
@@ -255,16 +258,20 @@ TEST(ShapedTypesTest, ViewPartitionsPreservePlainAndEncodedSourceTypes) {
   EXPECT_EQ(loom_type_encoding_value_id(plane_types[2]), 12u);
 
   const auto& plane_partition = static_cast<const ViewPartition&>(plane);
-  const loom_value_id_t maximum_dependencies[] = {11, UINT16_MAX};
+  const loom_value_id_t maximum_dependencies[] = {
+      11, LOOM_TYPE_ENCODING_VALUE_ID_MAX};
   auto maximum_view =
       plane_partition.bind_type(maximum_dependencies, plane_storage);
-  EXPECT_EQ(loom_type_encoding_value_id(maximum_view), UINT16_MAX);
-  const loom_value_id_t overflowing_dependencies[] = {11, UINT16_MAX + 1u};
+  EXPECT_EQ(loom_type_encoding_value_id(maximum_view),
+            LOOM_TYPE_ENCODING_VALUE_ID_MAX);
+  const loom_value_id_t overflowing_dependencies[] = {
+      11, LOOM_TYPE_ENCODING_VALUE_ID_MAX + 1};
   EXPECT_THROW(
       plane_partition.bind_type(overflowing_dependencies, plane_storage),
       StatusError);
-  const loom_value_id_t overflowing_ids[] = {11, UINT16_MAX + 1u,
-                                             UINT16_MAX + 2u};
+  const loom_value_id_t overflowing_ids[] = {
+      11, LOOM_TYPE_ENCODING_VALUE_ID_MAX + 1,
+      LOOM_TYPE_ENCODING_VALUE_ID_MAX + 2};
   EXPECT_THROW(types.append_bound(source_type("Plane"), owner, overflowing_ids,
                                   plane_storage, plane_types),
                StatusError);

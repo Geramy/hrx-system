@@ -802,8 +802,12 @@ static iree_status_t loom_stage_loop_carried_fragments_rewrite(
         LOOM_TYPE_VIEW, loom_type_element_type(base->payload_type),
         view_dimensions[1], view_dimensions[2], /*encoding_id=*/0);
   }
-  view_type.encoding_id = (uint16_t)layout_value;
-  view_type.encoding_flags = LOOM_ENCODING_FLAG_SSA;
+  if (!loom_type_set_ssa_encoding(&view_type, layout_value)) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "cannot store value %%%u in an SSA encoding reference",
+        (unsigned)layout_value);
+  }
   loom_op_t* view_op = NULL;
   // Building the result canonicalizes the type and clones rank-3 dimensions
   // into the module arena before |view_dimensions| leaves scope.

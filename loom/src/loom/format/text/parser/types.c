@@ -498,8 +498,17 @@ static iree_status_t loom_parse_type_encoding(
     loom_tokenizer_next(&parser->tokenizer);
     loom_value_id_t enc_value_id = LOOM_VALUE_ID_INVALID;
     LOOM_PARSE_RESOLVE_TYPE_REFERENCE(parser, token, mode, &enc_value_id);
-    *out_encoding_id = (uint16_t)enc_value_id;
-    *out_encoding_flags = LOOM_ENCODING_FLAG_SSA;
+    loom_type_t attachment = {0};
+    if (!loom_type_set_ssa_encoding(&attachment, enc_value_id)) {
+      return iree_make_status(
+          IREE_STATUS_OUT_OF_RANGE,
+          "cannot store value '%.*s' (%%%u) in an SSA encoding reference, "
+          "which can name values up to %%%u",
+          (int)token.text.size, token.text.data, (unsigned)enc_value_id,
+          (unsigned)LOOM_TYPE_ENCODING_VALUE_ID_MAX);
+    }
+    *out_encoding_id = attachment.encoding_id;
+    *out_encoding_flags = attachment.encoding_flags;
     return iree_ok_status();
   }
 

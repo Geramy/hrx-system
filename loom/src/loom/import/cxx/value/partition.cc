@@ -88,14 +88,12 @@ loom_type_t make_view_type(const loom_type_t& element,
 loom_type_t BoundTypeStorage::with_encoding(
     loom_type_t result, std::optional<loom_value_id_t> encoding) {
   if (encoding) {
-    if (*encoding > UINT16_MAX) {
+    if (!loom_type_set_ssa_encoding(&result, *encoding)) {
       check(iree_make_status(
           IREE_STATUS_RESOURCE_EXHAUSTED,
           "encoding value ID %u exceeds the shaped type limit of %u", *encoding,
-          UINT16_MAX));
+          LOOM_TYPE_ENCODING_VALUE_ID_MAX));
     }
-    result.encoding_id = static_cast<uint16_t>(*encoding);
-    result.encoding_flags = LOOM_ENCODING_FLAG_SSA;
   }
   return result;
 }
