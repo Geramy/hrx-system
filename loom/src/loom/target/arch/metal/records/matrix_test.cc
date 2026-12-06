@@ -17,6 +17,10 @@ constexpr loom_target_matrix_element_type_t kBF16 =
     LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16;
 constexpr loom_target_matrix_element_type_t kF32 =
     LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32;
+constexpr loom_target_matrix_element_type_t kI8 =
+    LOOM_TARGET_MATRIX_ELEMENT_TYPE_I8;
+constexpr loom_target_matrix_element_type_t kI32 =
+    LOOM_TARGET_MATRIX_ELEMENT_TYPE_I32;
 
 // Selector values of loom_metal_target_kind_t.
 constexpr uint8_t kApple9 = 1;
@@ -44,7 +48,7 @@ TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
                                 {32, 32, 16}, {16, 32, 32}, {32, 16, 32},
                                 {32, 32, 32}};
   const loom_target_matrix_element_type_t types[][2] = {
-      {kF16, kF32}, {kBF16, kF32}, {kF16, kF16}, {kBF16, kBF16}};
+      {kF16, kF32}, {kBF16, kF32}, {kF16, kF16}, {kBF16, kBF16}, {kI8, kI32}};
   for (const auto& shape : shapes) {
     for (const auto& type : types) {
       EXPECT_EQ(
@@ -101,6 +105,17 @@ TEST(MetalMatrixCapabilityTest, RejectsShapesWithoutNativeMultiplyAccumulate) {
             LOOM_TARGET_CONDITION_REJECT);
   // No cooperative helper takes f32 inputs.
   EXPECT_EQ(Evaluate(kApple10, 16, 32, 16, kF32, kF32),
+            LOOM_TARGET_CONDITION_REJECT);
+  // i8 inputs accumulate only in i32, and only on the neural accelerators.
+  EXPECT_EQ(Evaluate(kApple10, 32, 32, 32, kI8, kF32),
+            LOOM_TARGET_CONDITION_REJECT);
+  for (uint8_t selector : {kApple9, kApple10}) {
+    EXPECT_EQ(Evaluate(selector, 16, 16, 16, kI8, kI32),
+              LOOM_TARGET_CONDITION_REJECT);
+    EXPECT_EQ(Evaluate(selector, 8, 8, 8, kI8, kI32),
+              LOOM_TARGET_CONDITION_REJECT);
+  }
+  EXPECT_EQ(Evaluate(kApple9, 32, 32, 32, kI8, kI32),
             LOOM_TARGET_CONDITION_REJECT);
 }
 

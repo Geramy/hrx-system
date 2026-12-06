@@ -140,6 +140,54 @@ low.func.def target<metal.air.core>(@target) abi(hal_kernel) @zero_accumulator(%
 }
 
 // ====
+// RUN: emit source-low output=low
+
+// An i8 x i8 -> i32 32x32x32 tile carries 32 i8 elements per operand and 32 i32
+// accumulator elements per lane, one metal.value register each.
+metal.target<apple10> @target
+
+func.def target(@target) @i8_accumulator(%lhs_data: vector<32xi8>, %rhs_data: vector<32xi8>) -> (i32) {
+  %c32 = index.constant 32 : index
+  %zero_scalar = scalar.constant 0 : i32
+  %zero = vector.splat %zero_scalar : vector<32xi32>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c32, %c32] : vector<32xi8>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c32, %c32] : vector<32xi8>
+  %init = vector.fragment<init> %zero shape [%c32, %c32] : vector<32xi32>
+  %product = vector.mma %lhs, %rhs, %init : vector<32xi8>, vector<32xi8>, vector<32xi32>
+  %last = vector.extract %product[31] : vector<32xi32> -> i32
+  func.return %last : i32
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @i8_accumulator(%lhs: reg<metal.value : vector<32xi8>>, %rhs: reg<metal.value : vector<32xi8>>) -> (reg<metal.value : i32>) asm {
+  %15 = const 0 : reg<metal.value : i32>
+  %init = splat %15 : reg<metal.value : vector<32xi32>>
+  %product = tensor_ops_matmul2d %lhs, %rhs, %init : reg<metal.value : vector<32xi32>>
+  %last = extractelement %product, 31 : reg<metal.value : i32>
+  return %last
+}
+
+// ====
+// RUN: emit source-low output=none
+
+// matmul2d has no saturating integer accumulation, so a saturating product has
+// no native form.
+metal.target<apple10> @target
+
+func.def target(@target) @i8_saturate(%lhs_data: vector<32xi8>, %rhs_data: vector<32xi8>) -> (i32) {
+  %c32 = index.constant 32 : index
+  %zero_scalar = scalar.constant 0 : i32
+  %zero = vector.splat %zero_scalar : vector<32xi32>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c32, %c32] : vector<32xi8>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c32, %c32] : vector<32xi8>
+  %init = vector.fragment<init> %zero shape [%c32, %c32] : vector<32xi32>
+  // ERROR@+1: TARGET/039 {matrix_constraint="saturating_accumulation"}
+  %product = vector.mma<saturate> %lhs, %rhs, %init : vector<32xi8>, vector<32xi8>, vector<32xi32>
+  %last = vector.extract %product[31] : vector<32xi32> -> i32
+  func.return %last : i32
+}
+
+// ====
 // RUN: emit source-low output=none
 
 // Only matrix fragments are carried past 16 lanes. A 32-lane value exchanged

@@ -295,6 +295,14 @@ iree_status_t loom_metal_descriptor_matrix_query(
         environment, rule, source_op, IREE_SV("matrix_request"),
         LOOM_CONTRACT_REJECTION_INVALID_REQUEST, 0, 0, out_result);
   }
+  // Neither matmul2d nor simdgroup_matrix saturates integer accumulation.
+  if (iree_any_bit_set(
+          contract_request->result.encoded.required_capability_flags,
+          LOOM_CONTRACT_CAPABILITY_CLAMP)) {
+    return loom_low_lower_descriptor_matrix_reject(
+        environment, rule, source_op, IREE_SV("saturating_accumulation"),
+        LOOM_CONTRACT_REJECTION_CAPABILITY, 0, 0, out_result);
+  }
   // The neural accelerators take every request they can express; the shader
   // cores' simdgroup_matrix takes the rest.
   if (loom_metal_tensor_ops_matmul_is_legal(environment, contract_request)) {

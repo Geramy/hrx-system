@@ -60,12 +60,15 @@ typedef struct loom_metal_tensor_ops_types_t {
 } loom_metal_tensor_ops_types_t;
 
 // Input and accumulator types with `run_cooperative_<in>_<in>_<acc>` helpers in
-// the macOS 26.2 ABI.
+// the macOS 26.2 ABI. i8 operands and i32 accumulators use the same 16x16-block
+// layout as the 16-bit types (bd-28z.8.21.19). ui8_ui8_i32 also exists, but
+// vector.mma operands carry no signedness.
 static const loom_metal_tensor_ops_types_t kLoomMetalTensorOpsTypes[] = {
     {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F32},
     {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F32},
     {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F16},
     {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_BF16},
+    {LOOM_CONTRACT_NUMERIC_I8, LOOM_CONTRACT_NUMERIC_I32},
 };
 
 bool loom_metal_tensor_ops_matmul_shape_is_supported(int64_t m, int64_t n,

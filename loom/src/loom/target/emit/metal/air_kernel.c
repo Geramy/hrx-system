@@ -1325,17 +1325,26 @@ static iree_status_t loom_metal_air_type_like(
 }
 
 // Returns true when low value |value_id| is a bf16 scalar or vector.
-static bool loom_metal_air_low_value_is_bfloat(
+// Returns the semantic element type a low register value carries, or NONE.
+// Several element types share one AIR type (bf16 travels as i16, FP8 as i8).
+static loom_scalar_type_t loom_metal_air_low_value_element_type(
     loom_metal_air_kernel_state_t* state, loom_value_id_t value_id) {
   const loom_type_t type = loom_module_value_type(state->module, value_id);
   if (!loom_type_is_register(type)) {
-    return false;
+    return LOOM_SCALAR_TYPE_NONE;
   }
   const loom_type_t* value_type = loom_type_register_value_type(type);
-  return value_type != NULL &&
-         (loom_type_is_scalar(*value_type) ||
-          loom_type_is_vector(*value_type)) &&
-         loom_type_element_type(*value_type) == LOOM_SCALAR_TYPE_BF16;
+  if (value_type == NULL || (!loom_type_is_scalar(*value_type) &&
+                             !loom_type_is_vector(*value_type))) {
+    return LOOM_SCALAR_TYPE_NONE;
+  }
+  return loom_type_element_type(*value_type);
+}
+
+static bool loom_metal_air_low_value_is_bfloat(
+    loom_metal_air_kernel_state_t* state, loom_value_id_t value_id) {
+  return loom_metal_air_low_value_element_type(state, value_id) ==
+         LOOM_SCALAR_TYPE_BF16;
 }
 
 // Widens an i16-carried bf16 value to float exactly: the encoding is the upper
@@ -3189,6 +3198,8 @@ static iree_status_t loom_metal_air_emit_simdgroup_matrix_mma(
 #define LOOM_METAL_AIR_TENSOR_OPS_F16 0x10000010u
 #define LOOM_METAL_AIR_TENSOR_OPS_BF16 0x90000010u
 #define LOOM_METAL_AIR_TENSOR_OPS_F32 0x10000020u
+#define LOOM_METAL_AIR_TENSOR_OPS_I8 0x20000008u
+#define LOOM_METAL_AIR_TENSOR_OPS_I32 0x20000020u
 
 typedef struct loom_metal_air_tensor_ops_operand_t {
   // Element type code and the spelling used in run-function names.
@@ -3253,12 +3264,13 @@ static iree_status_t loom_metal_air_tensor_ops_call(
                                    arg_count, &options, out_value);
 }
 
-// |is_bfloat| marks a bf16 operand, which travels as its i16 encoding
-// (loom_metal_air_scalar_type) and is stored into the cooperative tensor as
-// those bits.
+// Describes a cooperative tensor of |element_type| elements carried as AIR
+// vector |type|. bf16 travels as its i16 encoding (loom_metal_air_scalar_type)
+// and is stored into the cooperative tensor as those bits.
 static bool loom_metal_air_tensor_ops_operand_type(
     loom_metal_air_kernel_state_t* state, loom_metal_air_type_t type,
-    bool is_bfloat, loom_metal_air_tensor_ops_operand_t* out_operand) {
+    loom_scalar_type_t element_type,
+    loom_metal_air_tensor_ops_operand_t* out_operand) {
   if (loom_metal_air_type_kind(state->air, type) !=
       LOOM_METAL_AIR_TYPE_VECTOR) {
     return false;
@@ -3268,26 +3280,43 @@ static bool loom_metal_air_tensor_ops_operand_type(
       .element_type = element,
       .element_count = (uint32_t)loom_metal_air_type_count(state->air, type),
   };
-  if (is_bfloat) {
-    out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_BF16;
-    out_operand->spelling = "b16";
-    out_operand->element_bytes = 2;
-    return element == state->i16_type;
-  }
-  switch (loom_metal_air_type_kind(state->air, element)) {
-    case LOOM_METAL_AIR_TYPE_HALF:
+  switch (element_type) {
+    case LOOM_SCALAR_TYPE_F16:
       out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_F16;
       out_operand->spelling = "f16";
       out_operand->element_bytes = 2;
-      return true;
-    case LOOM_METAL_AIR_TYPE_FLOAT:
+      break;
+    case LOOM_SCALAR_TYPE_BF16:
+      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_BF16;
+      out_operand->spelling = "b16";
+      out_operand->element_bytes = 2;
+      break;
+    case LOOM_SCALAR_TYPE_F32:
       out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_F32;
       out_operand->spelling = "f32";
       out_operand->element_bytes = 4;
-      return true;
+      break;
+    case LOOM_SCALAR_TYPE_I8:
+      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_I8;
+      out_operand->spelling = "i8";
+      out_operand->element_bytes = 1;
+      break;
+    case LOOM_SCALAR_TYPE_I32:
+      out_operand->datatype = LOOM_METAL_AIR_TENSOR_OPS_I32;
+      out_operand->spelling = "i32";
+      out_operand->element_bytes = 4;
+      break;
     default:
       return false;
   }
+  loom_metal_air_type_t expected = LOOM_METAL_AIR_NONE;
+  iree_status_t status =
+      loom_metal_air_scalar_type(state, element_type, &expected);
+  if (!iree_status_is_ok(status)) {
+    iree_status_ignore(status);
+    return false;
+  }
+  return element == expected;
 }
 
 // Appends (operand index, descriptor scalars) and returns the argument count.
@@ -3423,11 +3452,11 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   for (int i = 0; i < 3; ++i) {
     if (!loom_metal_air_tensor_ops_operand_type(
             state, loom_metal_air_value_type(state->air, packet->operands[i]),
-            loom_metal_air_low_value_is_bfloat(
+            loom_metal_air_low_value_element_type(
                 state, loom_op_const_operands(packet->op)[i]),
             &ops.operands[i])) {
-      return loom_metal_air_reject(state, packet->op,
-                                   "f16, bf16 or f32 cooperative tensors");
+      return loom_metal_air_reject(
+          state, packet->op, "f16, bf16, f32, i8 or i32 cooperative tensors");
     }
   }
   uint32_t mnk[3] = {0};

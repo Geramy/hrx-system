@@ -112,11 +112,14 @@ _MEMORY_ELEMENTS = ("i8", "i16", "i32", "i64", "f16", "bf16", "f32", *_FLOAT8_EL
 # metal.value register carrier (lower/registry.c) holds up to 16 lanes. This
 # keeps wide matrix fragment payloads and their facts intact as vectors.
 _MAXIMUM_VECTOR_LANES = 16
-# On targets with neural accelerators, metal.value also carries floating-point
-# vectors up to one lane's share of a 32x32 tensor-operation operand
-# (LOOM_METAL_WIDE_VALUE_MAX_LANES). Their lane access rows are gated on the
-# tensor-operation descriptor so other targets keep their vector planning.
+# On targets with neural accelerators, metal.value also carries vectors up to
+# one lane's share of a 32x32 tensor-operation operand
+# (LOOM_METAL_WIDE_VALUE_MAX_LANES), of the operand and accumulator element
+# types of kLoomMetalTensorOpsTypes (records/matrix.c). Their lane access rows
+# are gated on the tensor-operation descriptor so other targets keep their
+# vector planning.
 _WIDE_VECTOR_LANES = 32
+_WIDE_VECTOR_ELEMENTS = (*_FLOAT_ELEMENTS, "i8", "i32")
 
 _I1 = Scalar("i1")
 _I32 = Scalar("i32")
@@ -349,7 +352,7 @@ def _splat_constant_rules() -> tuple[DescriptorRule, ...]:
             *(
                 (element, _wide_vector(element), (_tensor_ops_guard(),))
                 for element in elements
-                if source_op is vector.vector_splatf and element in _FLOAT_ELEMENTS
+                if element in _WIDE_VECTOR_ELEMENTS
             ),
         ):
             rules.append(
@@ -1263,7 +1266,7 @@ def _wide_vector(element: str) -> Vector:
 def _wide_vector_lane_rules() -> tuple[DescriptorRule, ...]:
     tensor_ops = _tensor_ops_guard()
     rules: list[DescriptorRule] = []
-    for element in _FLOAT_ELEMENTS:
+    for element in _WIDE_VECTOR_ELEMENTS:
         for rule in _vector_lane_element_rules(
             element, vector_type=_wide_vector(element), from_elements=False
         ):

@@ -75,7 +75,8 @@ static bool loom_metal_source_type_supported(void* user_data,
 
 // Tensor-operation matmul2d operands hold up to 32 elements per lane (a 32x32
 // tile), past the general carrier. Only targets with neural accelerators carry
-// these floating-point payloads, so other targets keep their vector planning.
+// these payloads (the element types of kLoomMetalTensorOpsTypes), so other
+// targets keep their vector planning.
 static bool loom_metal_source_type_is_wide_value(loom_type_t source_type) {
   if (!loom_type_is_vector(source_type) ||
       !loom_type_is_all_static(source_type)) {
@@ -91,6 +92,8 @@ static bool loom_metal_source_type_is_wide_value(loom_type_t source_type) {
     case LOOM_SCALAR_TYPE_F16:
     case LOOM_SCALAR_TYPE_BF16:
     case LOOM_SCALAR_TYPE_F32:
+    case LOOM_SCALAR_TYPE_I8:
+    case LOOM_SCALAR_TYPE_I32:
       return true;
     default:
       return false;

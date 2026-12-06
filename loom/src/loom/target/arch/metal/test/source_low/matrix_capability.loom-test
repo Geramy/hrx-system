@@ -67,3 +67,63 @@ low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @selected_pr
   %provider = const 20 : reg<metal.value : i32>
   return %provider
 }
+
+// ====
+// RUN: emit source-low output=low
+
+// Family 10 runs a 32x32x32 i8 x i8 -> i32 tile natively on its neural
+// accelerators.
+metal.target<apple10> @target
+
+template.decl @guide.tile_mma() -> (i32)
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 32, n = 32, k = 32, lhs = i8, rhs = i8, accumulator = i32>] priority(30) @neural_accelerator_i8_tile_mma() -> (i32) {
+  %provider = scalar.constant 30 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> priority(1) @portable_tile_mma() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @selected_provider() -> (i32) {
+  %provider = template.apply<@guide.tile_mma>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @selected_provider() -> (reg<metal.value : i32>) asm {
+  %provider = const 30 : reg<metal.value : i32>
+  return %provider
+}
+
+// ====
+// RUN: emit source-low output=low
+
+// Family 9 has no integer matrix primitive, so the i8 tile falls back to the
+// portable provider.
+metal.target<apple9> @target
+
+template.decl @guide.tile_mma() -> (i32)
+
+template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 32, n = 32, k = 32, lhs = i8, rhs = i8, accumulator = i32>] priority(30) @neural_accelerator_i8_tile_mma() -> (i32) {
+  %provider = scalar.constant 30 : i32
+  template.return %provider : i32
+}
+
+template.def<@guide.tile_mma> priority(1) @portable_tile_mma() -> (i32) {
+  %provider = scalar.constant 1 : i32
+  template.return %provider : i32
+}
+
+func.def public target(@target) @selected_provider() -> (i32) {
+  %provider = template.apply<@guide.tile_mma>() : () -> (i32)
+  func.return %provider : i32
+}
+
+// ----
+low.func.def public target<metal.air.core>(@target) abi(hal_kernel) @selected_provider() -> (reg<metal.value : i32>) asm {
+  %provider = const 1 : reg<metal.value : i32>
+  return %provider
+}
