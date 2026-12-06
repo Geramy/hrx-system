@@ -1,0 +1,22 @@
+//@ air: air.(clz|ctz|popcount)
+kernel.def @int_bitcount() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %lz_out: buffer, %tz_out: buffer, %n_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xi32>
+  %a = view.load %a_view[%lane] : view<32xi32> -> i32
+  %lz = scalar.ctlzi %a : i32
+  %tz = scalar.cttzi %a : i32
+  %n = scalar.ctpopi %a : i32
+  %lz_view = buffer.view %lz_out[%origin] : buffer -> view<32xi32>
+  view.store %lz, %lz_view[%lane] : i32, view<32xi32>
+  %tz_view = buffer.view %tz_out[%origin] : buffer -> view<32xi32>
+  view.store %tz, %tz_view[%lane] : i32, view<32xi32>
+  %n_view = buffer.view %n_out[%origin] : buffer -> view<32xi32>
+  view.store %n, %n_view[%lane] : i32, view<32xi32>
+  kernel.return
+}

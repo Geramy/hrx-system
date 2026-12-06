@@ -1,0 +1,24 @@
+//@ air: ^define
+kernel.def @kernel_inputs() {
+  %groups = index.constant 4 : index
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%out_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %global = kernel.workitem.dispatch.id<x> : index
+  %local = kernel.workitem.id<x> : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %subgroup = kernel.subgroup.id : index
+  %index = index.assume %global [range(%global, 0, 255)] : index
+  %zero = index.constant 0 : index
+  %a = index.cast %local : index to i32
+  %b = index.cast %group : index to i32
+  %c = index.cast %lane : index to i32
+  %d = index.cast %subgroup : index to i32
+  %row = vector.from_elements %a, %b, %c, %d : vector<4xi32>
+  %out = buffer.view %out_buffer[%origin] : buffer -> view<256x4xi32>
+  vector.store %row, %out[%index, %zero] : vector<4xi32>, view<256x4xi32>
+  kernel.return
+}

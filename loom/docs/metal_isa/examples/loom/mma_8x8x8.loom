@@ -1,0 +1,19 @@
+//@ air: air.simdgroup_matrix
+// One native 8x8x8 multiply-accumulate. Each of the 32 lanes holds 2 elements.
+kernel.def @mma_8x8x8() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a: buffer, %b: buffer, %c: buffer) {
+  %origin = index.constant 0 : offset
+  %eight = index.constant 8 : index
+  %av = buffer.view %a[%origin] : buffer -> view<8x8xf16>
+  %bv = buffer.view %b[%origin] : buffer -> view<8x8xf16>
+  %cv = buffer.view %c[%origin] : buffer -> view<8x8xf32>
+  %lhs = vector.fragment.load<lhs> %av[0, 0] shape [%eight, %eight] : view<8x8xf16> -> vector<2xf16>
+  %rhs = vector.fragment.load<rhs> %bv[0, 0] shape [%eight, %eight] : view<8x8xf16> -> vector<2xf16>
+  %acc = vector.fragment.load<init> %cv[0, 0] shape [%eight, %eight] : view<8x8xf32> -> vector<2xf32>
+  %sum = vector.mma %lhs, %rhs, %acc : vector<2xf16>, vector<2xf16>, vector<2xf32>
+  vector.fragment.store<result> %sum, %cv[0, 0] shape [%eight, %eight] : vector<2xf32>, view<8x8xf32>
+  kernel.return
+}

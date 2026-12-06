@@ -1,0 +1,22 @@
+//@ air: sin|cos|tan
+kernel.def @float_trig() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %s_out: buffer, %c_out: buffer, %t_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xf32>
+  %a = view.load %a_view[%lane] : view<32xf32> -> f32
+  %s = scalar.sinf<afn> %a : f32
+  %c = scalar.cosf<afn> %a : f32
+  %t = scalar.tanf<afn> %a : f32
+  %s_view = buffer.view %s_out[%origin] : buffer -> view<32xf32>
+  view.store %s, %s_view[%lane] : f32, view<32xf32>
+  %c_view = buffer.view %c_out[%origin] : buffer -> view<32xf32>
+  view.store %c, %c_view[%lane] : f32, view<32xf32>
+  %t_view = buffer.view %t_out[%origin] : buffer -> view<32xf32>
+  view.store %t, %t_view[%lane] : f32, view<32xf32>
+  kernel.return
+}

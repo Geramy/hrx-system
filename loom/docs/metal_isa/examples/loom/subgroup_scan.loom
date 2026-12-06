@@ -1,0 +1,19 @@
+//@ air: air.simd_
+kernel.def @subgroup_scan() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %x_out: buffer, %y_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xi32>
+  %a = view.load %a_view[%lane] : view<32xi32> -> i32
+  %x = kernel.subgroup.scan<addi> %a {direction = forward, mode = exclusive} : i32
+  %y = kernel.subgroup.scan<addi> %a {direction = forward, mode = inclusive} : i32
+  %x_view = buffer.view %x_out[%origin] : buffer -> view<32xi32>
+  view.store %x, %x_view[%lane] : i32, view<32xi32>
+  %y_view = buffer.view %y_out[%origin] : buffer -> view<32xi32>
+  view.store %y, %y_view[%lane] : i32, view<32xi32>
+  kernel.return
+}

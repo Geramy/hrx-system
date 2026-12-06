@@ -1,0 +1,37 @@
+; Copyright 2026 The IREE Authors
+;
+; Licensed under the Apache License v2.0 with LLVM Exceptions.
+; See https://llvm.org/LICENSE.txt for license information.
+; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+;@ air: call .*air.simdgroup_matrix
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @mma16_u8_i8(<8 x i8> addrspace(1)* %a, <8 x i8> addrspace(1)* %b,
+    <8 x i32> addrspace(1)* %c, i32 %lane) {
+  ; Unsigned left, signed right, 32-bit integer sums.
+  %pa = getelementptr <8 x i8>, <8 x i8> addrspace(1)* %a, i32 %lane
+  %pb = getelementptr <8 x i8>, <8 x i8> addrspace(1)* %b, i32 %lane
+  %pc = getelementptr <8 x i32>, <8 x i32> addrspace(1)* %c, i32 %lane
+  %va = load <8 x i8>, <8 x i8> addrspace(1)* %pa, align 1
+  %vb = load <8 x i8>, <8 x i8> addrspace(1)* %pb, align 1
+  %vc = load <8 x i32>, <8 x i32> addrspace(1)* %pc, align 4
+  %sum = call <8 x i32> @air.simdgroup_matrix_16x16x16_widening_multiply_accumulate.u.s.v8i32.v8i8.v8i8.v8i32(<8 x i8> %va, i1 false, <8 x i8> %vb, i1 false, <8 x i32> %vc)
+  store <8 x i32> %sum, <8 x i32> addrspace(1)* %pc, align 4
+  ret void
+}
+
+declare <8 x i32> @air.simdgroup_matrix_16x16x16_widening_multiply_accumulate.u.s.v8i32.v8i8.v8i8.v8i32(<8 x i8>, i1, <8 x i8>, i1, <8 x i32>)
+
+!air.kernel = !{!0}
+!air.version = !{!10}
+!air.language_version = !{!11}
+!0 = !{void (<8 x i8> addrspace(1)*, <8 x i8> addrspace(1)*, <8 x i32> addrspace(1)*, i32)* @mma16_u8_i8, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"c"}
+!6 = !{i32 3, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}
+!10 = !{i32 2, i32 8, i32 0}
+!11 = !{!"Metal", i32 4, i32 0, i32 0}

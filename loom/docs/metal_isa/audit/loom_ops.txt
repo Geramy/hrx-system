@@ -1,0 +1,347 @@
+scalar.expm1f ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.expm1f for expm1f in scalar lanes of f32 under math.transcende
+scalar.expm1f<afn> ; f32 ; air.rint.f32:1 air.fma.f32:9 air.fabs.f32:1 | inttoptr:3 sext:1 shl:3 fcmp:6 select:6 fmul:3 fsub:2 fadd:2 add:2
+scalar.log10f ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.log10f for log10f in scalar lanes of f32 under math.op.support
+scalar.log10f<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.log10f for log10f in scalar lanes of f32 under math.op.support
+scalar.log1pf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.log1pf for log1pf in scalar lanes of f32 under math.op.support
+scalar.log1pf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.log1pf for log1pf in scalar lanes of f32 under math.op.support
+scalar.cbrtf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.cbrtf for cbrtf in scalar lanes of f32 under math.op.supported
+scalar.cbrtf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.cbrtf for cbrtf in scalar lanes of f32 under math.op.supported
+scalar.sinturnsf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.sinturnsf for sinturnsf in scalar lanes of f32 under math.turn
+scalar.sinturnsf<afn> ; f32 ; air.fma.f32:5 air.fabs.f32:1 | inttoptr:3 sext:1 shl:4 and:9 or:1 icmp:5 select:7 xor:5 fmul:4 fadd:1 fsub:2 add:1 fcmp:2
+scalar.costurnsf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.costurnsf for costurnsf in scalar lanes of f32 under math.turn
+scalar.costurnsf<afn> ; f32 ; air.fabs.f32:1 air.fma.f32:5 | inttoptr:3 sext:1 shl:4 and:7 or:1 icmp:5 select:7 xor:3 fmul:4 fadd:1 fsub:3 add:1 fcmp:2
+scalar.asinf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.asinf for asinf in scalar lanes of f32 under math.op.supported
+scalar.asinf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.asinf for asinf in scalar lanes of f32 under math.op.supported
+scalar.acosf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.acosf for acosf in scalar lanes of f32 under math.op.supported
+scalar.acosf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.acosf for acosf in scalar lanes of f32 under math.op.supported
+scalar.atanf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.atanf for atanf in scalar lanes of f32 under math.op.supported
+scalar.atanf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.atanf for atanf in scalar lanes of f32 under math.op.supported
+scalar.sinhf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.sinhf for sinhf in scalar lanes of f32 under math.op.supported
+scalar.sinhf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.sinhf for sinhf in scalar lanes of f32 under math.op.supported
+scalar.coshf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.coshf for coshf in scalar lanes of f32 under math.op.supported
+scalar.coshf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.coshf for coshf in scalar lanes of f32 under math.op.supported
+scalar.asinhf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.asinhf for asinhf in scalar lanes of f32 under math.transcende
+scalar.asinhf<afn> ; f32 ; air.fabs.f32:1 air.fma.f32:9 air.fast_sqrt.f32:1 air.fast_log2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:3 fadd:2 fcmp:2 select:3 and:2 or:1
+scalar.acoshf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.acoshf for acoshf in scalar lanes of f32 under math.transcende
+scalar.acoshf<afn> ; f32 ; air.fast_sqrt.f32:2 air.fma.f32:11 air.fast_log2.f32:1 | inttoptr:3 sext:1 shl:1 fsub:1 fadd:4 fdiv:1 fmul:4 fcmp:3 select:4
+scalar.atanhf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.atanhf for atanhf in scalar lanes of f32 under math.transcende
+scalar.atanhf<afn> ; f32 ; air.fabs.f32:1 air.fma.f32:11 air.fast_log2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:4 fadd:1 fsub:1 fdiv:1 fcmp:2 select:2 and:2 or:1
+scalar.erff ; f32 ; air.fma.f32:10 | inttoptr:3 sext:1 shl:1 fcmp:4 select:4 fmul:2 fdiv:1
+scalar.erff<afn> ; f32 ; air.fma.f32:10 | inttoptr:3 sext:1 shl:1 fcmp:4 select:4 fmul:2 fdiv:1
+scalar.erfcf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.erfcf for erfcf in scalar lanes of f32 under math.op.supported
+scalar.erfcf<afn> ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.erfcf for erfcf in scalar lanes of f32 under math.op.supported
+scalar.logisticf ; f32 ; air.fast_exp2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:1 fadd:1 fdiv:1
+scalar.logisticf<afn> ; f32 ; air.fast_exp2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:1 fadd:1 fdiv:1
+scalar.siluf ; f32 ; air.fast_exp2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:2 fadd:1 fdiv:1
+scalar.siluf<afn> ; f32 ; air.fast_exp2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:2 fadd:1 fdiv:1
+scalar.softplusf ; f32 ; air.fabs.f32:1 air.fast_exp2.f32:1 air.fast_log2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:3 fadd:2 fsub:1 fcmp:2 select:3 fdiv:1
+scalar.softplusf<afn> ; f32 ; air.fabs.f32:1 air.fast_exp2.f32:1 air.fast_log2.f32:1 | inttoptr:3 sext:1 shl:1 fmul:3 fadd:2 fsub:1 fcmp:2 select:3 fdiv:1
+scalar.signf ; f32 ;  | inttoptr:3 sext:1 shl:1 and:2 icmp:2 or:1 select:2
+scalar.expf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.expf for expf in scalar lanes of f32 under math.transcendental
+scalar.expf<afn> ; f32 ; air.fast_exp.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.logf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.logf for logf in scalar lanes of f32 under math.transcendental
+scalar.logf<afn> ; f32 ; air.fast_log.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.sqrtf ; f32 ; air.sqrt.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.sqrtf<afn> ; f32 ; air.fast_sqrt.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.tanhf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.tanhf for tanhf in scalar lanes of f32 under math.transcendent
+scalar.tanhf<afn> ; f32 ; air.fast_tanh.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.sinf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.sinf for sinf in scalar lanes of f32 under math.transcendental
+scalar.sinf<afn> ; f32 ; air.fast_sin.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.rsqrtf ; f32 ; air.sqrt.f32:1 | inttoptr:3 sext:1 shl:1 fdiv:1
+scalar.rsqrtf<afn> ; f32 ; air.fast_rsqrt.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.exp2f ; f32 ; air.exp2.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.exp2f<afn> ; f32 ; air.fast_exp2.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.log2f ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.log2f for log2f in scalar lanes of f32 under math.transcendent
+scalar.log2f<afn> ; f32 ; air.fast_log2.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.tanf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.tanf for tanf in scalar lanes of f32 under math.transcendental
+scalar.tanf<afn> ; f32 ; air.fast_tan.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.cosf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.cosf for cosf in scalar lanes of f32 under math.transcendental
+scalar.cosf<afn> ; f32 ; air.fast_cos.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.roundf ; f32 ; air.round.f32:1 | inttoptr:3 sext:1 shl:1 and:1 or:1
+scalar.roundevenf ; f32 ; air.rint.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.floorf ; f32 ; air.floor.f32:1 | inttoptr:3 sext:1 shl:1
+scalar.geluf<erf,afn> ; f32 ; air.fma.f32:10 | inttoptr:3 sext:1 shl:1 fmul:5 fcmp:4 select:4 fdiv:1 fadd:1
+scalar.copysignf ; f32 ;  | inttoptr:4 sext:1 shl:1 and:2 or:1
+scalar.atan2f ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.atan2f for atan2f in scalar lanes of f32 under math.op.support
+scalar.powf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.powf for powf in scalar lanes of f32 under math.transcendental
+scalar.remf ; f32 ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected scalar.remf for remf in scalar lanes of f32 under math.op.supported
+scalar.minimumf ; f32 ; air.fmin.f32:1 | inttoptr:4 sext:1 shl:1 or:2 fcmp:3 select:3
+scalar.minnumf ; f32 ; air.fmin.f32:1 | inttoptr:4 sext:1 shl:1 or:2 fcmp:2 select:2
+scalar.divf ; f32 ;  | inttoptr:4 sext:1 shl:1 fdiv:1
+scalar.powf<afn> ; f32 ; air.fast_pow.f32:1 | inttoptr:4 sext:1 shl:1
+scalar.clampf<ordered> ; f32 ;  | inttoptr:5 sext:1 shl:1 fcmp:2 select:2
+scalar.clampf<number> ; f32 ;  | inttoptr:5 sext:1 shl:1 and:1 fcmp:4 select:4 or:1
+scalar.ldexpf ; f32 ; air.clz.i32:1 air.max.s.i32:4 air.min.s.i32:2 | inttoptr:4 sext:1 shl:4 and:4 add:6 lshr:3 sub:2 icmp:4 or:4 select:3
+scalar.frexpf ; f32 ; air.clz.i32:1 air.max.s.i32:1 | inttoptr:3 sext:1 shl:2 and:3 add:1 icmp:2 or:3 select:1
+scalar.isnanf ; f32 ;  | inttoptr:3 sext:1 shl:1 and:1 icmp:1 zext:1
+scalar.isinff ; f32 ;  | inttoptr:3 sext:1 shl:1 and:1 icmp:1 zext:1
+scalar.isfinitef ; f32 ;  | inttoptr:3 sext:1 shl:1 and:1 icmp:1 zext:1
+vector.expm1f ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.expm1f for expm1f in vector lanes of f32 under math.transcende
+vector.expm1f<afn> ; vector<4xf32> ; air.rint.v4f32:1 air.fma.v4f32:9 air.fabs.v4f32:1 | inttoptr:3 sext:1 shl:3 insertelement:18 shufflevector:18 fcmp:6 select:6 fmul:3 fsub:2 fadd:2 add:2
+vector.log10f ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.log10f for log10f in vector lanes of f32 under math.op.support
+vector.log10f<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.log10f for log10f in vector lanes of f32 under math.op.support
+vector.log1pf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.log1pf for log1pf in vector lanes of f32 under math.op.support
+vector.log1pf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.log1pf for log1pf in vector lanes of f32 under math.op.support
+vector.cbrtf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.cbrtf for cbrtf in vector lanes of f32 under math.op.supported
+vector.cbrtf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.cbrtf for cbrtf in vector lanes of f32 under math.op.supported
+vector.sinturnsf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.sinturnsf for sinturnsf in vector lanes of f32 under math.turn
+vector.sinturnsf<afn> ; vector<4xf32> ; air.fma.v4f32:5 air.fabs.v4f32:1 | inttoptr:3 sext:1 shl:4 insertelement:26 shufflevector:26 and:9 or:1 icmp:5 select:7 xor:5 fmul:4 fadd:1 fsub:2 sub:1 fcmp:2
+vector.costurnsf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.costurnsf for costurnsf in vector lanes of f32 under math.turn
+vector.costurnsf<afn> ; vector<4xf32> ; air.fabs.v4f32:1 air.fma.v4f32:5 | inttoptr:3 sext:1 shl:4 insertelement:25 shufflevector:25 and:7 or:1 icmp:5 select:7 xor:3 fmul:4 fadd:1 fsub:3 sub:1 fcmp:2
+vector.asinf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.asinf for asinf in vector lanes of f32 under math.op.supported
+vector.asinf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.asinf for asinf in vector lanes of f32 under math.op.supported
+vector.acosf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.acosf for acosf in vector lanes of f32 under math.op.supported
+vector.acosf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.acosf for acosf in vector lanes of f32 under math.op.supported
+vector.atanf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.atanf for atanf in vector lanes of f32 under math.op.supported
+vector.atanf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.atanf for atanf in vector lanes of f32 under math.op.supported
+vector.sinhf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.sinhf for sinhf in vector lanes of f32 under math.op.supported
+vector.sinhf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.sinhf for sinhf in vector lanes of f32 under math.op.supported
+vector.coshf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.coshf for coshf in vector lanes of f32 under math.op.supported
+vector.coshf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.coshf for coshf in vector lanes of f32 under math.op.supported
+vector.asinhf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.asinhf for asinhf in vector lanes of f32 under math.transcende
+vector.asinhf<afn> ; vector<4xf32> ; air.fabs.v4f32:1 air.fma.v4f32:9 air.fast_sqrt.v4f32:1 air.fast_log2.v4f32:1 | inttoptr:3 sext:1 shl:1 fmul:3 insertelement:14 shufflevector:14 fadd:2 fcmp:2 select:3 and:2 or:1
+vector.acoshf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.acoshf for acoshf in vector lanes of f32 under math.transcende
+vector.acoshf<afn> ; vector<4xf32> ; air.fast_sqrt.v4f32:2 air.fma.v4f32:11 air.fast_log2.v4f32:1 | inttoptr:3 sext:1 shl:1 insertelement:16 shufflevector:16 fsub:1 fadd:4 fdiv:1 fmul:4 fcmp:3 select:4
+vector.atanhf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.atanhf for atanhf in vector lanes of f32 under math.transcende
+vector.atanhf<afn> ; vector<4xf32> ; air.fabs.v4f32:1 air.fma.v4f32:11 air.fast_log2.v4f32:1 | inttoptr:3 sext:1 shl:1 fmul:4 insertelement:17 shufflevector:17 fadd:1 fsub:1 fdiv:1 fcmp:2 select:2 and:2 or:1
+vector.erff ; vector<4xf32> ; air.fma.v4f32:10 | inttoptr:3 sext:1 shl:1 insertelement:16 shufflevector:16 fcmp:4 select:4 fmul:2 fdiv:1
+vector.erff<afn> ; vector<4xf32> ; air.fma.v4f32:10 | inttoptr:3 sext:1 shl:1 insertelement:16 shufflevector:16 fcmp:4 select:4 fmul:2 fdiv:1
+vector.erfcf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.erfcf for erfcf in vector lanes of f32 under math.op.supported
+vector.erfcf<afn> ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.erfcf for erfcf in vector lanes of f32 under math.op.supported
+vector.logisticf ; vector<4xf32> ; air.fast_exp2.v4f32:1 | inttoptr:3 insertelement:2 shufflevector:2 sext:1 shl:1 fmul:1 fadd:1 fdiv:1
+vector.logisticf<afn> ; vector<4xf32> ; air.fast_exp2.v4f32:1 | inttoptr:3 insertelement:2 shufflevector:2 sext:1 shl:1 fmul:1 fadd:1 fdiv:1
+vector.siluf ; vector<4xf32> ; air.fast_exp2.v4f32:1 | inttoptr:3 sext:1 shl:1 insertelement:2 shufflevector:2 fmul:2 fadd:1 fdiv:1
+vector.siluf<afn> ; vector<4xf32> ; air.fast_exp2.v4f32:1 | inttoptr:3 sext:1 shl:1 insertelement:2 shufflevector:2 fmul:2 fadd:1 fdiv:1
+vector.softplusf ; vector<4xf32> ; air.fabs.v4f32:1 air.fast_exp2.v4f32:1 air.fast_log2.v4f32:1 | inttoptr:3 sext:1 shl:1 insertelement:5 shufflevector:5 fmul:3 fadd:2 fsub:1 fcmp:2 select:3 fdiv:1
+vector.softplusf<afn> ; vector<4xf32> ; air.fabs.v4f32:1 air.fast_exp2.v4f32:1 air.fast_log2.v4f32:1 | inttoptr:3 sext:1 shl:1 insertelement:5 shufflevector:5 fmul:3 fadd:2 fsub:1 fcmp:2 select:3 fdiv:1
+vector.signf ; vector<4xf32> ;  | inttoptr:3 sext:1 shl:1 insertelement:5 shufflevector:5 and:2 icmp:2 or:1 select:2
+vector.expf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.expf for expf in vector lanes of f32 under math.transcendental
+vector.expf<afn> ; vector<4xf32> ; air.fast_exp.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.logf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.logf for logf in vector lanes of f32 under math.transcendental
+vector.logf<afn> ; vector<4xf32> ; air.fast_log.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.sqrtf ; vector<4xf32> ; air.sqrt.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.sqrtf<afn> ; vector<4xf32> ; air.fast_sqrt.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.tanhf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.tanhf for tanhf in vector lanes of f32 under math.transcendent
+vector.tanhf<afn> ; vector<4xf32> ; air.fast_tanh.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.sinf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.sinf for sinf in vector lanes of f32 under math.transcendental
+vector.sinf<afn> ; vector<4xf32> ; air.fast_sin.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.rsqrtf ; vector<4xf32> ; air.sqrt.v4f32:1 | inttoptr:3 insertelement:1 shufflevector:1 sext:1 shl:1 fdiv:1
+vector.rsqrtf<afn> ; vector<4xf32> ; air.fast_rsqrt.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.exp2f ; vector<4xf32> ; air.exp2.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.exp2f<afn> ; vector<4xf32> ; air.fast_exp2.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.log2f ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.log2f for log2f in vector lanes of f32 under math.transcendent
+vector.log2f<afn> ; vector<4xf32> ; air.fast_log2.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.tanf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.tanf for tanf in vector lanes of f32 under math.transcendental
+vector.tanf<afn> ; vector<4xf32> ; air.fast_tan.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.cosf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.cosf for cosf in vector lanes of f32 under math.transcendental
+vector.cosf<afn> ; vector<4xf32> ; air.fast_cos.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.roundf ; vector<4xf32> ; air.round.v4f32:1 | inttoptr:3 sext:1 shl:1 and:1 or:1
+vector.roundevenf ; vector<4xf32> ; air.rint.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.floorf ; vector<4xf32> ; air.floor.v4f32:1 | inttoptr:3 sext:1 shl:1
+vector.geluf<erf,afn> ; vector<4xf32> ; air.fma.v4f32:10 | inttoptr:3 sext:1 shl:1 insertelement:18 shufflevector:18 fmul:5 fcmp:4 select:4 fdiv:1 fadd:1
+vector.copysignf ; vector<4xf32> ;  | inttoptr:4 sext:1 shl:1 insertelement:2 shufflevector:2 and:2 or:1
+vector.atan2f ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.atan2f for atan2f in vector lanes of f32 under math.op.support
+vector.powf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.powf for powf in vector lanes of f32 under math.transcendental
+vector.remf ; vector<4xf32> ; rejected ; error [LOWERING/036] in export 'probe': legalize-math policy metal-math rejected vector.remf for remf in vector lanes of f32 under math.op.supported
+vector.minimumf ; vector<4xf32> ; air.fmin.v4f32:1 | inttoptr:4 sext:1 shl:1 or:2 fcmp:3 select:3 insertelement:1 shufflevector:1
+vector.minnumf ; vector<4xf32> ; air.fmin.v4f32:1 | inttoptr:4 sext:1 shl:1 or:2 fcmp:2 select:2
+vector.divf ; vector<4xf32> ;  | inttoptr:4 sext:1 shl:1 fdiv:1
+vector.powf<afn> ; vector<4xf32> ; rejected ; error [TARGET/001]: has no target-low contract for 'vector.powf' in '@probe'
+vector.clampf<ordered> ; vector<4xf32> ;  | inttoptr:5 sext:1 shl:1 fcmp:2 select:2
+vector.clampf<number> ; vector<4xf32> ;  | inttoptr:5 sext:1 shl:1 and:1 fcmp:4 select:4 or:1
+vector.ldexpf ; vector<4xf32> ; air.clz.i32:4 air.max.s.v4i32:4 air.min.s.v4i32:2 | inttoptr:4 sext:1 shl:4 insertelement:17 shufflevector:14 and:4 extractelement:4 sub:5 lshr:3 icmp:4 or:4 add:3 select:3
+vector.frexpf ; vector<4xf32> ; air.clz.i32:4 air.max.s.v4i32:1 | inttoptr:3 sext:1 shl:2 insertelement:11 shufflevector:8 and:3 extractelement:4 sub:1 icmp:2 or:3 select:1
+vector.isnanf ; vector<4xf32> ;  | inttoptr:3 sext:1 shl:1 insertelement:2 shufflevector:2 and:1 icmp:1 zext:1
+vector.isinff ; vector<4xf32> ;  | inttoptr:3 sext:1 shl:1 insertelement:2 shufflevector:2 and:1 icmp:1 zext:1
+vector.isfinitef ; vector<4xf32> ;  | inttoptr:3 sext:1 shl:1 insertelement:2 shufflevector:2 and:1 icmp:1 zext:1
+scalar.negi ; i32 ;  | inttoptr:3 sext:1 shl:1 sub:1
+scalar.signi ; i32 ;  | inttoptr:3 sext:1 shl:1 ashr:1 icmp:1 zext:1 or:1
+scalar.absi ; i32 ; air.abs.s.i32:1 | inttoptr:3 sext:1 shl:1
+scalar.ctlzi ; i32 ; air.clz.i32:1 | inttoptr:3 sext:1 shl:1
+scalar.cttzi ; i32 ; air.ctz.i32:1 | inttoptr:3 sext:1 shl:1
+scalar.ctpopi ; i32 ; air.popcount.i32:1 | inttoptr:3 sext:1 shl:1
+scalar.rotli ; i32 ;  | inttoptr:4 sext:1 shl:2 and:2 sub:1 lshr:1 or:1
+scalar.rotri ; i32 ;  | inttoptr:4 sext:1 shl:2 and:2 sub:1 lshr:1 or:1
+scalar.ceildivsi ; i32 ; rejected ; error [TARGET/001]: has no target-low contract for 'scalar.ceildivsi' in '@probe'
+scalar.ceildivui ; i32 ; rejected ; error [TARGET/001]: has no target-low contract for 'scalar.ceildivui' in '@probe'
+scalar.floordivsi ; i32 ; rejected ; error [TARGET/001]: has no target-low contract for 'scalar.floordivsi' in '@probe'
+scalar.minsi ; i32 ; air.min.s.i32:1 | inttoptr:4 sext:1 shl:1
+scalar.maxui ; i32 ; air.max.u.i32:1 | inttoptr:4 sext:1 shl:1
+scalar.divsi ; i32 ;  | inttoptr:4 sext:1 shl:1 sdiv:1
+scalar.fmai ; i32 ;  | inttoptr:5 sext:1 shl:1 mul:1 add:1
+scalar.bitfield.extractu ; i32 ;  | inttoptr:3 sext:1 shl:1 lshr:1 and:1
+scalar.bitfield.extracts ; i32 ;  | inttoptr:3 sext:1 shl:2 ashr:1
+scalar.divremsi ; i32 ;  | inttoptr:4 sext:1 shl:1 sdiv:1
+vector.negi ; vector<4xi32> ;  | inttoptr:3 insertelement:1 shufflevector:1 sext:1 shl:1 sub:1
+vector.signi ; vector<4xi32> ;  | inttoptr:3 sext:1 shl:1 insertelement:3 shufflevector:3 icmp:2 select:2
+vector.absi ; vector<4xi32> ;  | inttoptr:3 sext:1 shl:1 insertelement:1 shufflevector:1 sub:1 icmp:1 select:1
+vector.ctlzi ; vector<4xi32> ; air.clz.i32:4 | inttoptr:3 sext:1 shl:1 extractelement:4 insertelement:4 shufflevector:1
+vector.cttzi ; vector<4xi32> ; air.ctz.i32:4 | inttoptr:3 sext:1 shl:1 extractelement:4 insertelement:4 shufflevector:1
+vector.ctpopi ; vector<4xi32> ; air.popcount.i32:4 | inttoptr:3 sext:1 shl:1 extractelement:4 insertelement:4 shufflevector:1
+vector.rotli ; vector<4xi32> ;  | inttoptr:4 sext:1 shl:2 insertelement:2 shufflevector:2 and:1 xor:1 lshr:2 or:1
+vector.rotri ; vector<4xi32> ;  | inttoptr:4 sext:1 shl:3 insertelement:2 shufflevector:2 and:1 xor:1 lshr:1 or:1
+vector.ceildivsi ; vector<4xi32> ; rejected ; error [TARGET/001]: has no target-low contract for 'scalar.ceildivsi' in '@probe'
+vector.ceildivui ; vector<4xi32> ; rejected ; error [TARGET/001]: has no target-low contract for 'scalar.ceildivui' in '@probe'
+vector.floordivsi ; vector<4xi32> ; rejected ; error [TARGET/001]: has no target-low contract for 'scalar.floordivsi' in '@probe'
+vector.minsi ; vector<4xi32> ; air.min.s.v4i32:1 | inttoptr:4 sext:1 shl:1
+vector.maxui ; vector<4xi32> ; air.max.u.v4i32:1 | inttoptr:4 sext:1 shl:1
+vector.divsi ; vector<4xi32> ;  | inttoptr:4 sext:1 shl:1 sdiv:1
+vector.fmai ; vector<4xi32> ;  | inttoptr:5 sext:1 shl:1 mul:1 add:1
+vector.bitfield.extractu ; vector<4xi32> ;  | inttoptr:3 insertelement:2 shufflevector:2 sext:1 shl:2 lshr:1
+vector.bitfield.extracts ; vector<4xi32> ;  | inttoptr:3 insertelement:2 shufflevector:2 sext:1 shl:2 ashr:1
+vector.divremsi ; vector<4xi32> ;  | inttoptr:4 sext:1 shl:1 sdiv:1
+scalar.addcarryui ; i32 ;  | inttoptr:4 sext:1 shl:1 add:1
+vector.bitfield.insert ; vector<4xi32> ;  | inttoptr:4 sext:1 shl:5 extractelement:8 and:8 or:4 insertelement:4 shufflevector:1
+vector.bitunpacku<4> ; i8 ;  | inttoptr:3 sext:1 shl:2 extractelement:8 zext:8 and:8 trunc:16 lshr:8 insertelement:16 shufflevector:1
+vector.bitunpacks<4> ; i8 ;  | inttoptr:3 sext:1 shl:18 extractelement:8 zext:8 and:8 ashr:16 trunc:16 lshr:8 insertelement:16 shufflevector:1
+vector.bitpack<4> ; i8 ;  | inttoptr:3 sext:1 shl:10 extractelement:16 zext:16 and:16 or:8 trunc:8 insertelement:8 shufflevector:1
+vector.interleave ; f16 ;  | inttoptr:4 sext:1 shl:2 extractelement:8 insertelement:8 shufflevector:1
+vector.deinterleave ; i8 ;  | inttoptr:3 sext:1 shl:2 extractelement:8 insertelement:8 shufflevector:1
+vector.transpose ; f32 ;  | inttoptr:3 sext:1 shl:1 extractelement:4 insertelement:4 shufflevector:1
+vector.shuffle ; f32 ;  | inttoptr:3 sext:1 shl:1 extractelement:4 insertelement:4 shufflevector:1
+vector.table.lookup ; i8 ;  | inttoptr:4 sext:1 shl:3 extractelement:4 insertelement:8 shufflevector:8 zext:1 and:3 icmp:2 select:3 lshr:1 trunc:1
+vector.dot2f ; bf16 ; air.fma.f32:8 | inttoptr:5 sext:1 shl:17 extractelement:20 zext:16 insertelement:4 shufflevector:1
+vector.dot8i4<s4s4> ; i32 ;  | inttoptr:5 sext:1 shl:65 extractelement:12 and:56 ashr:64 mul:32 add:32 lshr:56 insertelement:4 shufflevector:1
+vector.reduce<addf> ; f32 ;  | inttoptr:4 sext:1 shl:2 extractelement:4 fadd:4
+kernel.subgroup.reduce<addf> ; f32 ; air.simd_sum.f32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<addf> ; f16 ; air.simd_sum.f16:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<addf> ; bf16 ; air.simd_ballot.i64:6 air.popcount.i32:1 air.simd_shuffle_up.s.i16:5 air.simd_shuffle.s.i16:1 | inttoptr:3 sext:2 shl:12 trunc:17 sub:5 icmp:15 and:20 select:15 zext:15 lshr:15 fadd:5 add:11 or:5
+kernel.subgroup.reduce<addf> ; vector<4xf32> ; air.simd_sum.v4f32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<addi> ; i32 ; air.simd_sum.s.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<addi> ; i64 ; air.simd_ballot.i64:6 air.popcount.i32:1 air.simd_shuffle_up.s.v2i32:5 air.simd_shuffle.s.v2i32:1 | inttoptr:3 sext:2 shl:2 trunc:12 sub:5 icmp:10 and:10 select:10 zext:5 lshr:5 add:6
+kernel.subgroup.reduce<maxnumf> ; f32 ; air.simd_max.f32:1 | inttoptr:3 sext:2 shl:2 or:1 fcmp:1 select:1
+kernel.subgroup.reduce<minsi> ; i32 ; air.simd_min.s.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<maxui> ; i32 ; air.simd_max.u.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<mulf> ; f32 ; air.simd_product.f32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<muli> ; i32 ; air.simd_product.s.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<andi> ; i32 ; air.simd_and.u.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<ori> ; i32 ; air.simd_or.u.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<xori> ; i32 ; air.simd_xor.u.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.reduce<maximumf> ; f32 ; air.simd_ballot.i64:6 air.popcount.i32:1 air.simd_shuffle_up.f32:5 air.fmax.f32:5 air.simd_shuffle.f32:1 | inttoptr:3 sext:2 shl:2 trunc:12 sub:5 icmp:10 and:15 select:25 zext:5 lshr:5 fcmp:15 or:5 add:1
+kernel.subgroup.reduce<addi> ; i8 ; air.simd_sum.s.i8:1 | inttoptr:3 sext:2
+kernel.subgroup.reduce<addi> ; i16 ; air.simd_sum.s.i16:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<addi,inclusive> ; i32 ; air.simd_prefix_inclusive_sum.s.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<addi,exclusive> ; i32 ; air.simd_prefix_exclusive_sum.s.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<addf,inclusive> ; f32 ; air.simd_prefix_inclusive_sum.f32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<addf,exclusive> ; f32 ; air.simd_prefix_exclusive_sum.f32:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<mulf,inclusive> ; f32 ; air.simd_shuffle_up.f32:5 air.simd_ballot.i64:5 | inttoptr:3 sext:2 shl:2 trunc:10 sub:5 icmp:10 and:10 select:10 zext:5 lshr:5 fmul:5
+kernel.subgroup.scan<mulf,exclusive> ; f32 ; air.simd_shuffle_up.f32:6 air.simd_ballot.i64:6 | inttoptr:3 sext:2 shl:2 trunc:12 sub:6 icmp:12 and:12 select:12 zext:6 lshr:6 fmul:5
+kernel.subgroup.scan<maxsi,inclusive> ; i32 ; air.simd_shuffle_up.s.i32:5 air.simd_ballot.i64:5 air.max.s.i32:5 | inttoptr:3 sext:2 shl:2 trunc:10 sub:5 icmp:10 and:10 select:10 zext:5 lshr:5
+kernel.subgroup.scan<maxsi,exclusive> ; i32 ; air.simd_shuffle_up.s.i32:6 air.simd_ballot.i64:6 air.max.s.i32:5 | inttoptr:3 sext:2 shl:2 trunc:12 sub:6 icmp:12 and:12 select:12 zext:6 lshr:6
+kernel.subgroup.scan<muli,inclusive> ; i32 ; air.simd_shuffle_up.s.i32:5 air.simd_ballot.i64:5 | inttoptr:3 sext:2 shl:2 trunc:10 sub:5 icmp:10 and:10 select:10 zext:5 lshr:5 mul:5
+kernel.subgroup.scan<muli,exclusive> ; i32 ; air.simd_shuffle_up.s.i32:6 air.simd_ballot.i64:6 | inttoptr:3 sext:2 shl:2 trunc:12 sub:6 icmp:12 and:12 select:12 zext:6 lshr:6 mul:5
+kernel.subgroup.scan<addf,inclusive> ; f16 ; air.simd_prefix_inclusive_sum.f16:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<addf,exclusive> ; f16 ; air.simd_prefix_exclusive_sum.f16:1 | inttoptr:3 sext:2 shl:2
+kernel.subgroup.scan<maxnumf,inclusive> ; f32 ; air.simd_shuffle_up.f32:5 air.simd_ballot.i64:5 air.fmax.f32:5 | inttoptr:3 sext:2 shl:2 trunc:10 sub:5 icmp:10 and:15 select:20 zext:5 lshr:5 fcmp:10 or:5
+kernel.subgroup.scan<maxnumf,exclusive> ; f32 ; air.simd_shuffle_up.f32:6 air.simd_ballot.i64:6 air.fmax.f32:5 | inttoptr:3 sext:2 shl:2 trunc:12 sub:6 icmp:12 and:17 select:22 zext:6 lshr:6 fcmp:10 or:5
+kernel.subgroup.shuffle<xor> ; f32 ; air.simd_shuffle_xor.f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<xor> ; f16 ; air.simd_shuffle_xor.f16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<xor> ; bf16 ; air.simd_shuffle_xor.s.i16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<xor> ; i64 ; air.simd_shuffle_xor.s.v2i32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<xor> ; i8 ; air.simd_shuffle_xor.s.i8:1 | inttoptr:3 sext:2 trunc:1
+kernel.subgroup.shuffle<xor> ; vector<4xf32> ; air.simd_shuffle_xor.v4f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<xor> ; vector<16xf16> ; air.simd_shuffle_xor.v4f16:4 | inttoptr:3 sext:2 shl:2 trunc:1 shufflevector:4 extractelement:16 insertelement:16
+kernel.subgroup.shuffle<up> ; f32 ; air.simd_shuffle_up.f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<up> ; f16 ; air.simd_shuffle_up.f16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<up> ; bf16 ; air.simd_shuffle_up.s.i16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<up> ; i64 ; air.simd_shuffle_up.s.v2i32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<up> ; i8 ; air.simd_shuffle_up.s.i8:1 | inttoptr:3 sext:2 trunc:1
+kernel.subgroup.shuffle<up> ; vector<4xf32> ; air.simd_shuffle_up.v4f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<up> ; vector<16xf16> ; air.simd_shuffle_up.v4f16:4 | inttoptr:3 sext:2 shl:2 trunc:1 shufflevector:4 extractelement:16 insertelement:16
+kernel.subgroup.shuffle<down> ; f32 ; air.simd_shuffle_down.f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<down> ; f16 ; air.simd_shuffle_down.f16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<down> ; bf16 ; air.simd_shuffle_down.s.i16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<down> ; i64 ; air.simd_shuffle_down.s.v2i32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<down> ; i8 ; air.simd_shuffle_down.s.i8:1 | inttoptr:3 sext:2 trunc:1
+kernel.subgroup.shuffle<down> ; vector<4xf32> ; air.simd_shuffle_down.v4f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<down> ; vector<16xf16> ; air.simd_shuffle_down.v4f16:4 | inttoptr:3 sext:2 shl:2 trunc:1 shufflevector:4 extractelement:16 insertelement:16
+kernel.subgroup.shuffle<index> ; f32 ; air.simd_shuffle.f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<index> ; f16 ; air.simd_shuffle.f16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<index> ; bf16 ; air.simd_shuffle.s.i16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<index> ; i64 ; air.simd_shuffle.s.v2i32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<index> ; i8 ; air.simd_shuffle.s.i8:1 | inttoptr:3 sext:2 trunc:1
+kernel.subgroup.shuffle<index> ; vector<4xf32> ; air.simd_shuffle.v4f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.shuffle<index> ; vector<16xf16> ; air.simd_shuffle.v4f16:4 | inttoptr:3 sext:2 shl:2 trunc:1 shufflevector:4 extractelement:16 insertelement:16
+kernel.subgroup.broadcast ; f32 ; air.simd_shuffle.f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.broadcast ; bf16 ; air.simd_shuffle.s.i16:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.broadcast ; i64 ; air.simd_shuffle.s.v2i32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.broadcast ; vector<4xf32> ; air.simd_shuffle.v4f32:1 | inttoptr:3 sext:2 shl:2 trunc:1
+kernel.subgroup.match.any ; i32 ; air.simd_ballot.i64:33 air.simd_shuffle.s.i32:32 | inttoptr:3 sext:2 shl:2 icmp:96 and:32 trunc:33 select:32 phi:32
+kernel.workgroup.reduce<addf> ; f32 ; air.simd_sum.f32:1 | inttoptr:3 sext:2 shl:2
+kernel.workgroup.scan<addi> ; i32 ; air.simd_prefix_inclusive_sum.s.i32:1 | inttoptr:3 sext:2 shl:2
+kernel.workgroup.vote.any ; i32 ; rejected ; error [TARGET/032]: rejected 'kernel.workgroup.vote.any' in '@probe': operation constraint 'target_contract.kernel_synchronization.provider_required' 
+view.atomic.rmw<addi> ; i32 ; air.atomic.global.add.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<subi> ; i32 ; air.atomic.global.sub.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<andi> ; i32 ; air.atomic.global.and.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<ori> ; i32 ; air.atomic.global.or.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<xori> ; i32 ; air.atomic.global.xor.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<minsi> ; i32 ; air.atomic.global.min.s.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<maxsi> ; i32 ; air.atomic.global.max.s.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<minui> ; i32 ; air.atomic.global.min.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<maxui> ; i32 ; air.atomic.global.max.u.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<xchgi> ; i32 ; air.atomic.global.xchg.i32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<addf> ; f32 ; air.atomic.global.add.f32:1 | inttoptr:3 sext:1 shl:1
+view.atomic.rmw<minnumf> ; f32 ; air.atomic.fence:1 air.fmin.f32:1 air.atomic.global.cmpxchg.weak.i32:1 | alloca:1 inttoptr:3 sext:1 shl:1 phi:1 or:2 fcmp:2 select:2 icmp:1
+view.atomic.rmw<maxnumf> ; f32 ; air.atomic.fence:1 air.fmax.f32:1 air.atomic.global.cmpxchg.weak.i32:1 | alloca:1 inttoptr:3 sext:1 shl:1 phi:1 and:1 fcmp:2 select:2 or:1 icmp:1
+view.atomic.rmw<addi> ; i64 ; rejected ; error [TARGET/098]: cannot lower 'view.atomic.rmw' in '@probe': the target has no atomic read-modify-write on 64-bit elements; Metal provides only dev
+view.atomic.rmw<maxui> ; i64 ; rejected ; error [TARGET/098]: cannot lower 'view.atomic.rmw' in '@probe': the target has no atomic read-modify-write on 64-bit elements; Metal provides only dev
+view.atomic.rmw<addi> ; i16 ; air.atomic.fence:1 air.atomic.global.load.i32:1 air.atomic.global.cmpxchg.weak.i32:1 | alloca:1 inttoptr:3 sext:1 shl:5 phi:2 add:1 ptrtoint:1 and:3 sub:1 trunc:2 xor:1 zext:2 icmp:3 lshr:1 or:1
+view.atomic.rmw<addi> ; i8 ; air.atomic.fence:1 air.atomic.global.load.i32:1 air.atomic.global.cmpxchg.weak.i32:1 | alloca:1 inttoptr:3 sext:1 phi:2 add:1 ptrtoint:1 and:3 sub:1 trunc:2 shl:4 xor:1 zext:2 icmp:3 lshr:1 or:1
+view.atomic.rmw<addf> ; f16 ; air.atomic.fence:1 air.atomic.global.load.i32:1 air.atomic.global.cmpxchg.weak.i32:1 | alloca:1 inttoptr:3 sext:1 shl:5 phi:2 fadd:1 ptrtoint:1 and:3 sub:1 trunc:2 xor:1 zext:2 icmp:3 lshr:1 or:1
+view.atomic.reduce<maxui> ; i64 ; air.atomic.global.max.u.i64:1 | inttoptr:3 sext:1 shl:2
+view.prefetch ; f32 ;  | inttoptr:3 sext:1 shl:1 fadd:1
+vector.load.mask ; i32 ;  | inttoptr:3 sext:1 shl:1 extractelement:4 icmp:4 phi:4 insertelement:4 shufflevector:1
+scalar.mulf ; bf16 ;  | inttoptr:4 sext:1 shl:3 zext:2 fmul:1 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+scalar.mulf ; f16 ;  | inttoptr:4 sext:1 shl:1 fmul:1
+vector.mulf ; vector<8xbf16> ;  | inttoptr:4 sext:1 shl:3 zext:2 fmul:1 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+vector.mulf ; vector<16xf16> ;  | inttoptr:4 sext:1 shl:1 fmul:1
+vector.mulf ; vector<32xf16> ;  | inttoptr:4 sext:1 shl:1 add:7 fmul:8
+scalar.addf ; bf16 ;  | inttoptr:4 sext:1 shl:3 zext:2 fadd:1 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+scalar.addf ; f16 ;  | inttoptr:4 sext:1 shl:1 fadd:1
+vector.addf ; vector<8xbf16> ;  | inttoptr:4 sext:1 shl:3 zext:2 fadd:1 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+vector.addf ; vector<16xf16> ;  | inttoptr:4 sext:1 shl:1 fadd:1
+vector.addf ; vector<32xf16> ;  | inttoptr:4 sext:1 shl:1 add:7 fadd:8
+scalar.minnumf ; bf16 ;  | inttoptr:4 sext:1 shl:1 and:5 icmp:3 ashr:2 xor:2 select:4 or:1
+scalar.minnumf ; f16 ; air.fmin.f16:1 | inttoptr:4 sext:1 shl:1 or:2 fcmp:2 select:2
+vector.minnumf ; vector<8xbf16> ;  | inttoptr:4 sext:1 shl:1 and:5 icmp:3 ashr:2 xor:2 select:4 or:1
+vector.minnumf ; vector<16xf16> ; air.fmin.v16f16:1 | inttoptr:4 sext:1 shl:1 or:2 fcmp:2 select:2
+vector.minnumf ; vector<32xf16> ; air.fmin.v4f16:8 | inttoptr:4 sext:1 shl:1 add:7 or:16 fcmp:16 select:16
+scalar.maximumf ; bf16 ; air.fmax.f32:1 | inttoptr:4 sext:1 shl:3 zext:2 and:3 fcmp:3 select:4 or:2 icmp:1 lshr:2 add:2 trunc:1
+scalar.maximumf ; f16 ; air.fmax.f16:1 | inttoptr:4 sext:1 shl:1 and:1 fcmp:3 select:3 or:1
+vector.maximumf ; vector<8xbf16> ;  | inttoptr:4 sext:1 shl:3 and:5 icmp:3 ashr:2 xor:2 select:5 or:1 zext:2 fcmp:1 insertelement:1 shufflevector:1
+vector.maximumf ; vector<16xf16> ; air.fmax.v16f16:1 | inttoptr:4 sext:1 shl:1 and:1 fcmp:3 select:3 or:1 insertelement:1 shufflevector:1
+vector.maximumf ; vector<32xf16> ; air.fmax.f16:32 | inttoptr:4 sext:1 shl:1 add:31 extractelement:64 and:32 fcmp:96 select:96 or:32
+scalar.divf ; bf16 ;  | inttoptr:4 sext:1 shl:3 zext:2 fdiv:1 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+scalar.divf ; f16 ;  | inttoptr:4 sext:1 shl:1 fdiv:1
+vector.divf ; vector<8xbf16> ;  | inttoptr:4 sext:1 shl:3 zext:2 fdiv:1 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+vector.divf ; vector<16xf16> ;  | inttoptr:4 sext:1 shl:1 fdiv:1
+vector.divf ; vector<32xf16> ;  | inttoptr:4 sext:1 shl:1 add:7 fdiv:8
+scalar.fmaf ; bf16 ; air.fma.f32:1 | inttoptr:5 sext:1 shl:4 zext:3 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+scalar.fmaf ; f16 ; air.fma.f16:1 | inttoptr:5 sext:1 shl:1
+vector.fmaf ; vector<8xbf16> ; air.fma.v8f32:1 | inttoptr:5 sext:1 shl:4 zext:3 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+scalar.fptrunc ; f32 to bf16 ;  | inttoptr:3 sext:1 shl:2 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+scalar.extf ; bf16 to f32 ;  | inttoptr:3 sext:1 shl:3 zext:1
+scalar.fptrunc ; f32 to f16 ;  | inttoptr:3 sext:1 shl:2 fptrunc:1
+scalar.extf ; f16 to f32 ;  | inttoptr:3 sext:1 shl:2 fpext:1
+vector.fptrunc ; vector<8xf32> to vector<8xbf16> ;  | inttoptr:3 sext:1 shl:2 and:2 icmp:1 lshr:2 add:2 or:1 select:1 trunc:1
+vector.extf ; vector<8xbf16> to vector<8xf32> ;  | inttoptr:3 sext:1 shl:3 zext:1
+vector.fptrunc ; vector<8xf32> to vector<8xf16> ;  | inttoptr:3 sext:1 shl:2 fptrunc:1
+vector.extf ; vector<8xf16> to vector<8xf32> ;  | inttoptr:3 sext:1 shl:2 fpext:1
+vector.sitofp ; vector<8xi8> to vector<8xf16> ;  | inttoptr:3 sext:1 shl:2 sitofp:1
+vector.sitofp ; vector<8xi8> to vector<8xbf16> ;  | inttoptr:3 sext:1 shl:2 sitofp:1 lshr:1 trunc:1
+vector.sitofp ; vector<16xi8> to vector<16xf32> ;  | inttoptr:3 sext:1 shl:2 sitofp:1
+scalar.addi ; i8 ;  | inttoptr:4 sext:1 add:1
+scalar.addi ; i16 ;  | inttoptr:4 sext:1 shl:1 add:1
+scalar.addi ; i64 ;  | inttoptr:4 sext:1 shl:1 add:1
+scalar.muli ; i8 ;  | inttoptr:4 sext:1 mul:1
+scalar.muli ; i16 ;  | inttoptr:4 sext:1 shl:1 mul:1
+scalar.muli ; i64 ;  | inttoptr:4 sext:1 shl:1 mul:1
+scalar.minsi ; i8 ; air.min.s.i8:1 | inttoptr:4 sext:1
+scalar.minsi ; i16 ; air.min.s.i16:1 | inttoptr:4 sext:1 shl:1
+scalar.minsi ; i64 ; air.min.s.i64:1 | inttoptr:4 sext:1 shl:1
+scalar.divsi ; i8 ;  | inttoptr:4 sext:1 sdiv:1
+scalar.divsi ; i16 ;  | inttoptr:4 sext:1 shl:1 sdiv:1
+scalar.divsi ; i64 ;  | inttoptr:4 sext:1 shl:1 sdiv:1
+scalar.shli ; i8 ;  | inttoptr:4 sext:1 shl:1
+scalar.shli ; i16 ;  | inttoptr:4 sext:1 shl:2
+scalar.shli ; i64 ;  | inttoptr:4 sext:1 shl:2

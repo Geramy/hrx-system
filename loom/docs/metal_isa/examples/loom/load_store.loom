@@ -1,0 +1,17 @@
+//@ air: (load|store) <
+kernel.def @load_store() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%value_buffer: buffer, %scaled_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %first = index.constant 0 : index
+  %value_view = buffer.view %value_buffer[%origin] : buffer -> view<32x4xf32>
+  %value = vector.load %value_view[%lane, %first] : view<32x4xf32> -> vector<4xf32>
+  %scaled = vector.addf %value, %value : vector<4xf32>
+  %scaled_view = buffer.view %scaled_out[%origin] : buffer -> view<32x4xf32>
+  vector.store %scaled, %scaled_view[%lane, %first] : vector<4xf32>, view<32x4xf32>
+  kernel.return
+}

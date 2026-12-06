@@ -1,0 +1,25 @@
+//@ air: air.(floor|ceil|trunc|rint)
+kernel.def @float_round() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %fl_out: buffer, %ce_out: buffer, %tr_out: buffer, %re_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xf32>
+  %a = view.load %a_view[%lane] : view<32xf32> -> f32
+  %fl = scalar.floorf %a : f32
+  %ce = scalar.ceilf %a : f32
+  %tr = scalar.truncf %a : f32
+  %re = scalar.roundevenf %a : f32
+  %fl_view = buffer.view %fl_out[%origin] : buffer -> view<32xf32>
+  view.store %fl, %fl_view[%lane] : f32, view<32xf32>
+  %ce_view = buffer.view %ce_out[%origin] : buffer -> view<32xf32>
+  view.store %ce, %ce_view[%lane] : f32, view<32xf32>
+  %tr_view = buffer.view %tr_out[%origin] : buffer -> view<32xf32>
+  view.store %tr, %tr_view[%lane] : f32, view<32xf32>
+  %re_view = buffer.view %re_out[%origin] : buffer -> view<32xf32>
+  view.store %re, %re_view[%lane] : f32, view<32xf32>
+  kernel.return
+}

@@ -125,6 +125,7 @@ nav:
   - Targets:
       - Target support: targets/index.md
       - Resident pipelines on XDNA: targets/xdna-pipelines.md
+      - Metal instructions: targets/metal-isa.md
   - Reference:
       - Reference map: reference/index.md
       - Dialects: reference/dialects/index.md

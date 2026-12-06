@@ -1,0 +1,16 @@
+//@ air: air.atomic
+kernel.def @atomic_exchange() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%value_buffer: buffer, %cell_buffer: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %value_view = buffer.view %value_buffer[%origin] : buffer -> view<32xi32>
+  %value = view.load %value_view[%lane] : view<32xi32> -> i32
+  %cells = buffer.view %cell_buffer[%origin] : buffer -> view<32xi32>
+  %old = view.atomic.rmw<xchgi> %value, %cells[0] {ordering = relaxed, scope = device} : i32, view<32xi32> -> i32
+  view.store %old, %cells[%lane] : i32, view<32xi32>
+  kernel.return
+}

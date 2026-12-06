@@ -1,0 +1,16 @@
+//@ air: = (and|lshr) i32
+kernel.def @int_bitfield() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %r_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xi32>
+  %a = view.load %a_view[%lane] : view<32xi32> -> i32
+  %r = scalar.bitfield.extractu %a {offset = 4, width = 4} : i32 -> i32
+  %r_view = buffer.view %r_out[%origin] : buffer -> view<32xi32>
+  view.store %r, %r_view[%lane] : i32, view<32xi32>
+  kernel.return
+}

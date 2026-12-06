@@ -1,0 +1,22 @@
+//@ air: air.simd_
+kernel.def @subgroup_vote() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %w_out: buffer, %mask_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xf32>
+  %a = view.load %a_view[%lane] : view<32xf32> -> f32
+  %zero = scalar.constant 0.0 : f32
+  %p = scalar.cmpf ogt, %a, %zero : f32
+  %any = kernel.subgroup.vote.any %p : i1
+  %mask = kernel.subgroup.vote.ballot %p : i1 -> i64
+  %w = scalar.extui %any : i1 to i32
+  %w_view = buffer.view %w_out[%origin] : buffer -> view<32xi32>
+  view.store %w, %w_view[%lane] : i32, view<32xi32>
+  %mask_view = buffer.view %mask_out[%origin] : buffer -> view<32xi64>
+  view.store %mask, %mask_view[%lane] : i64, view<32xi64>
+  kernel.return
+}

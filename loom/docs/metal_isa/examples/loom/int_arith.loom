@@ -1,0 +1,20 @@
+//@ air: = (add|sub|mul) 
+kernel.def @int_arith() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %b_buffer: buffer, %r_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32xi32>
+  %a = view.load %a_view[%lane] : view<32xi32> -> i32
+  %b_view = buffer.view %b_buffer[%origin] : buffer -> view<32xi32>
+  %b = view.load %b_view[%lane] : view<32xi32> -> i32
+  %sum = scalar.addi %a, %b : i32
+  %difference = scalar.subi %a, %b : i32
+  %r = scalar.muli %sum, %difference : i32
+  %r_view = buffer.view %r_out[%origin] : buffer -> view<32xi32>
+  view.store %r, %r_view[%lane] : i32, view<32xi32>
+  kernel.return
+}

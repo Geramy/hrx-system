@@ -102,6 +102,13 @@ Use an exact deployment profile after the `amd.xdna.aie2p:` family prefix:
 
 These profiles describe XDNA 2 devices. First-generation XDNA is not covered.
 
+## Apple GPUs
+
+Loom emits Metal libraries for Apple GPUs with Metal 4 on macOS. Select
+`--device=metal`, or compile with `--target=metal:apple10` for the M5 family or
+`--target=metal:apple9` for M3 and M4. [Metal instructions](metal-isa.md)
+shows which instructions kernels can reach.
+
 ## x86 CPUs
 
 The x86 backend emits native code for AMD and Intel CPUs. The task runtime

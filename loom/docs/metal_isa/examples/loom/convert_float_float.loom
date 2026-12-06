@@ -1,0 +1,20 @@
+//@ air: fptrunc|lshr
+kernel.def @convert_float_float() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a_buffer: buffer, %h_out: buffer, %b_out: buffer) {
+  %origin = index.constant 0 : offset
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %first = index.constant 0 : index
+  %a_view = buffer.view %a_buffer[%origin] : buffer -> view<32x8xf32>
+  %a = vector.load %a_view[%lane, %first] : view<32x8xf32> -> vector<8xf32>
+  %h = vector.fptrunc %a : vector<8xf32> to vector<8xf16>
+  %b = vector.fptrunc %a : vector<8xf32> to vector<8xbf16>
+  %h_view = buffer.view %h_out[%origin] : buffer -> view<32x8xf16>
+  vector.store %h, %h_view[%lane, %first] : vector<8xf16>, view<32x8xf16>
+  %b_view = buffer.view %b_out[%origin] : buffer -> view<32x8xbf16>
+  vector.store %b, %b_view[%lane, %first] : vector<8xbf16>, view<32x8xbf16>
+  kernel.return
+}
