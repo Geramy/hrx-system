@@ -398,10 +398,10 @@ template.def<@guide.tile_mma> requires [#target.matrix.mma<m = 16, n = 32, k = 1
 multiply-accumulate natively, as one instruction or a fixed sequence of native
 steps rather than a reference expansion, with these `lhs` (M x K), `rhs`
 (K x N), and `accumulator` (M x N, also the result) element types, in the
-registers of one subgroup. Element types are `f16`, `bf16`, `f32`, `f64`, `i8`
-and `i32`. Each target family answers from the legality data its own lowering
-uses, so the requirement holds exactly when a plain `vector.mma` of that tile
-lowers to a native primitive:
+registers of one subgroup. Element types are `f16`, `bf16`, `f32`, `f64`, `i8`,
+`i32` and `tf32`. Each target family answers from the legality data its own
+lowering uses, so the requirement holds exactly when a plain `vector.mma` of that
+tile lowers to a native primitive:
 
 - AMDGPU projects the tile through the same matrix contract selection as
   lowering, for the processor's matrix features and subgroup size. A generic
@@ -412,6 +412,18 @@ lowers to a native primitive:
   `simdgroup_matrix` tiles, and runs a wave32 16x16x16 tile with f16 or bf16
   operands and an f32 accumulator as eight of those steps.
 - Families without a matrix capability answer false.
+
+`tf32` operands are binary32 elements that the target reduces to 10 mantissa
+bits, and `f32` never selects that arithmetic. The operand asks for it with a
+fragment schema over the i32 encodings of its elements:
+
+```loom
+%schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=16, payload_registers=16> : encoding<schema>
+%lhs = vector.fragment<lhs> %lhs_bits shape [%c16, %c32] using {schema = %schema : encoding<schema>} : vector<16xi32>
+```
+
+Each target rounds in its own way, so `tf32` results are not bit-equal between
+targets; Apple GPU family 10 truncates toward zero.
 
 The requirement does not imply a subgroup size. CDNA3 runs a 16x16x16 f16 tile
 on wave64 MFMA, so a provider whose body depends on the wave32 WMMA fragment

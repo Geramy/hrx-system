@@ -47,8 +47,8 @@ bool loom_metal_tensor_ops_matmul_shape_is_supported(int64_t m, int64_t n,
                                                      int64_t k);
 
 // Returns whether tensor-operation matmul2d has a cooperative helper for these
-// operand types. An f32 input is a reduced-precision helper: see
-// kLoomMetalTensorOpsTypes.
+// operand types. f32 inputs are never supported, only TF32, which the hardware
+// truncates to 11 significand bits: see kLoomMetalTensorOpsTypes.
 bool loom_metal_tensor_ops_matmul_types_are_supported(
     loom_contract_numeric_type_t lhs, loom_contract_numeric_type_t rhs,
     loom_contract_numeric_type_t accumulator,

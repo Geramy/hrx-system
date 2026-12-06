@@ -351,6 +351,9 @@ bool loom_contract_numeric_type_from_target_matrix_element_type(
     case LOOM_TARGET_MATRIX_ELEMENT_TYPE_I32:
       scalar_type = LOOM_SCALAR_TYPE_I32;
       break;
+    case LOOM_TARGET_MATRIX_ELEMENT_TYPE_TF32:
+      *out_numeric_type = LOOM_CONTRACT_NUMERIC_TF32;
+      return true;
     default:
       return false;
   }

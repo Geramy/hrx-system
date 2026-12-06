@@ -3274,22 +3274,41 @@ static iree_status_t loom_metal_air_tensor_ops_block(
       state->air, block, value, value, mask, IREE_ARRAYSIZE(mask), out_value);
 }
 
-// Bitcasts the i16-carried bf16 vector |value| to the bfloat vector the
-// intrinsics take, at the point of use (bf16 values travel as i16; see
-// loom_metal_air_scalar_type).
-static iree_status_t loom_metal_air_tensor_ops_as_bfloat(
+// Bitcasts the integer-carried vector |value| to the float vector of
+// |element_kind| the intrinsics take, at the point of use: bf16 travels as i16
+// (see loom_metal_air_scalar_type) and TF32 as i32.
+static iree_status_t loom_metal_air_tensor_ops_as_float(
     loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
-    loom_metal_air_value_t value, loom_metal_air_value_t* out_value) {
-  loom_metal_air_type_t bfloat_type = LOOM_METAL_AIR_NONE;
-  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
-      state->air, LOOM_METAL_AIR_TYPE_BFLOAT, &bfloat_type));
+    loom_metal_air_type_kind_t element_kind, loom_metal_air_value_t value,
+    loom_metal_air_value_t* out_value) {
+  loom_metal_air_type_t element_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_get(state->air, element_kind, &element_type));
   loom_metal_air_type_t vector_type = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_type_like(
-      state, loom_metal_air_value_type(state->air, value), bfloat_type,
+      state, loom_metal_air_value_type(state->air, value), element_type,
       &vector_type));
   return loom_metal_air_build_cast(state->air, block,
                                    LOOM_METAL_AIR_CAST_BITCAST, value,
                                    vector_type, out_value);
+}
+
+// Returns input block |value| in the intrinsics' input type.
+static iree_status_t loom_metal_air_tensor_ops_input(
+    loom_metal_air_kernel_state_t* state, loom_metal_air_block_t block,
+    loom_scalar_type_t element_type, loom_metal_air_value_t value,
+    loom_metal_air_value_t* out_value) {
+  switch (element_type) {
+    case LOOM_SCALAR_TYPE_BF16:
+      return loom_metal_air_tensor_ops_as_float(
+          state, block, LOOM_METAL_AIR_TYPE_BFLOAT, value, out_value);
+    case LOOM_SCALAR_TYPE_I32:
+      return loom_metal_air_tensor_ops_as_float(
+          state, block, LOOM_METAL_AIR_TYPE_FLOAT, value, out_value);
+    default:
+      *out_value = value;
+      return iree_ok_status();
+  }
 }
 
 // Returns accumulator block |value| in the intrinsics' accumulator type:
@@ -3304,8 +3323,8 @@ static iree_status_t loom_metal_air_tensor_ops_widen(
     return iree_ok_status();
   }
   if (element_type == LOOM_SCALAR_TYPE_BF16) {
-    IREE_RETURN_IF_ERROR(
-        loom_metal_air_tensor_ops_as_bfloat(state, block, value, &value));
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_as_float(
+        state, block, LOOM_METAL_AIR_TYPE_BFLOAT, value, &value));
   }
   loom_metal_air_type_t float_element = LOOM_METAL_AIR_NONE;
   IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
@@ -3394,15 +3413,17 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   const loom_scalar_type_t rhs_type = operands[1].element_type;
   const loom_scalar_type_t accumulator_type = operands[2].element_type;
   const bool is_integer = lhs_type == LOOM_SCALAR_TYPE_I8;
+  // The hardware truncates f32 inputs to 11 significand bits, so only the TF32
+  // encodings a source asks for (i32 inputs) may reach it.
   if (is_integer != (rhs_type == LOOM_SCALAR_TYPE_I8) ||
-      lhs_type == LOOM_SCALAR_TYPE_I32 || rhs_type == LOOM_SCALAR_TYPE_I32 ||
+      lhs_type == LOOM_SCALAR_TYPE_F32 || rhs_type == LOOM_SCALAR_TYPE_F32 ||
       is_integer != (accumulator_type == LOOM_SCALAR_TYPE_I32) ||
       accumulator_type == LOOM_SCALAR_TYPE_I8 ||
       (!is_integer && accumulator_type != LOOM_SCALAR_TYPE_F32 &&
        (accumulator_type != lhs_type || accumulator_type != rhs_type))) {
     return loom_metal_air_reject(state, packet->op,
                                  "i8 inputs with an i32 accumulator, or f16, "
-                                 "bf16 or f32 inputs with an f32 or "
+                                 "bf16 or TF32 inputs with an f32 or "
                                  "input-typed accumulator");
   }
   uint32_t mnk[3] = {0};
@@ -3425,18 +3446,14 @@ static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
   for (uint32_t i = 0; i < mb_count * kb_count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
         state, block, packet->operands[0], i, &lhs[i]));
-    if (lhs_type == LOOM_SCALAR_TYPE_BF16) {
-      IREE_RETURN_IF_ERROR(
-          loom_metal_air_tensor_ops_as_bfloat(state, block, lhs[i], &lhs[i]));
-    }
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_input(
+        state, block, lhs_type, lhs[i], &lhs[i]));
   }
   for (uint32_t i = 0; i < kb_count * nb_count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(
         state, block, packet->operands[1], i, &rhs[i]));
-    if (rhs_type == LOOM_SCALAR_TYPE_BF16) {
-      IREE_RETURN_IF_ERROR(
-          loom_metal_air_tensor_ops_as_bfloat(state, block, rhs[i], &rhs[i]));
-    }
+    IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_input(
+        state, block, rhs_type, rhs[i], &rhs[i]));
   }
   for (uint32_t i = 0; i < mb_count * nb_count; ++i) {
     IREE_RETURN_IF_ERROR(loom_metal_air_tensor_ops_block(

@@ -84,6 +84,56 @@ static bool loom_metal_tensor_ops_payloads_match(
          request->result.payload_element_count == accumulator_elements;
 }
 
+// Returns the element type of the payload carrying |numeric_type| operands.
+// TF32 travels as i32 encodings: a float-typed payload under a TF32 schema is a
+// request for the payload's own type.
+static loom_scalar_type_t loom_metal_tensor_ops_payload_type(
+    loom_contract_numeric_type_t numeric_type) {
+  switch (numeric_type) {
+    case LOOM_CONTRACT_NUMERIC_F16:
+      return LOOM_SCALAR_TYPE_F16;
+    case LOOM_CONTRACT_NUMERIC_BF16:
+      return LOOM_SCALAR_TYPE_BF16;
+    case LOOM_CONTRACT_NUMERIC_F32:
+      return LOOM_SCALAR_TYPE_F32;
+    case LOOM_CONTRACT_NUMERIC_I8:
+      return LOOM_SCALAR_TYPE_I8;
+    case LOOM_CONTRACT_NUMERIC_I32:
+    case LOOM_CONTRACT_NUMERIC_TF32:
+      return LOOM_SCALAR_TYPE_I32;
+    default:
+      return LOOM_SCALAR_TYPE_NONE;
+  }
+}
+
+static bool loom_metal_tensor_ops_value_carries_operand(
+    const loom_module_t* module, loom_value_id_t value_id,
+    const loom_contract_operand_t* operand) {
+  const loom_type_t type = loom_module_value_type(module, value_id);
+  uint64_t count = 0;
+  return loom_type_is_vector(type) &&
+         loom_type_element_type(type) ==
+             loom_metal_tensor_ops_payload_type(operand->numeric_type) &&
+         loom_type_static_element_count(type, &count) &&
+         count == operand->payload_element_count;
+}
+
+// Operand schemas state a numeric type and payload size of their own, so the
+// vectors must be the payloads the emitter reads those from.
+static bool loom_metal_tensor_ops_values_carry_operands(
+    const loom_module_t* module, const loom_op_t* op,
+    const loom_contract_request_t* request) {
+  return loom_vector_mma_isa(op) &&
+         loom_metal_tensor_ops_value_carries_operand(
+             module, loom_vector_mma_lhs(op), &request->lhs) &&
+         loom_metal_tensor_ops_value_carries_operand(
+             module, loom_vector_mma_rhs(op), &request->rhs) &&
+         loom_metal_tensor_ops_value_carries_operand(
+             module, loom_vector_mma_init(op), &request->accumulator) &&
+         loom_metal_tensor_ops_value_carries_operand(
+             module, loom_vector_mma_result(op), &request->result);
+}
+
 // Returns whether the target row has simdgroup_matrix on the shader cores. A
 // query without target facts keeps the baseline of every Metal family.
 static bool loom_metal_simdgroup_matrix_is_available(
@@ -96,7 +146,7 @@ static bool loom_metal_simdgroup_matrix_is_available(
 
 static bool loom_metal_tensor_ops_matmul_is_legal(
     const loom_target_contract_query_environment_t* environment,
-    const loom_contract_request_t* request) {
+    const loom_op_t* source_op, const loom_contract_request_t* request) {
   return environment->target_facts != NULL &&
          iree_all_bits_set(loom_metal_target_matrix_features(
                                environment->target_facts->selector),
@@ -108,7 +158,9 @@ static bool loom_metal_tensor_ops_matmul_is_legal(
          request->shape.block_count == 1 &&
          loom_metal_tensor_ops_matmul_shape_is_supported(
              request->shape.m, request->shape.n, request->shape.k) &&
-         loom_metal_tensor_ops_payloads_match(request);
+         loom_metal_tensor_ops_payloads_match(request) &&
+         loom_metal_tensor_ops_values_carry_operands(environment->module,
+                                                     source_op, request);
 }
 
 #define LOOM_METAL_TERM(source, destination, divisor, modulus, multiplier)    \
@@ -305,7 +357,8 @@ iree_status_t loom_metal_descriptor_matrix_query(
   }
   // The neural accelerators take every request they can express; the shader
   // cores' simdgroup_matrix takes the rest.
-  if (loom_metal_tensor_ops_matmul_is_legal(environment, contract_request)) {
+  if (loom_metal_tensor_ops_matmul_is_legal(environment, source_op,
+                                            contract_request)) {
     const loom_low_descriptor_t* descriptor =
         loom_low_descriptor_set_descriptor_at(
             environment->descriptor_set,

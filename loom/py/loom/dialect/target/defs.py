@@ -70,6 +70,11 @@ MatrixElementType = EnumDef(
         EnumCase("f64", 4, doc="IEEE binary64 elements."),
         EnumCase("i8", 5, doc="Signed 8-bit integer elements."),
         EnumCase("i32", 6, doc="Signed 32-bit integer elements."),
+        EnumCase(
+            "tf32",
+            7,
+            doc="Binary32 elements the target reduces to 10 mantissa bits.",
+        ),
     ],
     doc="Element type of one native matrix multiply-accumulate operand.",
     c_type="loom_target_matrix_element_type_t",

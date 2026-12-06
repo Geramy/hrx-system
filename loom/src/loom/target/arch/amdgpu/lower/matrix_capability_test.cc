@@ -75,6 +75,9 @@ bool ElementTypeFromAmdgpu(loom_amdgpu_matrix_numeric_type_t numeric_type,
     case LOOM_AMDGPU_MATRIX_NUMERIC_I32:
       *out_type = LOOM_TARGET_MATRIX_ELEMENT_TYPE_I32;
       return true;
+    case LOOM_AMDGPU_MATRIX_NUMERIC_XF32:
+      *out_type = LOOM_TARGET_MATRIX_ELEMENT_TYPE_TF32;
+      return true;
     default:
       return false;
   }

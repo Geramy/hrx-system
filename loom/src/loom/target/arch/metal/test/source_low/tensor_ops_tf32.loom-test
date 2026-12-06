@@ -1,0 +1,272 @@
+// RUN: emit source-low output=low
+
+// The neural accelerators truncate f32 inputs to 11 significand bits, so a plain
+// f32 operand must never select them: this product has no native lowering.
+metal.target<apple10> @target
+
+func.def target(@target) @f32_16x32x16(%lhs_data: vector<8xf32>, %rhs_data: vector<16xf32>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<8xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xf32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xf32>, vector<16xf32>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// The neural accelerators truncate f32 inputs to 11 significand bits, so a plain
+// f32 operand must never select them: this product has no native lowering.
+metal.target<apple10> @target
+
+func.def target(@target) @f32_32x16x16(%lhs_data: vector<16xf32>, %rhs_data: vector<8xf32>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c32, %c16] : vector<16xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c16] : vector<8xf32>
+  %init = vector.fragment<init> %init_data shape [%c32, %c16] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf32>, vector<8xf32>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// The neural accelerators truncate f32 inputs to 11 significand bits, so a plain
+// f32 operand must never select them: this product has no native lowering.
+metal.target<apple10> @target
+
+func.def target(@target) @f32_16x16x32(%lhs_data: vector<16xf32>, %rhs_data: vector<16xf32>, %init_data: vector<8xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c32] : vector<16xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c32, %c16] : vector<16xf32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c16] : vector<8xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<16xf32>, vector<16xf32>, vector<8xf32>
+  %e = vector.extract %d[0] : vector<8xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// One f32 operand is enough to reject the tensor operation.
+metal.target<apple10> @target
+
+func.def target(@target) @f32_lhs_bf16_rhs(%lhs_data: vector<8xf32>, %rhs_data: vector<16xbf16>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<8xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xf32>, vector<16xbf16>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// One f32 operand is enough to reject the tensor operation.
+metal.target<apple10> @target
+
+func.def target(@target) @bf16_lhs_f32_rhs(%lhs_data: vector<8xbf16>, %rhs_data: vector<16xf32>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<8xbf16>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xf32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xbf16>, vector<16xf32>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// Plain f32 keeps the full-precision simdgroup_matrix product.
+metal.target<apple10> @target
+
+func.def target(@target) @f32_8x8x8(%lhs_data: vector<2xf32>, %rhs_data: vector<2xf32>, %init_data: vector<2xf32>) -> (f32) {
+  %c8 = index.constant 8 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c8, %c8] : vector<2xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c8, %c8] : vector<2xf32>
+  %init = vector.fragment<init> %init_data shape [%c8, %c8] : vector<2xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<2xf32>, vector<2xf32>, vector<2xf32>
+  %e = vector.extract %d[0] : vector<2xf32> -> f32
+  func.return %e : f32
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @f32_8x8x8(%lhs: reg<metal.value : vector<2xf32>>, %rhs: reg<metal.value : vector<2xf32>>, %init: reg<metal.value : vector<2xf32>>) -> (reg<metal.value : f32>) asm {
+  %d = simdgroup_matrix_mma %lhs, %rhs, %init : reg<metal.value : vector<2xf32>>
+  %e = extractelement %d, 0 : reg<metal.value : f32>
+  return %e
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// An operand schema asks for the reduced-precision product.
+metal.target<apple10> @target
+
+func.def target(@target) @tf32_16x32x16(%lhs_data: vector<8xi32>, %rhs_data: vector<16xi32>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=8, payload_registers=8> : encoding<schema>
+  %rhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=16, payload_registers=16> : encoding<schema>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] using {schema = %lhs_schema : encoding<schema>} : vector<8xi32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] using {schema = %rhs_schema : encoding<schema>} : vector<16xi32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<8xi32>, vector<16xi32>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @tf32_16x32x16(%lhs: reg<metal.value : vector<8xi32>>, %rhs: reg<metal.value : vector<16xi32>>, %init: reg<metal.value : vector<16xf32>>) -> (reg<metal.value : f32>) asm {
+  %d = tensor_ops_matmul2d %lhs, %rhs, %init : reg<metal.value : vector<16xf32>>
+  %e = extractelement %d, 0 : reg<metal.value : f32>
+  return %e
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// Each operand asks for itself.
+metal.target<apple10> @target
+
+func.def target(@target) @tf32_lhs_bf16_rhs(%lhs_data: vector<8xi32>, %rhs_data: vector<16xbf16>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=8, payload_registers=8> : encoding<schema>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] using {schema = %lhs_schema : encoding<schema>} : vector<8xi32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<8xi32>, vector<16xbf16>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ----
+low.func.def target<metal.air.core>(@target) abi(hal_kernel) @tf32_lhs_bf16_rhs(%lhs: reg<metal.value : vector<8xi32>>, %rhs: reg<metal.value : vector<16xbf16>>, %init: reg<metal.value : vector<16xf32>>) -> (reg<metal.value : f32>) asm {
+  %d = tensor_ops_matmul2d %lhs, %rhs, %init : reg<metal.value : vector<16xf32>>
+  %e = extractelement %d, 0 : reg<metal.value : f32>
+  return %e
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// A float payload states its own type, which the schema does not override.
+metal.target<apple10> @target
+
+func.def target(@target) @f32_payload_tf32_schema(%lhs_data: vector<8xf32>, %rhs_data: vector<16xbf16>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=8, payload_registers=8> : encoding<schema>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] using {schema = %lhs_schema : encoding<schema>} : vector<8xf32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xf32>, vector<16xbf16>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// The i32 payload is TF32 only under the schema.
+metal.target<apple10> @target
+
+func.def target(@target) @i32_payload_no_schema(%lhs_data: vector<8xi32>, %rhs_data: vector<16xbf16>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] : vector<8xi32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xi32>, vector<16xbf16>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// The schema does not turn another payload into TF32 encodings.
+metal.target<apple10> @target
+
+func.def target(@target) @i8_payload_tf32_schema(%lhs_data: vector<8xi8>, %rhs_data: vector<16xbf16>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=8, payload_registers=8> : encoding<schema>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] using {schema = %lhs_schema : encoding<schema>} : vector<8xi8>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] : vector<16xbf16>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xi8>, vector<16xbf16>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// simdgroup_matrix has no reduced-precision product.
+metal.target<apple10> @target
+
+func.def target(@target) @tf32_8x8x8(%lhs_data: vector<2xi32>, %rhs_data: vector<2xi32>, %init_data: vector<2xf32>) -> (f32) {
+  %c8 = index.constant 8 : index
+  %lhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=2, payload_registers=2> : encoding<schema>
+  %rhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=2, payload_registers=2> : encoding<schema>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c8, %c8] using {schema = %lhs_schema : encoding<schema>} : vector<2xi32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c8, %c8] using {schema = %rhs_schema : encoding<schema>} : vector<2xi32>
+  %init = vector.fragment<init> %init_data shape [%c8, %c8] : vector<2xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<2xi32>, vector<2xi32>, vector<2xf32>
+  %e = vector.extract %d[0] : vector<2xf32> -> f32
+  func.return %e : f32
+}
+
+// ====
+
+// RUN: emit source-low output=low
+
+// Family 9 has no neural accelerators.
+metal.target<apple9> @target
+
+func.def target(@target) @tf32_apple9(%lhs_data: vector<8xi32>, %rhs_data: vector<16xi32>, %init_data: vector<16xf32>) -> (f32) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=8, payload_registers=8> : encoding<schema>
+  %rhs_schema = encoding.define #encoding.operand<element_format=tf32, payload_elements=16, payload_registers=16> : encoding<schema>
+  %lhs = vector.fragment<lhs> %lhs_data shape [%c16, %c16] using {schema = %lhs_schema : encoding<schema>} : vector<8xi32>
+  %rhs = vector.fragment<rhs> %rhs_data shape [%c16, %c32] using {schema = %rhs_schema : encoding<schema>} : vector<16xi32>
+  %init = vector.fragment<init> %init_data shape [%c16, %c32] : vector<16xf32>
+  // ERROR@+1: TARGET/039
+  %d = vector.mma %lhs, %rhs, %init : vector<8xi32>, vector<16xi32>, vector<16xf32>
+  %e = vector.extract %d[0] : vector<16xf32> -> f32
+  func.return %e : f32
+}

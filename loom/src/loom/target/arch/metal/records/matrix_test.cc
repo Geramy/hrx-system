@@ -17,6 +17,8 @@ constexpr loom_target_matrix_element_type_t kBF16 =
     LOOM_TARGET_MATRIX_ELEMENT_TYPE_BF16;
 constexpr loom_target_matrix_element_type_t kF32 =
     LOOM_TARGET_MATRIX_ELEMENT_TYPE_F32;
+constexpr loom_target_matrix_element_type_t kTF32 =
+    LOOM_TARGET_MATRIX_ELEMENT_TYPE_TF32;
 constexpr loom_target_matrix_element_type_t kI8 =
     LOOM_TARGET_MATRIX_ELEMENT_TYPE_I8;
 constexpr loom_target_matrix_element_type_t kI32 =
@@ -57,7 +59,7 @@ TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
                                 {32, 32, 32}};
   const loom_target_matrix_element_type_t types[][2] = {
       {kF16, kF32},   {kBF16, kF32}, {kF16, kF16},
-      {kBF16, kBF16}, {kF32, kF32},  {kI8, kI32}};
+      {kBF16, kBF16}, {kTF32, kF32}, {kI8, kI32}};
   for (const auto& shape : shapes) {
     for (const auto& type : types) {
       EXPECT_EQ(
@@ -69,7 +71,7 @@ TEST(MetalMatrixCapabilityTest, Apple10TensorOpsMatchLowerableShapes) {
 }
 
 TEST(MetalMatrixCapabilityTest, TensorOpsMixFloatInputs) {
-  const loom_target_matrix_element_type_t floats[] = {kF16, kBF16, kF32};
+  const loom_target_matrix_element_type_t floats[] = {kF16, kBF16, kTF32};
   for (auto lhs : floats) {
     for (auto rhs : floats) {
       EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, lhs, rhs, kF32),
@@ -87,12 +89,42 @@ TEST(MetalMatrixCapabilityTest, TensorOpsMixFloatInputs) {
   }
   // 16-bit accumulators take only inputs of their own type, and integer inputs
   // do not mix with floating-point ones.
-  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kF32, kF32, kF16),
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kTF32, kTF32, kF16),
             LOOM_TARGET_CONDITION_REJECT);
-  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kBF16, kF32, kBF16),
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kBF16, kTF32, kBF16),
             LOOM_TARGET_CONDITION_REJECT);
-  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kI8, kF32, kF32),
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kI8, kTF32, kF32),
             LOOM_TARGET_CONDITION_REJECT);
+  EXPECT_EQ(EvaluateMixed(kApple10, 16, 32, 32, kTF32, kTF32, kTF32),
+            LOOM_TARGET_CONDITION_REJECT);
+}
+
+TEST(MetalMatrixCapabilityTest, F32InputsNeverReachTensorOps) {
+  // The neural accelerators truncate f32 inputs to 11 significand bits.
+  const loom_target_matrix_element_type_t types[] = {kF16, kBF16, kF32, kTF32,
+                                                     kI8,  kI32};
+  for (uint32_t m : {8, 16, 32}) {
+    for (uint32_t n : {8, 16, 32}) {
+      for (uint32_t k : {8, 16, 32}) {
+        for (auto other : types) {
+          for (auto accumulator : types) {
+            const bool is_simdgroup_matrix =
+                m == 8 && n == 8 && k == 8 && other == kF32 &&
+                accumulator == kF32;
+            const loom_target_condition_outcome_t expected =
+                is_simdgroup_matrix ? LOOM_TARGET_CONDITION_MATCH
+                                    : LOOM_TARGET_CONDITION_REJECT;
+            EXPECT_EQ(
+                EvaluateMixed(kApple10, m, n, k, kF32, other, accumulator),
+                expected);
+            EXPECT_EQ(
+                EvaluateMixed(kApple10, m, n, k, other, kF32, accumulator),
+                expected);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(MetalMatrixCapabilityTest, WideTensorOpsNeedNeuralAccelerators) {
@@ -139,7 +171,10 @@ TEST(MetalMatrixCapabilityTest, RejectsShapesWithoutNativeMultiplyAccumulate) {
   // Family 9 has no neural accelerators.
   EXPECT_EQ(Evaluate(kApple9, 16, 32, 16, kF16, kF32),
             LOOM_TARGET_CONDITION_REJECT);
-  EXPECT_EQ(Evaluate(kApple9, 16, 32, 16, kF32, kF32),
+  EXPECT_EQ(Evaluate(kApple9, 16, 32, 16, kTF32, kF32),
+            LOOM_TARGET_CONDITION_REJECT);
+  // simdgroup_matrix has no reduced-precision product.
+  EXPECT_EQ(Evaluate(kApple10, 8, 8, 8, kTF32, kF32),
             LOOM_TARGET_CONDITION_REJECT);
   // i8 inputs accumulate only in i32, and only on the neural accelerators.
   EXPECT_EQ(Evaluate(kApple10, 32, 32, 32, kI8, kF32),

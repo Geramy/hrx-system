@@ -77,7 +77,10 @@ typedef enum loom_target_matrix_element_type_e {
   LOOM_TARGET_MATRIX_ELEMENT_TYPE_F64 = 4,
   LOOM_TARGET_MATRIX_ELEMENT_TYPE_I8 = 5,
   LOOM_TARGET_MATRIX_ELEMENT_TYPE_I32 = 6,
-  LOOM_TARGET_MATRIX_ELEMENT_TYPE_COUNT_ = 7,
+  // Binary32 elements the target reduces to 10 mantissa bits. The rounding is
+  // the target's own, so results differ between targets.
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_TF32 = 7,
+  LOOM_TARGET_MATRIX_ELEMENT_TYPE_COUNT_ = 8,
 } loom_target_matrix_element_type_e;
 
 // Returns the assembly spelling for |format| used in diagnostics.

@@ -142,8 +142,8 @@ kernel.def target(@target) export("mma_bf16_bf16") @mma_bf16_bf16() {
   kernel.return
 }
 
-// f32 x f32 -> f32, 32x32x32: the operands need no conversion.
-kernel.def target(@target) export("mma_f32_f32_f32") @mma_f32_f32_f32() {
+// TF32 x TF32 -> f32, 32x32x32: the operands travel as i32 up to the intrinsic.
+kernel.def target(@target) export("mma_tf32_tf32_f32") @mma_tf32_tf32_f32() {
   %unit = index.constant 1 : index
   %width = index.constant 32 : index
   kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
@@ -153,23 +153,25 @@ kernel.def target(@target) export("mma_f32_f32_f32") @mma_f32_f32_f32() {
   %c32 = index.constant 32 : index
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
-  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xf32>
-  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xf32>
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xi32>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xi32>
   %init_view = buffer.view %init_buffer[%origin] : buffer -> view<32x32xf32>
   %out_view = buffer.view %out_buffer[%origin] : buffer -> view<32x32xf32>
-  %a = vector.load %lhs_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
-  %b = vector.load %rhs_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
+  %a = vector.load %lhs_view[%lane, %c0] : view<32x32xi32> -> vector<32xi32>
+  %b = vector.load %rhs_view[%lane, %c0] : view<32x32xi32> -> vector<32xi32>
   %c = vector.load %init_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
-  %lhs = vector.fragment<lhs> %a shape [%c32, %c32] : vector<32xf32>
-  %rhs = vector.fragment<rhs> %b shape [%c32, %c32] : vector<32xf32>
+  %schema_lhs = encoding.define #encoding.operand<element_format=tf32, payload_elements=32, payload_registers=32> : encoding<schema>
+  %lhs = vector.fragment<lhs> %a shape [%c32, %c32] using {schema = %schema_lhs : encoding<schema>} : vector<32xi32>
+  %schema_rhs = encoding.define #encoding.operand<element_format=tf32, payload_elements=32, payload_registers=32> : encoding<schema>
+  %rhs = vector.fragment<rhs> %b shape [%c32, %c32] using {schema = %schema_rhs : encoding<schema>} : vector<32xi32>
   %init = vector.fragment<init> %c shape [%c32, %c32] : vector<32xf32>
-  %d = vector.mma %lhs, %rhs, %init : vector<32xf32>, vector<32xf32>, vector<32xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<32xi32>, vector<32xi32>, vector<32xf32>
   vector.store %d, %out_view[%lane, %c0] : vector<32xf32>, view<32x32xf32>
   kernel.return
 }
 
-// bf16 x f32 -> f32: only the lhs travels as i16.
-kernel.def target(@target) export("mma_bf16_f32_f32") @mma_bf16_f32_f32() {
+// bf16 x TF32 -> f32.
+kernel.def target(@target) export("mma_bf16_tf32_f32") @mma_bf16_tf32_f32() {
   %unit = index.constant 1 : index
   %width = index.constant 32 : index
   kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
@@ -180,22 +182,23 @@ kernel.def target(@target) export("mma_bf16_f32_f32") @mma_bf16_f32_f32() {
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
   %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xbf16>
-  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xf32>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xi32>
   %init_view = buffer.view %init_buffer[%origin] : buffer -> view<32x32xf32>
   %out_view = buffer.view %out_buffer[%origin] : buffer -> view<32x32xf32>
   %a = vector.load %lhs_view[%lane, %c0] : view<32x32xbf16> -> vector<32xbf16>
-  %b = vector.load %rhs_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
+  %b = vector.load %rhs_view[%lane, %c0] : view<32x32xi32> -> vector<32xi32>
   %c = vector.load %init_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
   %lhs = vector.fragment<lhs> %a shape [%c32, %c32] : vector<32xbf16>
-  %rhs = vector.fragment<rhs> %b shape [%c32, %c32] : vector<32xf32>
+  %schema_rhs = encoding.define #encoding.operand<element_format=tf32, payload_elements=32, payload_registers=32> : encoding<schema>
+  %rhs = vector.fragment<rhs> %b shape [%c32, %c32] using {schema = %schema_rhs : encoding<schema>} : vector<32xi32>
   %init = vector.fragment<init> %c shape [%c32, %c32] : vector<32xf32>
-  %d = vector.mma %lhs, %rhs, %init : vector<32xbf16>, vector<32xf32>, vector<32xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<32xbf16>, vector<32xi32>, vector<32xf32>
   vector.store %d, %out_view[%lane, %c0] : vector<32xf32>, view<32x32xf32>
   kernel.return
 }
 
-// f32 x bf16 -> f32: only the rhs travels as i16.
-kernel.def target(@target) export("mma_f32_bf16_f32") @mma_f32_bf16_f32() {
+// TF32 x bf16 -> f32.
+kernel.def target(@target) export("mma_tf32_bf16_f32") @mma_tf32_bf16_f32() {
   %unit = index.constant 1 : index
   %width = index.constant 32 : index
   kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
@@ -205,23 +208,24 @@ kernel.def target(@target) export("mma_f32_bf16_f32") @mma_f32_bf16_f32() {
   %c32 = index.constant 32 : index
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
-  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xf32>
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xi32>
   %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xbf16>
   %init_view = buffer.view %init_buffer[%origin] : buffer -> view<32x32xf32>
   %out_view = buffer.view %out_buffer[%origin] : buffer -> view<32x32xf32>
-  %a = vector.load %lhs_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
+  %a = vector.load %lhs_view[%lane, %c0] : view<32x32xi32> -> vector<32xi32>
   %b = vector.load %rhs_view[%lane, %c0] : view<32x32xbf16> -> vector<32xbf16>
   %c = vector.load %init_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
-  %lhs = vector.fragment<lhs> %a shape [%c32, %c32] : vector<32xf32>
+  %schema_lhs = encoding.define #encoding.operand<element_format=tf32, payload_elements=32, payload_registers=32> : encoding<schema>
+  %lhs = vector.fragment<lhs> %a shape [%c32, %c32] using {schema = %schema_lhs : encoding<schema>} : vector<32xi32>
   %rhs = vector.fragment<rhs> %b shape [%c32, %c32] : vector<32xbf16>
   %init = vector.fragment<init> %c shape [%c32, %c32] : vector<32xf32>
-  %d = vector.mma %lhs, %rhs, %init : vector<32xf32>, vector<32xbf16>, vector<32xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<32xi32>, vector<32xbf16>, vector<32xf32>
   vector.store %d, %out_view[%lane, %c0] : vector<32xf32>, view<32x32xf32>
   kernel.return
 }
 
-// f16 x f32 -> f32.
-kernel.def target(@target) export("mma_f16_f32_f32") @mma_f16_f32_f32() {
+// f16 x TF32 -> f32.
+kernel.def target(@target) export("mma_f16_tf32_f32") @mma_f16_tf32_f32() {
   %unit = index.constant 1 : index
   %width = index.constant 32 : index
   kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
@@ -232,22 +236,23 @@ kernel.def target(@target) export("mma_f16_f32_f32") @mma_f16_f32_f32() {
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
   %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xf16>
-  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xf32>
+  %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xi32>
   %init_view = buffer.view %init_buffer[%origin] : buffer -> view<32x32xf32>
   %out_view = buffer.view %out_buffer[%origin] : buffer -> view<32x32xf32>
   %a = vector.load %lhs_view[%lane, %c0] : view<32x32xf16> -> vector<32xf16>
-  %b = vector.load %rhs_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
+  %b = vector.load %rhs_view[%lane, %c0] : view<32x32xi32> -> vector<32xi32>
   %c = vector.load %init_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
   %lhs = vector.fragment<lhs> %a shape [%c32, %c32] : vector<32xf16>
-  %rhs = vector.fragment<rhs> %b shape [%c32, %c32] : vector<32xf32>
+  %schema_rhs = encoding.define #encoding.operand<element_format=tf32, payload_elements=32, payload_registers=32> : encoding<schema>
+  %rhs = vector.fragment<rhs> %b shape [%c32, %c32] using {schema = %schema_rhs : encoding<schema>} : vector<32xi32>
   %init = vector.fragment<init> %c shape [%c32, %c32] : vector<32xf32>
-  %d = vector.mma %lhs, %rhs, %init : vector<32xf16>, vector<32xf32>, vector<32xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<32xf16>, vector<32xi32>, vector<32xf32>
   vector.store %d, %out_view[%lane, %c0] : vector<32xf32>, view<32x32xf32>
   kernel.return
 }
 
-// f32 x f16 -> f32.
-kernel.def target(@target) export("mma_f32_f16_f32") @mma_f32_f16_f32() {
+// TF32 x f16 -> f32.
+kernel.def target(@target) export("mma_tf32_f16_f32") @mma_tf32_f16_f32() {
   %unit = index.constant 1 : index
   %width = index.constant 32 : index
   kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
@@ -257,17 +262,18 @@ kernel.def target(@target) export("mma_f32_f16_f32") @mma_f32_f16_f32() {
   %c32 = index.constant 32 : index
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
-  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xf32>
+  %lhs_view = buffer.view %lhs_buffer[%origin] : buffer -> view<32x32xi32>
   %rhs_view = buffer.view %rhs_buffer[%origin] : buffer -> view<32x32xf16>
   %init_view = buffer.view %init_buffer[%origin] : buffer -> view<32x32xf32>
   %out_view = buffer.view %out_buffer[%origin] : buffer -> view<32x32xf32>
-  %a = vector.load %lhs_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
+  %a = vector.load %lhs_view[%lane, %c0] : view<32x32xi32> -> vector<32xi32>
   %b = vector.load %rhs_view[%lane, %c0] : view<32x32xf16> -> vector<32xf16>
   %c = vector.load %init_view[%lane, %c0] : view<32x32xf32> -> vector<32xf32>
-  %lhs = vector.fragment<lhs> %a shape [%c32, %c32] : vector<32xf32>
+  %schema_lhs = encoding.define #encoding.operand<element_format=tf32, payload_elements=32, payload_registers=32> : encoding<schema>
+  %lhs = vector.fragment<lhs> %a shape [%c32, %c32] using {schema = %schema_lhs : encoding<schema>} : vector<32xi32>
   %rhs = vector.fragment<rhs> %b shape [%c32, %c32] : vector<32xf16>
   %init = vector.fragment<init> %c shape [%c32, %c32] : vector<32xf32>
-  %d = vector.mma %lhs, %rhs, %init : vector<32xf32>, vector<32xf16>, vector<32xf32>
+  %d = vector.mma %lhs, %rhs, %init : vector<32xi32>, vector<32xf16>, vector<32xf32>
   vector.store %d, %out_view[%lane, %c0] : vector<32xf32>, view<32x32xf32>
   kernel.return
 }
@@ -356,36 +362,36 @@ iree.metal.bda.v1[mma_bf16_bf16].constant_offset=32
 iree.metal.bda.v1[mma_bf16_bf16].constant_length=0
 iree.metal.bda.v1[mma_bf16_bf16].bindings=4
 iree.metal.bda.parameters.v1[mma_bf16_bf16]=b0;b1;b2;b3
-iree.metal.bda.v1[mma_f32_f32_f32].workgroup_size=32,1,1
-iree.metal.bda.v1[mma_f32_f32_f32].root=0,32
-iree.metal.bda.v1[mma_f32_f32_f32].constant_offset=32
-iree.metal.bda.v1[mma_f32_f32_f32].constant_length=0
-iree.metal.bda.v1[mma_f32_f32_f32].bindings=4
-iree.metal.bda.parameters.v1[mma_f32_f32_f32]=b0;b1;b2;b3
-iree.metal.bda.v1[mma_bf16_f32_f32].workgroup_size=32,1,1
-iree.metal.bda.v1[mma_bf16_f32_f32].root=0,32
-iree.metal.bda.v1[mma_bf16_f32_f32].constant_offset=32
-iree.metal.bda.v1[mma_bf16_f32_f32].constant_length=0
-iree.metal.bda.v1[mma_bf16_f32_f32].bindings=4
-iree.metal.bda.parameters.v1[mma_bf16_f32_f32]=b0;b1;b2;b3
-iree.metal.bda.v1[mma_f32_bf16_f32].workgroup_size=32,1,1
-iree.metal.bda.v1[mma_f32_bf16_f32].root=0,32
-iree.metal.bda.v1[mma_f32_bf16_f32].constant_offset=32
-iree.metal.bda.v1[mma_f32_bf16_f32].constant_length=0
-iree.metal.bda.v1[mma_f32_bf16_f32].bindings=4
-iree.metal.bda.parameters.v1[mma_f32_bf16_f32]=b0;b1;b2;b3
-iree.metal.bda.v1[mma_f16_f32_f32].workgroup_size=32,1,1
-iree.metal.bda.v1[mma_f16_f32_f32].root=0,32
-iree.metal.bda.v1[mma_f16_f32_f32].constant_offset=32
-iree.metal.bda.v1[mma_f16_f32_f32].constant_length=0
-iree.metal.bda.v1[mma_f16_f32_f32].bindings=4
-iree.metal.bda.parameters.v1[mma_f16_f32_f32]=b0;b1;b2;b3
-iree.metal.bda.v1[mma_f32_f16_f32].workgroup_size=32,1,1
-iree.metal.bda.v1[mma_f32_f16_f32].root=0,32
-iree.metal.bda.v1[mma_f32_f16_f32].constant_offset=32
-iree.metal.bda.v1[mma_f32_f16_f32].constant_length=0
-iree.metal.bda.v1[mma_f32_f16_f32].bindings=4
-iree.metal.bda.parameters.v1[mma_f32_f16_f32]=b0;b1;b2;b3
+iree.metal.bda.v1[mma_tf32_tf32_f32].workgroup_size=32,1,1
+iree.metal.bda.v1[mma_tf32_tf32_f32].root=0,32
+iree.metal.bda.v1[mma_tf32_tf32_f32].constant_offset=32
+iree.metal.bda.v1[mma_tf32_tf32_f32].constant_length=0
+iree.metal.bda.v1[mma_tf32_tf32_f32].bindings=4
+iree.metal.bda.parameters.v1[mma_tf32_tf32_f32]=b0;b1;b2;b3
+iree.metal.bda.v1[mma_bf16_tf32_f32].workgroup_size=32,1,1
+iree.metal.bda.v1[mma_bf16_tf32_f32].root=0,32
+iree.metal.bda.v1[mma_bf16_tf32_f32].constant_offset=32
+iree.metal.bda.v1[mma_bf16_tf32_f32].constant_length=0
+iree.metal.bda.v1[mma_bf16_tf32_f32].bindings=4
+iree.metal.bda.parameters.v1[mma_bf16_tf32_f32]=b0;b1;b2;b3
+iree.metal.bda.v1[mma_tf32_bf16_f32].workgroup_size=32,1,1
+iree.metal.bda.v1[mma_tf32_bf16_f32].root=0,32
+iree.metal.bda.v1[mma_tf32_bf16_f32].constant_offset=32
+iree.metal.bda.v1[mma_tf32_bf16_f32].constant_length=0
+iree.metal.bda.v1[mma_tf32_bf16_f32].bindings=4
+iree.metal.bda.parameters.v1[mma_tf32_bf16_f32]=b0;b1;b2;b3
+iree.metal.bda.v1[mma_f16_tf32_f32].workgroup_size=32,1,1
+iree.metal.bda.v1[mma_f16_tf32_f32].root=0,32
+iree.metal.bda.v1[mma_f16_tf32_f32].constant_offset=32
+iree.metal.bda.v1[mma_f16_tf32_f32].constant_length=0
+iree.metal.bda.v1[mma_f16_tf32_f32].bindings=4
+iree.metal.bda.parameters.v1[mma_f16_tf32_f32]=b0;b1;b2;b3
+iree.metal.bda.v1[mma_tf32_f16_f32].workgroup_size=32,1,1
+iree.metal.bda.v1[mma_tf32_f16_f32].root=0,32
+iree.metal.bda.v1[mma_tf32_f16_f32].constant_offset=32
+iree.metal.bda.v1[mma_tf32_f16_f32].constant_length=0
+iree.metal.bda.v1[mma_tf32_f16_f32].bindings=4
+iree.metal.bda.parameters.v1[mma_tf32_f16_f32]=b0;b1;b2;b3
 iree.metal.bda.v1[mma_bf16_f16_f32].workgroup_size=32,1,1
 iree.metal.bda.v1[mma_bf16_f16_f32].root=0,32
 iree.metal.bda.v1[mma_bf16_f16_f32].constant_offset=32

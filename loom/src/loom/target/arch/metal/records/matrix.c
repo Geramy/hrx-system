@@ -66,10 +66,12 @@ typedef struct loom_metal_tensor_ops_types_t {
 // floating-point types (bd-28z.8.21.19). ui8_ui8_i32 also exists, but
 // vector.mma operands carry no signedness.
 //
-// Helpers with an f32 input reach the intrinsic only when the descriptor sets
-// relaxed_precision, and otherwise run 8x8 simdgroup_matrix products. The
-// hardware may therefore round f32 inputs below f32 precision
-// (bd-28z.8.23.8); 8x8x8 vector.mma keeps the full-precision products.
+// No row may name an f32 input. The hardware truncates f32 inputs toward zero
+// to 11 significand bits (measured on M5 Max, bd-28z.8.23.8), and the helpers
+// use it for them only under relaxed_precision. Those rows are TF32, which a
+// source selects with an #encoding.operand<element_format=tf32> fragment. Other
+// targets round TF32 differently, so results are not bit-equal across targets.
+// The accumulator is full f32, and f16 and bf16 inputs fit in 11 bits.
 static const loom_metal_tensor_ops_types_t kLoomMetalTensorOpsTypes[] = {
     {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F16,
      LOOM_CONTRACT_NUMERIC_F32},
@@ -83,15 +85,15 @@ static const loom_metal_tensor_ops_types_t kLoomMetalTensorOpsTypes[] = {
      LOOM_CONTRACT_NUMERIC_F32},
     {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F16,
      LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_F32, LOOM_CONTRACT_NUMERIC_F32,
+    {LOOM_CONTRACT_NUMERIC_TF32, LOOM_CONTRACT_NUMERIC_TF32,
      LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_F32,
+    {LOOM_CONTRACT_NUMERIC_BF16, LOOM_CONTRACT_NUMERIC_TF32,
      LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_F32, LOOM_CONTRACT_NUMERIC_BF16,
+    {LOOM_CONTRACT_NUMERIC_TF32, LOOM_CONTRACT_NUMERIC_BF16,
      LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_F32,
+    {LOOM_CONTRACT_NUMERIC_F16, LOOM_CONTRACT_NUMERIC_TF32,
      LOOM_CONTRACT_NUMERIC_F32},
-    {LOOM_CONTRACT_NUMERIC_F32, LOOM_CONTRACT_NUMERIC_F16,
+    {LOOM_CONTRACT_NUMERIC_TF32, LOOM_CONTRACT_NUMERIC_F16,
      LOOM_CONTRACT_NUMERIC_F32},
     {LOOM_CONTRACT_NUMERIC_I8, LOOM_CONTRACT_NUMERIC_I8,
      LOOM_CONTRACT_NUMERIC_I32},
