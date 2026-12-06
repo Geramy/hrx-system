@@ -83,12 +83,10 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/conversion/conversion.loom:@floating_rounding_chain_values": "TARGET/002",
     "numeric/conversion/conversion.loom:@integer_to_float_values": "TARGET/002",
     "numeric/conversion/conversion.loom:@scalar_integer_float_values": "TARGET/002",
-    # Metal has no MXFP4 decode at any width (TARGET/001). On apple9 the
-    # 32-lane bf16 result has no carrier and is rejected first (TARGET/031);
-    # apple10 carries it and reports the decode.
-    "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp4_bf16_subnormal_values": "TARGET/001,TARGET/031",
-    "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp4_bf16_values": "TARGET/001,TARGET/031",
-    "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp4_wide_bf16_values": "TARGET/031",
+    # The smallest MXFP4 scales produce subnormal bf16 values, which Metal
+    # flushes to zero.
+    "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp4_bf16_subnormal_values": "EXPECT/002",
+    "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp4_wide_bf16_values": "EXPECT/002",
     "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp8_grouped_values": "EXPECT/002,EXPECT/006",
     "numeric/conversion/float8_dequantization.loom:@e8m0_mxfp8_wide_bf16_values": "EXPECT/006",
     "numeric/conversion/float8_dequantization.loom:@float8_dequantization_values": "TARGET/001",
@@ -165,7 +163,6 @@ _METAL_EXECUTION_XFAILS = {
     "numeric/float/turns.loom:@turn_values": "LOWERING/036",
     "numeric/integer/wide/observations.loom:@wide_dynamic_lane_values": "TARGET/002",
     "numeric/integer/wide/observations.loom:@wide_scalar_values": "TARGET/002",
-    "numeric/matrix/nvfp4.loom:@nvfp4_matrix_values": "TARGET/001",
     "numeric/vector/constants.loom:@vector_f64_constant_selection_values": "TARGET/002",
     "numeric/vector/constants.loom:@vector_float_constant_values": "TARGET/002",
     "numeric/vector/dynamic_windows.loom:@large_captured_tail_values": "TARGET/002",

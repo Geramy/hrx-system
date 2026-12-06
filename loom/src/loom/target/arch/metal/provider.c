@@ -11,6 +11,7 @@
 #include "loom/ops/vector/ops.h"
 #include "loom/ops/view/ops.h"
 #include "loom/pass/builder.h"
+#include "loom/target/arch/metal/decode_legalization.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/descriptors/low_registry.h"
 #include "loom/target/arch/metal/facts.h"
@@ -446,6 +447,10 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_TABLE_LOOKUP,
         .legalize = loom_metal_legalize_vector_table_lookup,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_DECODE,
+        .legalize = loom_metal_legalize_vector_decode,
     },
     // f16 arithmetic keeps subnormals, so private noftz updates need no atomic
     // instruction.

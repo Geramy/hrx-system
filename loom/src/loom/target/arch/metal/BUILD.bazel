@@ -111,11 +111,13 @@ loom_cc_library(
 loom_cc_library(
     name = "provider",
     srcs = [
+        "decode_legalization.c",
         "fragment_legalization.c",
         "provider.c",
         "table_legalization.c",
     ],
     hdrs = [
+        "decode_legalization.h",
         "fragment_legalization.h",
         "provider.h",
         "table_legalization.h",
@@ -128,9 +130,11 @@ loom_cc_library(
         "//loom/src/loom/ir",
         "//loom/src/loom/ops:callable_effects",
         "//loom/src/loom/ops:op_defs",
+        "//loom/src/loom/ops/encoding",
         "//loom/src/loom/ops/index",
         "//loom/src/loom/ops/kernel",
         "//loom/src/loom/ops/scalar",
+        "//loom/src/loom/ops/scf",
         "//loom/src/loom/ops/vector",
         "//loom/src/loom/ops/view",
         "//loom/src/loom/pass:builder",
@@ -148,6 +152,7 @@ loom_cc_library(
         "//loom/src/loom/transforms/vector:shape_legalization",
         "//loom/src/loom/transforms/vector:to_scalar",
         "//loom/src/loom/transforms/view:target_legalization",
+        "//loom/src/loom/util:fact_table",
         "//runtime/src/iree/base",
     ],
 )
