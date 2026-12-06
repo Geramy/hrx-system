@@ -114,7 +114,7 @@ low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, 
   %15 = ptr.offset.device %input, %14
   %value = load.device %15 : reg<metal.value : f8E5M2>
   %source_lane = const 5 : reg<metal.value : i32>
-  %shared = simd.broadcast %value, %source_lane : reg<metal.value : f8E5M2>
+  %shared = simd.broadcast.uniform %value, %source_lane : reg<metal.value : f8E5M2>
   %19 = sext %lane
   %20 = ptr.offset.device %output, %19
   store.device %20, %shared

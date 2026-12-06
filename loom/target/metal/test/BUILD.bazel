@@ -80,6 +80,13 @@ loom_test(
 )
 
 loom_test(
+    name = "subgroup_exchange_tests",
+    srcs = ["subgroup_exchange.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "subnormal_float_tests",
     srcs = ["subnormal_float.loom"],
     benchmark_smoke = False,

@@ -2262,6 +2262,10 @@ _SHUFFLE_MODES = (
     ("index", "metal.simd.shuffle"),
 )
 
+# Lanes of a SIMD-group on every Metal target (records/target_records.c).
+_SUBGROUP_SIZE = 32
+_XOR_CLUSTER_WIDTHS = (2, 4, 8, 16)
+
 # MSL SIMD-group reductions and scans accept 8- to 32-bit integers, half and
 # float; long and bfloat have no simd_* overloads. Wider and bf16 reductions
 # stay in shared legalization, which builds them from lane exchanges.
@@ -2334,7 +2338,45 @@ def _subgroup_rules() -> tuple[DescriptorRule, ...]:
                     ),
                 )
             )
+    # XOR with a constant below a power-of-two width stays inside the lane's
+    # cluster of that width, so it names the same lane at the full width.
+    for width in _XOR_CLUSTER_WIDTHS:
+        for value_type in _COLLECTIVE_VALUE_TYPES:
+            rules.append(
+                _direct(
+                    kernel.kernel_subgroup_shuffle,
+                    "metal.simd.shuffle_xor",
+                    {
+                        "value": value_type,
+                        "offset": _I32,
+                        "width": _I32,
+                        "result": value_type,
+                    },
+                    operands={"value": "value", "lane": "offset"},
+                    guards=(
+                        Guard.enum_attr_equals("mode", "xor"),
+                        Guard.value_i64_range("width", width, width),
+                        Guard.value_exact_i64("offset"),
+                        Guard.value_i64_range("offset", 0, width - 1),
+                        Guard.value_no_uses("valid"),
+                    ),
+                    priority=1,
+                )
+            )
     for value_type in _COLLECTIVE_VALUE_TYPES:
+        rules.append(
+            _direct(
+                kernel.kernel_subgroup_broadcast,
+                "metal.simd.broadcast.uniform",
+                {"value": value_type, "lane": _I32, "result": value_type},
+                operands={"value": "value", "lane": "lane"},
+                guards=(
+                    Guard.value_exact_i64("lane"),
+                    Guard.value_i64_range("lane", 0, _SUBGROUP_SIZE - 1),
+                ),
+                priority=1,
+            )
+        )
         rules.append(
             _direct(
                 kernel.kernel_subgroup_broadcast,

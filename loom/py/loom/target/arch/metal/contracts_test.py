@@ -256,8 +256,21 @@ def test_subgroup_shuffles_require_full_width_and_lower_used_validity():
     assert modes == {"xor", "up", "down", "index"}
     for rule in rules:
         kinds = {guard.kind for guard in rule.guards}
-        assert GuardKind.VALUE_I64_EQUALS_TARGET_SUBGROUP_SIZE in kinds
         emitted = [emit.descriptor.key for emit in rule.emit]
+        if GuardKind.VALUE_I64_EQUALS_TARGET_SUBGROUP_SIZE not in kinds:
+            # A narrower width needs a constant XOR that stays in its cluster.
+            assert emitted == ["metal.simd.shuffle_xor"]
+            assert GuardKind.VALUE_NO_USES in kinds
+            assert GuardKind.VALUE_EXACT_I64 in kinds
+            ranges = {
+                guard.field: (guard.minimum, guard.maximum)
+                for guard in rule.guards
+                if guard.kind is GuardKind.VALUE_I64_RANGE
+            }
+            width, _ = ranges["width"]
+            assert width & (width - 1) == 0
+            assert ranges == {"width": (width, width), "offset": (0, width - 1)}
+            continue
         if GuardKind.VALUE_NO_USES in kinds:
             assert len(emitted) == 1
         else:

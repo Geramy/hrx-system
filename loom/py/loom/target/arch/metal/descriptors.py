@@ -780,6 +780,8 @@ def _simdgroup_descriptors() -> tuple[Descriptor, ...]:
             for operation in SIMDGROUP_SHUFFLES
         ),
         _convergent("simd.broadcast", ("value", "lane"), CATEGORY_SIMDGROUP),
+        # A broadcast from the same lane on every lane.
+        _convergent("simd.broadcast.uniform", ("value", "lane"), CATEGORY_SIMDGROUP),
         _convergent("simd.broadcast_first", ("value",), CATEGORY_SIMDGROUP),
         _convergent("simd.ballot", ("value",), CATEGORY_SIMDGROUP),
         _convergent("simd.active_mask", (), CATEGORY_SIMDGROUP),
