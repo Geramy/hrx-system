@@ -686,7 +686,7 @@ TEST_F(ValueReplacementTest, RegisterPayloadAndExistingCanonicalResultSurvive) {
   EXPECT_EQ(module_->types.count, count);
 }
 
-TEST_F(ValueReplacementTest, EncodingOverflowDoesNotChangeTheCarrier) {
+TEST_F(ValueReplacementTest, EncodingsReferenceValuesBeyond16Bits) {
   const auto old_encoding = Carrier(loom_type_encoding());
   loom_value_id_t new_encoding = old_encoding;
   while (new_encoding <= UINT16_MAX) {
@@ -694,15 +694,46 @@ TEST_F(ValueReplacementTest, EncodingOverflowDoesNotChangeTheCarrier) {
         loom_module_define_value(module_, loom_type_encoding(), &new_encoding));
   }
   auto original = loom_type_shaped_1d(LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_F32,
-                                      loom_dim_pack_static(4), old_encoding);
-  original.encoding_flags = LOOM_ENCODING_FLAG_SSA;
+                                      loom_dim_pack_static(4), 0);
+  ASSERT_TRUE(loom_type_set_ssa_encoding(&original, old_encoding));
+  auto expected = original;
+  ASSERT_TRUE(loom_type_set_ssa_encoding(&expected, new_encoding));
   const auto carrier = Carrier(original);
-  IREE_EXPECT_STATUS_IS(
-      IREE_STATUS_OUT_OF_RANGE,
-      loom_module_replace_value_type_uses(module_, old_encoding, new_encoding));
-  ExpectSame(loom_module_value_type(module_, carrier), original);
-  ExpectDependencies(carrier, {old_encoding});
 
+  const loom_type_value_remap_t remap = {
+      .source_values = &old_encoding,
+      .target_values = &new_encoding,
+      .count = 1,
+  };
+  ScopedLookup lookup(module_, &remap);
+  bool equal = false;
+  IREE_ASSERT_OK(
+      loom_type_remap_lookup_equal(&lookup.value, original, expected, &equal));
+  EXPECT_TRUE(equal);
+  IREE_ASSERT_OK(
+      loom_type_remap_lookup_equal(&lookup.value, original, original, &equal));
+  EXPECT_FALSE(equal);
+
+  const auto destination = Carrier(loom_type_none());
+  const loom_value_id_t sources[] = {carrier, old_encoding};
+  const loom_value_id_t targets[] = {destination, new_encoding};
+  IREE_ASSERT_OK(loom_module_assign_value_types(module_, sources, targets,
+                                                IREE_ARRAYSIZE(sources)));
+  ExpectSame(loom_module_value_type(module_, destination), expected);
+  ExpectDependencies(destination, {new_encoding});
+
+  IREE_ASSERT_OK(
+      loom_module_replace_value_type_uses(module_, old_encoding, new_encoding));
+  ExpectSame(loom_module_value_type(module_, carrier), expected);
+  ExpectDependencies(carrier, {new_encoding});
+}
+
+TEST_F(ValueReplacementTest, UnrepresentableEncodingMatchesNothing) {
+  const loom_value_id_t old_encoding = Carrier(loom_type_encoding());
+  const loom_value_id_t new_encoding = LOOM_TYPE_ENCODING_VALUE_ID_MAX + 1;
+  auto original = loom_type_shaped_1d(LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_F32,
+                                      loom_dim_pack_static(4), 0);
+  ASSERT_TRUE(loom_type_set_ssa_encoding(&original, old_encoding));
   const loom_type_value_remap_t remap = {
       .source_values = &old_encoding,
       .target_values = &new_encoding,
@@ -714,20 +745,6 @@ TEST_F(ValueReplacementTest, EncodingOverflowDoesNotChangeTheCarrier) {
       loom_type_remap_lookup_equal(&lookup.value, original, original, &equal));
   EXPECT_FALSE(equal);
   EXPECT_FALSE(lookup.value.state_initialized);
-
-  const auto prefix = Carrier(loom_type_none());
-  const auto destination = Carrier(loom_type_none());
-  const loom_value_id_t sources[] = {old_id_, carrier, old_encoding};
-  const loom_value_id_t targets[] = {prefix, destination, new_encoding};
-  IREE_EXPECT_STATUS_IS(
-      IREE_STATUS_OUT_OF_RANGE,
-      loom_module_assign_value_types(module_, sources, targets,
-                                     IREE_ARRAYSIZE(sources)));
-  ExpectSame(loom_module_value_type(module_, prefix),
-             loom_type_scalar(LOOM_SCALAR_TYPE_INDEX));
-  ExpectSame(loom_module_value_type(module_, destination), loom_type_none());
-  ExpectDependencies(destination, {});
-  ExpectDependencies(carrier, {old_encoding});
 }
 
 TEST_F(ValueReplacementTest, PlainAndTinyTuplesNeedNoScratchBlocks) {

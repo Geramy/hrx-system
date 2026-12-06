@@ -2002,7 +2002,7 @@ TEST_F(ParserTest, ViewDynamicLayoutRoundTrip) {
 
 // Every padding value is itself a layout, so an encoding reference truncated to
 // 16 bits would bind another well-typed value without any diagnostic.
-TEST_F(ParserTest, SsaEncodingRejectsValueIdsItCannotStore) {
+TEST_F(ParserTest, SsaEncodingReferencesValuesBeyond16Bits) {
   std::string source;
   for (int i = 0; i < 66; ++i) {
     source += "test.decl @pad" + std::to_string(i) + "(%v: encoding<layout>";
@@ -2013,10 +2013,26 @@ TEST_F(ParserTest, SsaEncodingRejectsValueIdsItCannotStore) {
   }
   source +=
       "test.decl @wide(%wide: encoding<layout>, %view: view<4xf32, %wide>)\n";
-  loom_module_t* module = nullptr;
-  IREE_EXPECT_STATUS_IS(IREE_STATUS_OUT_OF_RANGE,
-                        Parse(source.c_str(), &module));
-  EXPECT_EQ(module, nullptr);
+  loom_module_t* module = ParseOk(source.c_str());
+  ASSERT_NE(module, nullptr);
+  int view_count = 0;
+  for (loom_value_id_t id = 0; id < module->values.count; ++id) {
+    const loom_type_t type = loom_module_value_type(module, id);
+    if (!loom_type_is_view(type)) {
+      continue;
+    }
+    ++view_count;
+    ASSERT_TRUE(loom_type_has_ssa_encoding(type));
+    const loom_value_id_t encoding = loom_type_encoding_value_id(type);
+    EXPECT_GT(encoding, uint32_t{UINT16_MAX});
+    ASSERT_LT(encoding, module->values.count);
+    const auto name = loom_string_table_get(
+        &module->strings, loom_module_value(module, encoding)->name_id);
+    EXPECT_EQ(std::string(name.data, name.size), "wide");
+  }
+  EXPECT_EQ(view_count, 1);
+  EXPECT_NE(PrintModule(module).find("%view: view<4xf32, %wide>"),
+            std::string::npos);
   loom_module_free(module);
 }
 

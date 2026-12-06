@@ -853,7 +853,10 @@ loom_type_hash_after_value_remap(const loom_module_t* module, loom_type_t type,
   }
   uint32_t hash = loom_structural_hash_initialize();
   hash = loom_structural_hash_mix_u32(hash, type.header);
-  hash = loom_structural_hash_mix_u16(hash, type.encoding_flags);
+  // Other flag bits of an SSA attachment belong to the value ID mixed below.
+  hash = loom_structural_hash_mix_u16(hash, loom_type_has_ssa_encoding(type)
+                                                ? LOOM_ENCODING_FLAG_SSA
+                                                : type.encoding_flags);
 
   const loom_type_kind_t kind = loom_type_kind(type);
   if (!loom_type_kind_is_valid(kind)) {

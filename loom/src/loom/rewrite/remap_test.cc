@@ -8,6 +8,7 @@
 
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "iree/base/internal/arena.h"
@@ -95,6 +96,33 @@ TEST_F(RemapTest, RemapsDynamicDimsAndSsaEncodingRefs) {
   EXPECT_EQ(loom_type_dim_value_id_at(target_type, 0), target_dim);
   ASSERT_TRUE(loom_type_has_ssa_encoding(target_type));
   EXPECT_EQ(loom_type_encoding_value_id(target_type), target_layout);
+}
+
+TEST_F(RemapTest, RemapsSsaEncodingsAcross16Bits) {
+  const auto layout_type =
+      loom_type_encoding_with_role(LOOM_ENCODING_ROLE_ADDRESS_LAYOUT);
+  const auto source_low = DefineValue(source_, layout_type);
+  const auto target_low = DefineValue(target_, layout_type);
+  loom_value_id_t source_high = source_low;
+  loom_value_id_t target_high = target_low;
+  while (source_high <= UINT16_MAX) {
+    source_high = DefineValue(source_, layout_type);
+    target_high = DefineValue(target_, layout_type);
+  }
+  loom_ir_remap_t remap = InitializeRemap();
+  IREE_ASSERT_OK(loom_ir_remap_map_value(&remap, source_low, target_high));
+  IREE_ASSERT_OK(loom_ir_remap_map_value(&remap, source_high, target_low));
+  for (const auto& [source_value, target_value] :
+       {std::pair{source_low, target_high}, {source_high, target_low}}) {
+    loom_type_t source_type =
+        loom_type_shaped_1d(LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_F32,
+                            loom_dim_pack_static(4), /*encoding_id=*/0);
+    ASSERT_TRUE(loom_type_set_ssa_encoding(&source_type, source_value));
+    loom_type_t target_type = {};
+    IREE_ASSERT_OK(loom_ir_remap_type(&remap, source_type, &target_type));
+    ASSERT_TRUE(loom_type_has_ssa_encoding(target_type));
+    EXPECT_EQ(loom_type_encoding_value_id(target_type), target_value);
+  }
 }
 
 TEST_F(RemapTest, RemapsFullFunctionTypeSequence) {

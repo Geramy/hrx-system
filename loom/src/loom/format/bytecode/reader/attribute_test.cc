@@ -539,10 +539,10 @@ TEST_F(BytecodeAttributeTest, ScopedWrappersShareCompletedChildren) {
 }
 
 TEST_F(BytecodeAttributeTest, ScopedShapesBindDimensionsAndEncodingByRole) {
-  // Force native value IDs away from the small wire coordinates. The decoder
-  // must distinguish one-based dimension references, zero-based encoding
-  // references, unbound dimensions, and literal sizes.
-  for (int i = 0; i < 8; ++i) {
+  // Force native value IDs away from the small wire coordinates and beyond 16
+  // bits. The decoder must distinguish one-based dimension references,
+  // zero-based encoding references, unbound dimensions, and literal sizes.
+  for (int i = 0; i <= UINT16_MAX; ++i) {
     loom_value_id_t unused;
     IREE_ASSERT_OK(loom_module_define_value(
         module_, loom_type_scalar(LOOM_SCALAR_TYPE_INDEX), &unused));
@@ -617,7 +617,10 @@ TEST_F(BytecodeAttributeTest, ScopedShapesBindDimensionsAndEncodingByRole) {
       ASSERT_EQ(loom_type_kind(type), carrier.kind);
       ASSERT_EQ(loom_type_rank(type), rank);
       EXPECT_EQ(loom_type_has_ssa_encoding(type), has_encoding);
-      EXPECT_EQ(type.encoding_id, has_encoding ? values[2] : 0);
+      EXPECT_EQ(loom_type_has_encoding(type), has_encoding);
+      if (has_encoding) {
+        EXPECT_EQ(loom_type_encoding_value_id(type), values[2]);
+      }
       for (uint8_t axis = 0; axis < rank; ++axis) {
         if (axis % 3 == 1) {
           EXPECT_EQ(loom_type_dim(type, axis), loom_dim_pack_static(31));

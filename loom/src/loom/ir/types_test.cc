@@ -456,6 +456,39 @@ class ModuleTypesTest : public ::testing::Test {
   loom_module_t* module_ = nullptr;
 };
 
+// Remapping crosses 16 bits in both directions: the mapped queries may not
+// depend on where the bits of the source value ID are stored.
+TEST_F(ModuleTypesTest, MappedQueriesCompareWholeEncodingValueIds) {
+  const loom_type_t dense = loom_type_shaped_1d(
+      LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_F32, loom_dim_pack_static(4), 0);
+  const loom_value_id_t ids[] = {7, 0x10007, 0x20007};
+  for (const loom_value_id_t source_value : ids) {
+    for (const loom_value_id_t target_value : ids) {
+      SCOPED_TRACE(::testing::Message()
+                   << source_value << " -> " << target_value);
+      loom_type_t source = dense;
+      loom_type_t target = dense;
+      loom_type_t other = dense;
+      ASSERT_TRUE(loom_type_set_ssa_encoding(&source, source_value));
+      ASSERT_TRUE(loom_type_set_ssa_encoding(&target, target_value));
+      ASSERT_TRUE(loom_type_set_ssa_encoding(&other, target_value ^ 0x40000));
+      const loom_type_value_remap_t remap = {
+          .source_values = &source_value,
+          .target_values = &target_value,
+          .count = 1,
+      };
+      EXPECT_TRUE(
+          loom_type_equal_after_value_remap(module_, source, target, &remap));
+      EXPECT_FALSE(
+          loom_type_equal_after_value_remap(module_, source, other, &remap));
+      EXPECT_FALSE(
+          loom_type_equal_after_value_remap(module_, source, dense, &remap));
+      EXPECT_EQ(loom_type_hash_after_value_remap(module_, source, &remap),
+                loom_type_hash_after_value_remap(module_, target, nullptr));
+    }
+  }
+}
+
 TEST_F(ModuleTypesTest, RepeatedChildrenReuseMappedTypeQueries) {
   const loom_value_id_t source_value = 7;
   const loom_value_id_t target_value = 9;
@@ -1091,6 +1124,40 @@ TEST(TypesTest, ViewCanCarryLayoutAttachment) {
   EXPECT_TRUE(loom_type_is_view(type));
   EXPECT_TRUE(loom_type_can_have_encoding(type));
   EXPECT_TRUE(loom_type_has_static_encoding(type));
+}
+
+TEST_F(ModuleTypesTest, SsaEncodingKeepsTheWholeValueId) {
+  const loom_type_t dense = loom_type_shaped_1d(
+      LOOM_TYPE_VIEW, LOOM_SCALAR_TYPE_F32, loom_dim_pack_static(256), 0);
+  for (const loom_value_id_t value_id :
+       {0u, 9u, 0xFFFFu, 0x10000u, 0x10009u, 0x12345678u,
+        LOOM_TYPE_ENCODING_VALUE_ID_MAX}) {
+    SCOPED_TRACE(value_id);
+    loom_type_t type = dense;
+    // A wide previous reference must leave nothing behind.
+    ASSERT_TRUE(
+        loom_type_set_ssa_encoding(&type, LOOM_TYPE_ENCODING_VALUE_ID_MAX));
+    ASSERT_TRUE(loom_type_set_ssa_encoding(&type, value_id));
+    EXPECT_TRUE(loom_type_has_encoding(type));
+    EXPECT_TRUE(loom_type_has_ssa_encoding(type));
+    EXPECT_FALSE(loom_type_has_static_encoding(type));
+    EXPECT_EQ(loom_type_encoding_value_id(type), value_id);
+    EXPECT_TRUE(loom_type_references_value(module_, type, value_id));
+
+    loom_type_t other = dense;
+    ASSERT_TRUE(loom_type_set_ssa_encoding(&other, value_id ^ 0x10000));
+    EXPECT_FALSE(loom_type_equal(type, other));
+    EXPECT_FALSE(loom_type_encoding_equals(type, other));
+    EXPECT_FALSE(loom_type_references_value(module_, other, value_id));
+  }
+
+  loom_type_t type = dense;
+  ASSERT_TRUE(loom_type_set_ssa_encoding(&type, 9));
+  for (const loom_value_id_t value_id :
+       {LOOM_TYPE_ENCODING_VALUE_ID_MAX + 1, LOOM_VALUE_ID_INVALID}) {
+    EXPECT_FALSE(loom_type_set_ssa_encoding(&type, value_id));
+    EXPECT_EQ(loom_type_encoding_value_id(type), 9u);
+  }
 }
 
 TEST(TypesTest, BufferIsOpaqueStorageIdentity) {

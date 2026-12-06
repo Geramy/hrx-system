@@ -58,7 +58,7 @@ static bool loom_wasm_partial_memory_plan(
   *out = (loom_wasm_partial_memory_plan_t){0};
   const loom_scalar_type_t element_type = loom_type_element_type(vector_type);
   if (!loom_type_is_view(view_type) || loom_type_rank(view_type) != 1 ||
-      view_type.encoding_id != 0 || !loom_type_is_vector(vector_type) ||
+      loom_type_has_encoding(view_type) || !loom_type_is_vector(vector_type) ||
       loom_type_rank(vector_type) != 1 ||
       !loom_type_is_all_static(vector_type) || vector_type.encoding_id != 0 ||
       !loom_type_element_type_equals(view_type, vector_type) ||

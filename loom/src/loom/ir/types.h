@@ -399,10 +399,13 @@ enum loom_type_flags_e {
 
 // Encoding flag bits for the encoding_flags field of loom_type_t.
 //
-// When LOOM_ENCODING_FLAG_SSA is set, encoding_id holds a value_id
-// (uint16_t) referencing an encoding-typed SSA value instead of a
-// module encoding table index. This enables dynamic encodings that
-// propagate through function signatures as SSA values.
+// When LOOM_ENCODING_FLAG_SSA is set, the attachment references an
+// encoding-typed SSA value instead of a module encoding table index. This
+// enables dynamic encodings that propagate through function signatures as SSA
+// values. encoding_id holds bits 0-15 of the value ID and encoding_flags bits
+// 1-15 hold its bits 16-30; loom_type_set_ssa_encoding and
+// loom_type_encoding_value_id own that packing. encoding_id alone does not tell
+// whether such a type has an encoding; use loom_type_has_encoding.
 //
 enum loom_encoding_flag_bits_e {
   LOOM_ENCODING_FLAG_SSA = (1u << 0),
@@ -429,14 +432,15 @@ typedef struct loom_type_t {
 
   union {
     // Shaped-type encoding table index (1-based, zero for no encoding), or
-    // an SSA value ID when LOOM_ENCODING_FLAG_SSA is set.
+    // the low bits of an SSA value ID when LOOM_ENCODING_FLAG_SSA is set.
     uint16_t encoding_id;
     // Generated family key for LOOM_TYPE_PARAMETERIZED; zero for unkeyed
     // explicit descriptors. The descriptor still owns schema and lifetime.
     loom_parameterized_type_kind_t parameterized_kind;
   };
 
-  // Encoding interpretation flags. Zero for most types.
+  // Encoding interpretation flags and the high bits of an SSA value ID. Zero
+  // for most types.
   loom_encoding_flags_t encoding_flags;
 
   // Inline dim storage for rank <= 2. Each element is a packed dim
@@ -913,11 +917,12 @@ static inline bool loom_type_has_static_encoding(loom_type_t type) {
 // Returns the SSA value_id for a dynamic encoding. Only valid when
 // loom_type_has_ssa_encoding() returns true.
 static inline loom_value_id_t loom_type_encoding_value_id(loom_type_t type) {
-  return type.encoding_id;
+  return (loom_value_id_t)type.encoding_id |
+         ((loom_value_id_t)(type.encoding_flags >> 1) << 16);
 }
 
 // Largest SSA value ID an encoding attachment can reference.
-#define LOOM_TYPE_ENCODING_VALUE_ID_MAX ((loom_value_id_t)UINT16_MAX)
+#define LOOM_TYPE_ENCODING_VALUE_ID_MAX ((loom_value_id_t)INT32_MAX)
 
 // Attaches encoding-typed SSA value |value_id| to |type| in place of any prior
 // attachment. Returns false and leaves |type| unchanged when the ID exceeds
@@ -929,7 +934,8 @@ IREE_MUST_USE_RESULT static inline bool loom_type_set_ssa_encoding(
     return false;
   }
   type->encoding_id = (uint16_t)value_id;
-  type->encoding_flags = LOOM_ENCODING_FLAG_SSA;
+  type->encoding_flags =
+      (loom_encoding_flags_t)(LOOM_ENCODING_FLAG_SSA | (value_id >> 16 << 1));
   return true;
 }
 
