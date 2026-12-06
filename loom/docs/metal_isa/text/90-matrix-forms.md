@@ -21,9 +21,8 @@ for 8-bit integers.
 ## Types of the 16x16x16 instruction
 
 The tables show which forms the GPU compiler accepts. *Library* marks those that
-Apple's tensor library uses, and *Loom* those that Loom emits. A form without the
-first mark may compute something other than its name suggests. `f32`
-inputs are cut to 11 significant bits.
+Apple's tensor library uses, and *Loom* those that Loom emits. `f32` inputs are cut
+to 11 significant bits; in Loom, they have the type `tf32`.
 
 !insert matrix_forms
 

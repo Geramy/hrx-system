@@ -18,6 +18,7 @@ air: T @air.simd_broadcast.T(T x, i16 lane)
 air: T @air.simd_broadcast_first.T(T x)
 msl: `simd_broadcast`, `simd_broadcast_first`
 loom: `kernel.subgroup.broadcast`, `kernel.subgroup.broadcast.first`
+rate: 3.2 x 10^12 per second for `simd_broadcast`, five times as many as shuffles
 covers: air.simd_broadcast air.simd_broadcast_first
 examples: msl/simd_broadcast.metal loom/subgroup_broadcast.loom
 ---
@@ -36,7 +37,7 @@ title: Shuffle
 air: T @air.simd_shuffle.T(T x, i16 lane)
 msl: `simd_shuffle`
 loom: `kernel.subgroup.shuffle<index>`
-rate: 0.58 x 10^12 pairs of one shuffle and one `fma` per second, an eleventh of the rate of `fma` alone
+rate: 0.66 x 10^12 per second, an eleventh of the rate of `fma`
 covers: air.simd_shuffle
 examples: msl/simd_shuffle.metal loom/subgroup_shuffle.loom
 ---
@@ -109,6 +110,7 @@ title: Shuffle by exclusive or
 air: T @air.simd_shuffle_xor.T(T x, i16 mask)
 msl: `simd_shuffle_xor`
 loom: `kernel.subgroup.shuffle<xor>`
+rate: 3.0 x 10^12 per second, 4.6 times as many as shuffles
 covers: air.simd_shuffle_xor
 examples: msl/simd_shuffle_xor.metal loom/subgroup_shuffle_xor.loom
 ---

@@ -1,6 +1,6 @@
 # Gaps between Apple's instructions and Loom
 
-Apple ships these instructions and Loom, at revision 69241efd18, does not use them
+Apple ships these instructions and Loom, at revision baa0145dbf, does not use them
 fully. The numbers give the order of expected value for the Qwen4 kernels, over
 all three sections. `status.md` lists every instruction; this page lists only the
 gaps that matter.
@@ -13,16 +13,16 @@ In the table, *identical* says whether the result stays the same bit for bit.
 
 | # | Gap | Kind | Identical | Expected gain |
 |---|---|---|---|---|
-| 1 | `f32` and mixed inputs of the 16x16x16 instruction | compiler | no for `f32`, yes for `f16` x `bf16` | 45 TFLOP/s in place of 12.3 (measured) |
+| 1 | `f32` and mixed inputs of the 16x16x16 instruction | done | no for `f32`, yes for `f16` x `bf16` | 45 TFLOP/s in place of 12.3 (measured) |
 | 2 | Dispatches encoded by the GPU | compiler and runtime | yes | at most 7.6% of an MTP step (derived) |
 | 3 | 16x16x16 as a shape of its own | emulated | yes, expected | unknown; large per site, few hot sites |
-| 4 | Transpose flags | compiler | yes, expected | unknown |
-| 5 | `bf16` rounding in one instruction | emulated | no: subnormal results | at most 2% of a large product (derived) |
-| 6 | 16-bit sums | compiler | no | unknown |
-| 7 | `maxnumf` without `nnan` and `nsz` | no kernel uses it | only without NaN and -0 | unknown, small |
-| 8 | 4-bit tensors | compiler and runtime | no | unknown; probably none for GGUF blocks |
-| 9 | `simd_broadcast` | emulated | yes | unknown |
-| 10 | `sinpi` and `cospi` | emulated | no | unknown, small |
+| 4 | Transpose flags | compiler | yes (measured) | one 4 KB copy per workgroup |
+| 5 | `bf16` rounding in one instruction | built | yes where the input is computed | at most 2% of prefill (derived) |
+| 6 | 16-bit sums | refuted | no | none: no faster (measured) |
+| 7 | `maxnumf` without `nnan` and `nsz` | partly built | only without NaN and -0 | 0.1% of prefill (derived) |
+| 8 | 4-bit tensors | compiler and runtime | no | 34.6 TFLOP/s (measured), below `bf16`; none for GGUF blocks |
+| 9 | `simd_broadcast` and clustered XOR | built | yes | at most 1% of prefill (derived) |
+| 10 | `sinpi` and `cospi` | emulated | no | small; error 2^-23.2 (measured) |
 | 11 | Unsigned 8-bit matrix inputs | compiler | yes | none for Qwen4 |
 | 12 | 8-bit matrix instruction | no kernel uses it | no | negative so far (measured) |
 | 13 | Operations that Loom rejects | compiler | - | none for Qwen4 |
@@ -35,14 +35,12 @@ In the table, *identical* says whether the result stays the same bit for bit.
 
 - **Apple:** all nine pairs of `f16`, `bf16` and `f32` inputs. The tensor library
   uses them with `f32` sums.
-- **Loom:** one type for both inputs, `f16` or `bf16`
-  (`arch/metal/records/matrix.c:67-73`, `emit/metal/air_kernel.c:3380-3470`).
+- **Loom:** all pairs of `f16`, `bf16` and `tf32` (`arch/metal/records/matrix.c`).
 - **Replaces:** the 8x8 instruction in the recurrence of the GDN prefill kernel
   (`gdn_chunk.loom`, 118 sites).
-- **State:** built on the branch `metal-f32-tensor-ops` (bd-28z.8.23.8). Do not
-  start it again.
+- **State:** in the compiler since baa0145dbf (bd-28z.8.23.8). No kernel uses it.
 - **Catch, measured:** the hardware truncates `f32` inputs to 11 significant bits.
-  The branch therefore asks for an explicit `tf32` type and leaves plain `f32` on
+  The compiler therefore asks for an explicit `tf32` type and leaves plain `f32` on
   the 8x8 instruction. This changes results, so it fits only where 11 bits are
   enough, or with each input split in two.
 - **Rate, measured** (two rounds of `f32top/rate_20261206-100231`, 171.8 GFLOP per
@@ -68,7 +66,8 @@ In the table, *identical* says whether the result stays the same bit for bit.
   no way to ask.
 - **Replaces:** a second, transposed copy of K in threadgroup memory (4 KB each
   for K and Q per workgroup) in the planned GDN kernel (bd-28z.8.23.8, 17:59).
-- **Identical:** expected, since the same products are added. Probe 1 checks it.
+- **Identical:** yes. Both flags transpose, 256 of 256 elements in every type tried
+  (probe 1).
 
 ### 6. 16-bit sums
 
@@ -79,7 +78,8 @@ In the table, *identical* says whether the result stays the same bit for bit.
   sums. Registers may matter: four 32x32 tiles per SIMD-group ran at 12 TFLOP/s
   against 37 for one (measured, bd-28z.8.7.7).
 - **Catch:** every step rounds to 16 bits, so long sums lose accuracy.
-- **Probes** 1 and 2.
+- **Measured:** the same layout and rate as `f32` sums: 66.20 and 66.19 TFLOP/s for
+  `bf16` inputs. Only the registers could still pay.
 
 ### 8. 4-bit tensors
 
@@ -92,11 +92,14 @@ In the table, *identical* says whether the result stays the same bit for bit.
   of 128 bytes, and it holds plain integers. A GGUF block has a scale for every 32
   or fewer elements of a row, so each block needs its own rescaling. That step
   already made the 8-bit instruction slower than `bf16` (gap 12).
-- **Probe** 5.
+- **Measured:** 34.6 TFLOP/s with exact results, half the rate of `bf16` in registers
+  (probe 5).
 
 ### 11. Unsigned 8-bit matrix inputs
 
 - **Apple:** `u8` on either side. **Loom:** `i8` only; `vector.mma` carries no sign.
+- **Measured:** exact, at the rate of signed bytes. Forms ending in `_saturate`
+  saturate the sum; all others wrap.
 - Qwen4's 8-bit weights are signed, so nothing uses it. Deferred in bd-28z.8.21.19.
 
 ### 13. Operations that Loom rejects
@@ -130,10 +133,12 @@ memory, waiting on a value, and orderings on atomics. Revisit after an upgrade.
   operations order -0 and +0 (`contracts.py:476-485`).
 - **Kernels:** 198 sites of `scalar.maxnumf` and `vector.maxnumf`, none with flags.
 - **Identical** where no operand is a NaN and the sign of a zero does not matter.
+- **State:** the branch `metal-native-conversions` skips the NaN step where both
+  operands are computed. Hot sites: `qsa_attention_prefill` and two others.
 
 ### 12. The 8-bit matrix instruction
 
-- It runs at 112 x 10^12 operations per second (measured, bd-28z.8.21.19). Only
+- It runs at 131.5 x 10^12 operations per second (measured). Only
   `q8_matrix_int8.loom` uses it, and no package does.
 - **Refuted for Q8_0:** with the rescaling of every 32-column block it reached 14
   to 28 x 10^12; the `bf16` kernels reach 38 to 56 (measured). Do not retry without
@@ -167,21 +172,29 @@ memory, waiting on a value, and orderings on atomics. Revisit after an upgrade.
   32 x 10 = 320 operations per tile. With an inner size of 2048, the 64 products of
   a tile leave room for 64 x 250 = 16,000 other instructions. 320 / 16,000 = 2%,
   and less if several elements share an instruction.
-- **Probe** 4 measures both forms. Using the native form needs proof that no
-  subnormal `bf16` value matters, or a flag on the operation.
+- **Measured** (probe 4): native 5.70 x 10^12 per second, integer 0.85.
+- **State:** the branch `metal-native-conversions` uses the native form for inputs
+  computed by `f32` arithmetic, which are never subnormal, and under `daz`. The
+  integer form was deliberate (61a2236dab) and stays for all other inputs.
 
 ### 9. `simd_broadcast`
 
 - **Loom:** a general shuffle (`air_kernel.c:3973`), because the lane may vary. A
   broadcast from a constant lane could use `air.simd_broadcast`.
-- **Kernels:** 68 sites. **Probe** 4.
+- **Kernels:** 68 sites; hot ones in `route_top10` and `qsa_attention_prefill` only.
+- **Measured** (probe 4): broadcast 3.16 x 10^12 per second, XOR 3.01, shuffle 0.66.
+- **State:** the branch `metal-native-conversions` uses it for constant lanes, and
+  `air.simd_shuffle_xor` for XOR inside clusters, which `gdn_recur_window_r1w8` does
+  four times per token.
 
 ### 10. `sinpi` and `cospi`
 
 - **Loom:** `sinturnsf` is a polynomial of about 35 operations. `sinturns(x)` equals
   `sinpi(2x)`.
 - **Kernels:** 12 sites, in the rotary position embedding. Its accuracy matters
-  there: the fast sine was too coarse. **Probe** 6.
+  there: the fast sine was too coarse.
+- **Measured** (probe 6): error 2^-23.19, fast and precise alike, at 1.29 x 10^12 per
+  second.
 
 ### 14. Small emulations with a native form
 
@@ -207,4 +220,4 @@ bd-28z.8.23.5.
 ## Probes
 
 The probes are in the job directory, `isa_probes`; `PROBES.txt` there gives the
-commands in order. None has been run.
+commands in order, and `out` there holds the results.

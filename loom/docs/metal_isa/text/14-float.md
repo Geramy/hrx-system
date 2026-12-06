@@ -298,6 +298,7 @@ air: T @air.sincos.T(T x, T* cosine)
 air: T @air.sinpi.T(T x)
 msl: `sin`, `cos`, `tan`, `sincos`, `sinpi`, `cospi`, `tanpi`
 loom: `scalar.sinf<afn>`, `scalar.cosf<afn>`, `scalar.tanf<afn>`
+rate: 1.3 x 10^12 per second for `sinpi`
 covers: air.(fast_)?(sin|cos|tan|sincos|sinpi|cospi|tanpi)
 examples: msl/float_trig.metal loom/float_trig.loom
 ---

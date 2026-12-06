@@ -6,8 +6,8 @@ All numbers were measured on an M5 Max with 40 GPU cores.
 
 !figure rates_chart: Peak rates, in 10^12 operations per second
 
-Matrix instructions are four times as fast as ordinary `f32` arithmetic with
-`f16` inputs, and 7.5 times with 8-bit integers. `bf16` is a storage format:
+Matrix instructions are over four times as fast as ordinary `f32` arithmetic with
+16-bit inputs, and nine times with 8-bit integers. `bf16` is a storage format:
 convert it or feed it to a matrix instruction, but do not compute with it. The
 16x16x16 instruction is as fast with `f32` inputs as with `f16`, but uses only 11
 bits of them.
@@ -23,7 +23,7 @@ Four rules keep the neural accelerator busy:
 - **Step K by 32 or more.** Steps of 16 cost 5 to 25%.
 - **One tile per SIMD-group.** With tiles kept in registers, one 32x32 tile
   reached 37 TFLOP/s, two tiles 29, and four tiles 12.
-- **Mind the loads.** At 60 TFLOP/s, the core can execute only about 250 other
+- **Mind the loads.** At full speed, the core can execute only about 250 other
   instructions per SIMD-group for each 32x32x32 product. Unpacking quantized
   weights can take more. If the weights are used for many rows, unpack them once
   into threadgroup memory: in one kernel this was 1.3 to 1.5 times faster.

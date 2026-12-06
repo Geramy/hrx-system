@@ -23,32 +23,37 @@ part of the tiles and gets its part of the result. See
 title: 16x16x16 multiply-accumulate, floating point
 air: <8 x C> @air.simdgroup_matrix_16x16x16_multiply_accumulate.f.f.v8C.v8A.v8B.v8C(<8 x A> a, i1 transpose_a, <8 x B> b, i1 transpose_b, <8 x C> c)
 msl: `matmul2d` uses it
-loom: `vector.mma` with `vector.fragment` operands; `f16` or `bf16` inputs of one type, `f32`, `f16` or `bf16` sums
+loom: `vector.mma` with `vector.fragment` operands; `f16`, `bf16` and `tf32` inputs, `f32` sums; also `f16` or `bf16` sums if both inputs have that type
 types: *A*, *B* and *C* are `f16`, `bf16` or `f32`, in any combination
 since: Apple10; macOS 26
-rate: 60.1 TFLOP/s for `f16` inputs with `f32` sums. `f32` inputs and mixed inputs are as fast as `f16`
+rate: 66.2 TFLOP/s, whatever the types
 covers: air.simdgroup_matrix_16x16x16_multiply_accumulate air.supports_family
 also: 16x16x16, neural accelerator, air.supports_family
-examples: loom/mma_16x16x32_f16.loom loom/mma_16x16x32_bf16.loom air/mma16_f32.ll air/mma16_bf16_f32.ll air/mma16_f16_f16.ll
+examples: loom/mma_16x16x32_f16.loom loom/mma_16x16x32_bf16.loom loom/mma_16x16x32_tf32.loom air/mma16_f32.ll air/mma16_bf16_f32.ll air/mma16_f16_f16.ll air/mma16_transpose.ll
 ---
 Multiplies two 16x16 tiles and adds the product to a third. Each lane holds eight
 elements of each tile.
 @op
 for each m, n in 0 to 15
   C[m][n] = C[m][n] + sum over k in 0 to 15 of A[m][k] * B[k][n]
+
+transpose_a: A[k][m] in place of A[m][k]
+transpose_b: B[n][k] in place of B[k][n]
 @notes
 - **`f32` inputs lose precision.** The instruction cuts each to 11 significant
   bits, toward zero, before it multiplies. The sums keep full `f32` precision, and
   `f16` and `bf16` inputs are exact. For exact `f32` inputs, use the
   [8x8 instruction](#i-sgm8-mma).
-- The transpose flags must be constants. Loom passes false; what true does is
-  unspecified.
+- Loom calls the shortened type `tf32`, and a kernel must ask for it: the fragment
+  takes the `f32` bits as `i32` and names `tf32` in its schema. A plain `f32`
+  fragment is never shortened.
+- The transpose flags must be constants. Loom always passes false.
 - Larger products take several calls. Loom writes a 32x32x32 product as eight.
 - All 32 lanes must be active. The instruction does not exist before Apple10; a
   kernel for several families tests `air.supports_family(i32 1010)` first.
 - Loom converts the sums to `f32` and back if the accumulator is `f16` or `bf16`.
-  The instruction itself also takes 16-bit sums.
-- The [element layout](#lane-layouts) of 16-bit sums is unspecified.
+  The instruction itself also takes 16-bit sums. They are no faster, and every
+  call rounds them.
 @end
 
 @entry mma16-int
@@ -58,7 +63,7 @@ msl: `matmul2d` uses it
 loom: `vector.mma` on `i8` fragments with `i32` sums
 types: 8-bit inputs, signed or unsigned (`.s` or `.u` for each); `i32` sums
 since: Apple10; macOS 26
-rate: 112 x 10^12 operations per second, counting a multiply-add as two
+rate: 131.5 x 10^12 operations per second, counting a multiply-add as two, in all versions
 covers: air.simdgroup_matrix_16x16x16_widening_multiply_accumulate air.simdgroup_matrix_16x16x16_(fast_|widening_)?multiply_accumulate(_saturate)?
 examples: loom/mma_16x16x32_i8.loom air/mma16_u8_i8.ll
 ---
@@ -67,14 +72,16 @@ Multiplies two tiles of bytes and adds the exact products to 32-bit sums.
 for each m, n in 0 to 15
   C[m][n] = C[m][n] + sum over k in 0 to 15 of A[m][k] * B[k][n]
 @notes
-- The sums wrap around. They cannot overflow before 131,072 products of signed
-  bytes have been added.
+- The sums wrap around. Signed bytes cannot overflow them before 131,072 products
+  have been added, unsigned bytes not before 33,026.
 - Twice as fast as `f16`, but only if little else happens: a kernel that rescales
   the sums of each 32-column block to floating point reached 14 to 28 x 10^12
   operations per second.
-- The GPU compiler also accepts versions named `multiply_accumulate` and
-  `fast_multiply_accumulate`, and all three with the ending `_saturate`. Apple
-  does not document how they differ.
+- Versions named `multiply_accumulate` and `fast_multiply_accumulate` give the same
+  results.
+- With the ending `_saturate`, sums that overflow stop at the largest or smallest
+  `i32`.
+- Both flags transpose, as in the floating-point form.
 @end
 
 @entry sgm8-mma

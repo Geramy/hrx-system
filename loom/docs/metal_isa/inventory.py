@@ -312,7 +312,14 @@ def loom_names() -> dict[str, list[int]]:
     return dict(found)
 
 
-NUMERIC = {"F16": "f16", "BF16": "bf16", "F32": "f32", "I8": "i8", "I32": "i32"}
+NUMERIC = {
+    "F16": "f16",
+    "BF16": "bf16",
+    "F32": "f32",
+    "TF32": "f32",
+    "I8": "i8",
+    "I32": "i32",
+}
 
 
 def loom_matrix_types() -> list[tuple[str, str, str, str]]:

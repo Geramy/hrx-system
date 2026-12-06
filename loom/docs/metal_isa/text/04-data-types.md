@@ -81,8 +81,8 @@ row = (lane / 2) % 4 + 4 * (lane / 16) + 8 * (e / 4)  // e = 0 to 7
 col = 4 * (lane % 2) + 8 * ((lane / 8) % 2) + e % 4
 ```
 
-The left input, the right input and the sum use the same layout, for `f16`,
-`bf16`, `f32`, `i8` inputs and `f32`, `i32` sums.
+The left input, the right input and the sum use the same layout, whatever their
+types.
 
 ### Larger tiles
 

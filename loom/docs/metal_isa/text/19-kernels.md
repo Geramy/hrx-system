@@ -11,9 +11,9 @@ library.
 |---|---|---|---|
 | `f16` | [yes](#kernel-loom-f16) | [yes](#kernel-msl) | Fastest floating-point form |
 | `bf16` | [yes](#kernel-loom-bf16) | [yes](#kernel-msl) | Wider range than `f16`, fewer digits |
-| `f32` | no | [yes](#kernel-msl) | Full precision on the 8x8 instruction; see [matmul2d](#i-matmul2d) |
+| `f32` | [`tf32` tiles](#i-mma16-float) | [yes](#kernel-msl) | Full precision on the 8x8 instruction; see [matmul2d](#i-matmul2d) |
 | `i8` | [yes](#kernel-loom-i8) | [yes](#kernel-msl) | Exact 32-bit sums |
-| `i4` | no | [yes](#kernel-msl) | Needs a tensor that the host made |
+| `i4` | no | [yes](#kernel-msl) | 34.6 TFLOP/s; needs a tensor that the host made |
 
 ## Loom: f16 {#kernel-loom-f16}
 

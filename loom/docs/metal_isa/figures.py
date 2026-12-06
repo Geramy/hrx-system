@@ -450,15 +450,15 @@ def _bars(rows, top_value, unit, width=640) -> str:
 def rates_chart() -> str:
     return _bars(
         [
-            ("i8 x i8, 16x16x16, i32 sums", 112.0, "112.0"),
-            ("f16 x f16, 16x16x16, f32 sums", 60.1, "60.1"),
+            ("8-bit integers, 16x16x16", 131.5, "131.5"),
+            ("f16 and bf16, 16x16x16", 66.2, "66.2"),
             ("f16 multiply-add, vectors of 2", 21.7, "21.7"),
             ("f16 multiply-add, scalar", 16.14, "16.1"),
             ("f32 multiply-add, scalar", 14.9, "14.9"),
             ("f32 x f32, 8x8x8", 12.3, "12.3"),
             ("bf16 arithmetic", 1.97, "2.0"),
         ],
-        112.0,
+        131.5,
         "T/s",
     )
 

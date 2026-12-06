@@ -11,8 +11,8 @@ Apple ships 351 compute families; Loom emits 85 of them.
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
-| Grid and threadgroup position | (`air.dispatch_threads_per_threadgroup`), (`air.get_dispatch_local_size`), (`air.get_dispatch_threads_per_threadgroup`), (`air.thread_index_in_threadgroup`), `air.thread_position_in_grid`, `air.thread_position_in_threadgroup` and 4 more | 56, 58, 60, 62, 64 | `kernel.workitem.dispatch.id`, `kernel.workitem.id`, `kernel.workgroup.id`, `kernel.workgroup.size`, `kernel.workgroup.count` | 16-bit or 32-bit unsigned integers, with one, two or three elements | all | `kernel.workgroup.count` 383, `kernel.workgroup.id` 1131, `kernel.workgroup.size` 8, `kernel.workitem.id` 469 | not measured |
-| SIMD-group position | (`air.dispatch_quadgroups_per_threadgroup`), (`air.dispatch_simdgroups_per_threadgroup`), (`air.get_dispatch_quadgroups_per_threadgroup`), (`air.get_dispatch_simdgroups_per_threadgroup`), (`air.get_quadgroup_index_in_threadgroup`), (`air.get_quadgroups_per_threadgroup`) and 15 more | 66, 68, 70, 72 | `kernel.subgroup.lane.id`, `kernel.subgroup.id`, `kernel.subgroup.size`, `kernel.subgroup.count` | 16-bit or 32-bit unsigned integer | all | `kernel.subgroup.count` 14, `kernel.subgroup.id` 687, `kernel.subgroup.lane.id` 811 | not measured |
+| Grid and threadgroup position | (`air.dispatch_threads_per_threadgroup`), (`air.get_dispatch_local_size`), (`air.get_dispatch_threads_per_threadgroup`), (`air.thread_index_in_threadgroup`), `air.thread_position_in_grid`, `air.thread_position_in_threadgroup` and 4 more | 56, 58, 60, 62, 64 | `kernel.workitem.dispatch.id`, `kernel.workitem.id`, `kernel.workgroup.id`, `kernel.workgroup.size`, `kernel.workgroup.count` | 16-bit or 32-bit unsigned integers, with one, two or three elements | all | `kernel.workgroup.count` 385, `kernel.workgroup.id` 1141, `kernel.workgroup.size` 8, `kernel.workitem.id` 469 | not measured |
+| SIMD-group position | (`air.dispatch_quadgroups_per_threadgroup`), (`air.dispatch_simdgroups_per_threadgroup`), (`air.get_dispatch_quadgroups_per_threadgroup`), (`air.get_dispatch_simdgroups_per_threadgroup`), (`air.get_quadgroup_index_in_threadgroup`), (`air.get_quadgroups_per_threadgroup`) and 15 more | 66, 68, 70, 72 | `kernel.subgroup.lane.id`, `kernel.subgroup.id`, `kernel.subgroup.size`, `kernel.subgroup.count` | 16-bit or 32-bit unsigned integer | all | `kernel.subgroup.count` 14, `kernel.subgroup.id` 693, `kernel.subgroup.lane.id` 819 | not measured |
 | Function constant | (`air.function_constant`), (`air.is_function_constant_defined`) | no | no | Scalars and vectors of integer, floating-point and `bool` types | all | none | not measured |
 | Visible function table | (`air.get_function_pointer_visible_function_table`) | no | no |  | all | none | not measured |
 | Encode dispatches on the GPU | (`air.clear_barrier_compute_command`), (`air.concurrent_dispatch_threadgroups_compute_command`), (`air.concurrent_dispatch_threads_compute_command`), (`air.copy_compute_command`), (`air.dispatch_threadgroups_compute_command`), (`air.reset_compute_command`) and 6 more | no | no |  | MSL 2.3 | none | not measured |
@@ -22,9 +22,9 @@ Apple ships 351 compute families; Loom emits 85 of them.
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
-| Load and store | LLVM | LLVM | `vector.load`, `vector.store`, `view.load`, `view.store` | All register types; vectors of 1, 2, 3, 4, 8 or 16 elements | all | `vector.load` 11530, `vector.store` 3680, `view.load` 5743, `view.store` 3157 | not measured |
-| Load with low alignment | LLVM | LLVM | `vector.load` from a view with `align(N)` | As load and store | all | `vector.load` 11530 | not measured |
-| Threadgroup memory | LLVM | LLVM | `buffer.alloca<workgroup>` and the usual loads and stores | As load and store | all | `buffer.alloca<workgroup>` 665 | not measured |
+| Load and store | LLVM | LLVM | `vector.load`, `vector.store`, `view.load`, `view.store` | All register types; vectors of 1, 2, 3, 4, 8 or 16 elements | all | `vector.load` 11847, `vector.store` 3768, `view.load` 5765, `view.store` 3161 | not measured |
+| Load with low alignment | LLVM | LLVM | `vector.load` from a view with `align(N)` | As load and store | all | `vector.load` 11847 | not measured |
+| Threadgroup memory | LLVM | LLVM | `buffer.alloca<workgroup>` and the usual loads and stores | As load and store | all | `buffer.alloca<workgroup>` 667 | not measured |
 | Coherent load and store | (`air.load.device_coherent`), (`air.load.system_coherent`), (`air.load.threadgroup_coherent`), (`air.memcpy.coherent`), (`air.store.device_coherent`), (`air.store.system_coherent`) and 1 more | no | no | Integers and floating point | MSL 3.2 | none | not measured |
 | Test a generic pointer | (`air.get_thread_pointer`), (`air.is_device_pointer`), (`air.is_thread_pointer`), (`air.is_threadgroup_pointer`) | no | no |  | MSL 4.1, macOS 27 | none | not measured |
 
@@ -32,16 +32,16 @@ Apple ships 351 compute families; Loom emits 85 of them.
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
-| Threadgroup barrier | `air.wg.barrier` | 920, 3991 | `kernel.barrier<workgroup>` for threadgroup memory, `kernel.barrier<global>` for device memory |  | all | `kernel.barrier<global>` 6, `kernel.barrier<workgroup>` 1508 | not measured |
-| SIMD-group barrier | `air.simdgroup.barrier` | 3993 | `kernel.barrier<workgroup> scope(subgroup)` |  | all | `kernel.barrier<workgroup>` 1508 | not measured |
-| Fence | `air.atomic.fence` | 705, 2019, 4759 | the ordering of a `view.atomic` operation, such as `{ordering = acq_rel}` |  | MSL 3.2 | none | not measured |
+| Threadgroup barrier | `air.wg.barrier` | 920, 4014 | `kernel.barrier<workgroup>` for threadgroup memory, `kernel.barrier<global>` for device memory |  | all | `kernel.barrier<global>` 6, `kernel.barrier<workgroup>` 1528 | not measured |
+| SIMD-group barrier | `air.simdgroup.barrier` | 4016 | `kernel.barrier<workgroup> scope(subgroup)` |  | all | `kernel.barrier<workgroup>` 1528 | not measured |
+| Fence | `air.atomic.fence` | 705, 2019, 4782 | the ordering of a `view.atomic` operation, such as `{ordering = acq_rel}` |  | MSL 3.2 | none | not measured |
 | Atomic load and store | `air.atomic.load`, `air.atomic.store` | 1005, 2073, 2083 | `view.atomic.load`, `view.atomic.store` | `i32`, `u32`, `f32`, `bool`; `global` for device memory, `local` for threadgroup memory | all | `view.atomic.load` 5, `view.atomic.store` 4 | not measured |
-| Atomic exchange | `air.atomic.xchg` | 887, 2306, 3864 | `view.atomic.rmw<xchgi>` | `i32`, `u32`, `f32`, `bool` | all | none | not measured |
+| Atomic exchange | `air.atomic.xchg` | 887, 2306, 3887 | `view.atomic.rmw<xchgi>` | `i32`, `u32`, `f32`, `bool` | all | none | not measured |
 | Atomic compare and exchange | `air.atomic.cmpxchg.weak` | 2116, 2117 | `view.atomic.cmpxchg` | `i32`, `u32`, `f32`, `bool` | all | `view.atomic.cmpxchg` 3 | not measured |
-| Atomic add and subtract | `air.atomic.add`, `air.atomic.sub` | 987, 3846, 3848 | `view.atomic.rmw<addi>`, `view.atomic.reduce<addf>` | `i32`, `u32`; `f32` in device memory | all | `view.atomic.rmw<addi>` 47 | not measured |
-| Atomic minimum and maximum | `air.atomic.max`, `air.atomic.min` | 3850, 3852, 3854, 3856 | `view.atomic.reduce<minsi>`, `view.atomic.reduce<maxui>` | `i32`, `u32` | all | none | not measured |
-| 64-bit atomic minimum and maximum | `air.atomic.max`, `air.atomic.min` | 3850, 3852, 3854, 3856 | `view.atomic.reduce<maxui>` on `i64` | `u64` in device memory | all | none | not measured |
-| Atomic and, or, xor | `air.atomic.and`, `air.atomic.or`, `air.atomic.xor` | 3858, 3860, 3862 | `view.atomic.reduce<andi>`, `view.atomic.reduce<ori>`, `view.atomic.reduce<xori>` | `i32`, `u32` | all | none | not measured |
+| Atomic add and subtract | `air.atomic.add`, `air.atomic.sub` | 987, 3869, 3871 | `view.atomic.rmw<addi>`, `view.atomic.reduce<addf>` | `i32`, `u32`; `f32` in device memory | all | `view.atomic.rmw<addi>` 47 | not measured |
+| Atomic minimum and maximum | `air.atomic.max`, `air.atomic.min` | 3873, 3875, 3877, 3879 | `view.atomic.reduce<minsi>`, `view.atomic.reduce<maxui>` | `i32`, `u32` | all | none | not measured |
+| 64-bit atomic minimum and maximum | `air.atomic.max`, `air.atomic.min` | 3873, 3875, 3877, 3879 | `view.atomic.reduce<maxui>` on `i64` | `u64` in device memory | all | none | not measured |
+| Atomic and, or, xor | `air.atomic.and`, `air.atomic.or`, `air.atomic.xor` | 3881, 3883, 3885 | `view.atomic.reduce<andi>`, `view.atomic.reduce<ori>`, `view.atomic.reduce<xori>` | `i32`, `u32` | all | none | not measured |
 | Wait for and wake a thread | (`air.atomic.notify.all.simdgroup`), (`air.atomic.notify.one.simdgroup`), (`air.atomic.wait.simdgroup`), (`air.atomic.wait_with_predicate.simdgroup`), (`air.simdgroup_atomic.global.notify`), (`air.simdgroup_atomic.wait`) | no | no |  | MSL 4.1, macOS 27 | none | not measured |
 | Yield | (`air.yield_simdgroup`) | no | no |  | MSL 4.1, macOS 27 | none | not measured |
 
@@ -50,20 +50,20 @@ Apple ships 351 compute families; Loom emits 85 of them.
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
 | Add, subtract, multiply | LLVM | LLVM | `scalar.addi`, `scalar.subi`, `scalar.muli`, and the same names in `vector` and `index` |  | all | `scalar.addi` 661, `scalar.muli` 237, `scalar.subi` 399 | not measured |
-| Divide and remainder | LLVM | LLVM | `scalar.divsi`, `scalar.divui`, `scalar.remsi`, `scalar.remui`, `index.div`, `index.rem` |  | all | `index.div` 5332, `index.rem` 3277, `scalar.divui` 197, `scalar.remui` 30 | not measured |
-| Logic and shifts | LLVM | LLVM | `scalar.andi`, `scalar.ori`, `scalar.xori`, `scalar.shli`, `scalar.shrsi`, `scalar.shrui` |  | all | `scalar.andi` 2242, `scalar.ori` 1008, `scalar.shli` 574, `scalar.shrsi` 3, `scalar.shrui` 720, `scalar.xori` 176 | not measured |
+| Divide and remainder | LLVM | LLVM | `scalar.divsi`, `scalar.divui`, `scalar.remsi`, `scalar.remui`, `index.div`, `index.rem` |  | all | `index.div` 5415, `index.rem` 3339, `scalar.divui` 205, `scalar.remui` 30 | not measured |
+| Logic and shifts | LLVM | LLVM | `scalar.andi`, `scalar.ori`, `scalar.xori`, `scalar.shli`, `scalar.shrsi`, `scalar.shrui` |  | all | `scalar.andi` 2249, `scalar.ori` 1008, `scalar.shli` 574, `scalar.shrsi` 3, `scalar.shrui` 720, `scalar.xori` 176 | not measured |
 | Compare and select | LLVM | LLVM | `scalar.cmpi`, `scalar.select`, `vector.cmpi`, `vector.select` | Integers and vectors; `select` also takes floating point | all | `scalar.cmpi` 2084, `vector.cmpi` 55, `vector.select` 960 | not measured |
-| Minimum and maximum | `air.max`, `air.min` | 3565, 3568, 3571, 3574 | `scalar.minsi`, `scalar.maxsi`, `scalar.minui`, `scalar.maxui`, and the same names in `vector` |  | all | `scalar.maxsi` 12, `scalar.maxui` 256, `scalar.minsi` 6, `scalar.minui` 106 | not measured |
+| Minimum and maximum | `air.max`, `air.min` | 3588, 3591, 3594, 3597 | `scalar.minsi`, `scalar.maxsi`, `scalar.minui`, `scalar.maxui`, and the same names in `vector` |  | all | `scalar.maxsi` 12, `scalar.maxui` 256, `scalar.minsi` 6, `scalar.minui` 106 | not measured |
 | Minimum, median and maximum of three | (`air.max3`), (`air.median3`), (`air.min3`) | no | no |  | all | none | not measured |
 | Clamp | (`air.clamp`) | no | no |  | all | none | not measured |
-| Absolute value and difference | `air.abs`, (`air.abs_diff`) | 3593 | `scalar.absi` |  | all | none | not measured |
+| Absolute value and difference | `air.abs`, (`air.abs_diff`) | 3616 | `scalar.absi` |  | all | none | not measured |
 | Saturating add and subtract | (`air.add_sat`), (`air.sub_sat`) | no | no |  | all | none | not measured |
 | Average | (`air.hadd`), (`air.rhadd`) | no | no |  | all | none | not measured |
-| High half of a product | `air.mul_hi` | 3577, 3580 | no |  | all | none | not measured |
+| High half of a product | `air.mul_hi` | 3600, 3603 | no |  | all | none | not measured |
 | Multiply high and add, multiply and add with saturation | (`air.mad_hi`), (`air.mad_sat`) | no | no |  | all | none | not measured |
 | 24-bit multiply | (`air.mad24`), (`air.mul24`) | no | no | `i32`, `u32` | all | none | not measured |
-| Count bits | `air.clz`, `air.ctz`, `air.popcount` | 3583, 3586, 3588 | `scalar.ctlzi`, `scalar.cttzi`, `scalar.ctpopi` |  | all | `scalar.ctlzi` 6, `scalar.ctpopi` 32, `scalar.cttzi` 24 | not measured |
-| Reverse bits | `air.reverse_bits` | 3590 | no |  | all | none | not measured |
+| Count bits | `air.clz`, `air.ctz`, `air.popcount` | 3606, 3609, 3611 | `scalar.ctlzi`, `scalar.cttzi`, `scalar.ctpopi` |  | all | `scalar.ctlzi` 6, `scalar.ctpopi` 32, `scalar.cttzi` 24 | not measured |
+| Reverse bits | `air.reverse_bits` | 3613 | no |  | all | none | not measured |
 | Rotate | (`air.rotate`) | no | `scalar.rotli`, `scalar.rotri`, as two shifts |  | all | none | not measured |
 | Extract and insert bits | (`air.extract_bits`), (`air.insert_bits`) | no | `scalar.bitfield.extractu`, `scalar.bitfield.extracts`, `vector.bitunpacku`, as shifts and masks |  | all | none | not measured |
 | Interleave bits | (`air.deinterleave`), (`air.interleave`) | no | no | 16, 32 and 64-bit results from two values of half the width | MSL 4.1, macOS 27 | none | not measured |
@@ -72,32 +72,32 @@ Apple ships 351 compute families; Loom emits 85 of them.
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
-| Add, subtract, multiply, divide | LLVM | LLVM | `scalar.addf`, `scalar.subf`, `scalar.mulf`, `scalar.divf`, and the same names in `vector` | `f16`, `f32`, `bf16` | all | `scalar.addf` 2729, `scalar.divf` 1195, `scalar.mulf` 1997, `scalar.subf` 167 | not measured |
-| Multiply and add | `air.fma` | 3660 | `scalar.fmaf`, `vector.fmaf` |  | all | `scalar.fmaf` 548, `vector.fmaf` 976 | 14.9 TFLOP/s for `f32`; 16.1 for scalar `f16`; 21.7 for `f16` vectors of two |
+| Add, subtract, multiply, divide | LLVM | LLVM | `scalar.addf`, `scalar.subf`, `scalar.mulf`, `scalar.divf`, and the same names in `vector` | `f16`, `f32`, `bf16` | all | `scalar.addf` 2805, `scalar.divf` 1263, `scalar.mulf` 2061, `scalar.subf` 167 | not measured |
+| Multiply and add | `air.fma` | 3683 | `scalar.fmaf`, `vector.fmaf` |  | all | `scalar.fmaf` 548, `vector.fmaf` 990 | 14.9 TFLOP/s for `f32`; 16.1 for scalar `f16`; 21.7 for `f16` vectors of two |
 | Dot product | (`air.dot`) | no | `vector.dotf`, as a multiplication and a chain of additions | `f16`, `f32`; vectors of 2, 3, 4 | all | `vector.dotf` 6 | not measured |
 | Compare | (`air.all`), (`air.any`) | no | `scalar.cmpf`, `vector.cmpf` |  | all | `scalar.cmpf` 180 | not measured |
-| Minimum and maximum | (`air.fast_fmax`), (`air.fast_fmin`), `air.fmax`, `air.fmin` | 3626, 3630, 3633 | `scalar.minnumf`, `scalar.maxnumf`, `scalar.minimumf`, `scalar.maximumf` |  | all | `scalar.maxnumf` 276, `scalar.minnumf` 16 | not measured |
+| Minimum and maximum | (`air.fast_fmax`), (`air.fast_fmin`), `air.fmax`, `air.fmin` | 3649, 3653, 3656 | `scalar.minnumf`, `scalar.maxnumf`, `scalar.minimumf`, `scalar.maximumf` |  | all | `scalar.maxnumf` 276, `scalar.minnumf` 16 | not measured |
 | Minimum, median and maximum of three | (`air.fast_fmax3`), (`air.fast_fmedian3`), (`air.fast_fmin3`), (`air.fmax3`), (`air.fmedian3`), (`air.fmin3`) | no | no |  | all | none | not measured |
 | Clamp and saturate | (`air.clamp`), (`air.fast_clamp`), (`air.fast_saturate`), (`air.saturate`) | no | `scalar.clampf`, as compare and select |  | all | none | not measured |
-| Absolute value and sign | `air.fabs`, (`air.fast_fabs`), (`air.sign`) | 3642 | `scalar.absf`, `scalar.signf`, `vector.absf` |  | all | `scalar.absf` 6, `vector.absf` 8 | not measured |
-| Round to an integer | `air.ceil`, (`air.fast_ceil`), (`air.fast_floor`), (`air.fast_rint`), (`air.fast_round`), (`air.fast_trunc`) and 4 more | 1692, 3645, 3648, 3651, 3654 | `scalar.floorf`, `scalar.ceilf`, `scalar.truncf`, `scalar.roundevenf`, `scalar.roundf` |  | all | `scalar.ceilf` 2, `scalar.floorf` 16 | not measured |
+| Absolute value and sign | `air.fabs`, (`air.fast_fabs`), (`air.sign`) | 3665 | `scalar.absf`, `scalar.signf`, `vector.absf` |  | all | `scalar.absf` 6, `vector.absf` 8 | not measured |
+| Round to an integer | `air.ceil`, (`air.fast_ceil`), (`air.fast_floor`), (`air.fast_rint`), (`air.fast_round`), (`air.fast_trunc`) and 4 more | 1692, 3668, 3671, 3674, 3677 | `scalar.floorf`, `scalar.ceilf`, `scalar.truncf`, `scalar.roundevenf`, `scalar.roundf` |  | all | `scalar.ceilf` 2, `scalar.floorf` 16 | not measured |
 | Remainder and fraction | (`air.fast_fmod`), (`air.fast_fract`), (`air.fmod`), (`air.fract`) | no | no |  | all | none | not measured |
 | Exponent and neighbors | (`air.fast_ldexp`), (`air.frexp`), (`air.ilogb`), (`air.ldexp`), (`air.nextafter`) | no | `scalar.ldexpf`, `scalar.frexpf`, as integer operations |  | all | none | not measured |
 | Mix | (`air.mix`) | no | no |  | all | none | not measured |
-| Square root | `air.fast_rsqrt`, `air.fast_sqrt`, `air.rsqrt`, `air.sqrt` | 4006, 4008 | `scalar.sqrtf`, `scalar.rsqrtf`, `vector.sqrtf`, `vector.rsqrtf` |  | all | `scalar.rsqrtf` 86, `scalar.sqrtf` 4 | not measured |
-| Exponential | `air.exp`, (`air.exp10`), `air.exp2`, `air.fast_exp`, (`air.fast_exp10`), `air.fast_exp2` | 3998, 4000 | `scalar.expf<afn>`, `scalar.exp2f`, and the same names in `vector` |  | all | `scalar.expf<afn>` 1161 | not measured |
-| Logarithm | `air.fast_log`, (`air.fast_log10`), `air.fast_log2`, `air.log`, (`air.log10`), `air.log2` | 4002, 4004 | `scalar.logf<afn>`, `scalar.log2f<afn>`, and the same names in `vector` |  | all | `scalar.logf<afn>` 10 | not measured |
-| Power | `air.fast_pow`, (`air.fast_powr`), `air.pow`, (`air.powr`) | 4018 | `scalar.powf<afn>` |  | all | none | not measured |
-| Sine, cosine, tangent | `air.cos`, (`air.cospi`), `air.fast_cos`, (`air.fast_cospi`), `air.fast_sin`, (`air.fast_sincos`) and 8 more | 4010, 4012, 4014 | `scalar.sinf<afn>`, `scalar.cosf<afn>`, `scalar.tanf<afn>` |  | all | `scalar.cosf<afn>` 4, `scalar.sinf<afn>` 4 | not measured |
+| Square root | `air.fast_rsqrt`, `air.fast_sqrt`, `air.rsqrt`, `air.sqrt` | 4029, 4031 | `scalar.sqrtf`, `scalar.rsqrtf`, `vector.sqrtf`, `vector.rsqrtf` |  | all | `scalar.rsqrtf` 86, `scalar.sqrtf` 4 | not measured |
+| Exponential | `air.exp`, (`air.exp10`), `air.exp2`, `air.fast_exp`, (`air.fast_exp10`), `air.fast_exp2` | 4021, 4023 | `scalar.expf<afn>`, `scalar.exp2f`, and the same names in `vector` |  | all | `scalar.expf<afn>` 1229 | not measured |
+| Logarithm | `air.fast_log`, (`air.fast_log10`), `air.fast_log2`, `air.log`, (`air.log10`), `air.log2` | 4025, 4027 | `scalar.logf<afn>`, `scalar.log2f<afn>`, and the same names in `vector` |  | all | `scalar.logf<afn>` 10 | not measured |
+| Power | `air.fast_pow`, (`air.fast_powr`), `air.pow`, (`air.powr`) | 4041 | `scalar.powf<afn>` |  | all | none | not measured |
+| Sine, cosine, tangent | `air.cos`, (`air.cospi`), `air.fast_cos`, (`air.fast_cospi`), `air.fast_sin`, (`air.fast_sincos`) and 8 more | 4033, 4035, 4037 | `scalar.sinf<afn>`, `scalar.cosf<afn>`, `scalar.tanf<afn>` |  | all | `scalar.cosf<afn>` 4, `scalar.sinf<afn>` 4 | 1.3 x 10^12 per second for `sinpi` |
 | Inverse trigonometric functions | (`air.acos`), (`air.asin`), (`air.atan`), (`air.atan2`), (`air.fast_acos`), (`air.fast_asin`) and 2 more | no | no |  | all | none | not measured |
-| Hyperbolic functions | (`air.acosh`), (`air.asinh`), (`air.atanh`), (`air.cosh`), (`air.fast_acosh`), (`air.fast_asinh`) and 6 more | 4016 | `scalar.tanhf<afn>`, `vector.tanhf<afn>` |  | all | `vector.tanhf<afn>` 4 | not measured |
+| Hyperbolic functions | (`air.acosh`), (`air.asinh`), (`air.atanh`), (`air.cosh`), (`air.fast_acosh`), (`air.fast_asinh`) and 6 more | 4039 | `scalar.tanhf<afn>`, `vector.tanhf<afn>` |  | all | `vector.tanhf<afn>` 4 | not measured |
 
 ## Conversion instructions
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
 | Integer to and from floating point | `air.convert` | 1819 | `scalar.sitofp`, `scalar.uitofp`, `scalar.fptosi`, `scalar.fptoui`, and the same names in `vector` | 8 to 64-bit integers, `f16`, `f32`, and vectors. The name holds the kind (`f`, `s` or `u`) and type of the result, then those of the input | all | `scalar.fptosi` 4, `scalar.fptoui` 12, `scalar.sitofp` 330, `scalar.uitofp` 112 | not measured |
-| Between floating-point types | `air.convert` | 1819 | `scalar.extf`, `scalar.fptrunc`, and the same names in `vector` | `f16`, `bf16`, `f32`, and vectors | all | `scalar.extf` 1377, `scalar.fptrunc` 1558 | not measured |
+| Between floating-point types | `air.convert` | 1819 | `scalar.extf`, `scalar.fptrunc`, and the same names in `vector` | `f16`, `bf16`, `f32`, and vectors | all | `scalar.extf` 1393, `scalar.fptrunc` 1626 | narrowing `f32` to `bf16`: 5.7 x 10^12 per second with `air.convert`, 0.85 x 10^12 with integer operations |
 | Between integer types | LLVM | LLVM | `scalar.extsi`, `scalar.extui`, `scalar.trunci`, and the same names in `vector` |  | all | `scalar.extui` 198, `scalar.trunci` 295 | not measured |
 | Reinterpret bits | LLVM | LLVM | `scalar.bitcast`, `vector.bitcast` | Any two types of the same total width | all | `scalar.bitcast` 72, `vector.bitcast` 1140 | not measured |
 | Normalized integers | (`air.pack.snorm.rgb10a2`), (`air.pack.snorm1x16`), (`air.pack.snorm1x8`), (`air.pack.snorm2x16`), (`air.pack.snorm2x8`), (`air.pack.snorm4x16`) and 30 more | no | no | `snorm4x8`, `unorm4x8`, `snorm2x16`, `unorm2x16`, `unorm10a2`, `unorm565` and others, to and from `f16` and `f32` | all | none | not measured |
@@ -107,17 +107,17 @@ Apple ships 351 compute families; Loom emits 85 of them.
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
-| Broadcast | (`air.simd_broadcast`), `air.simd_broadcast_first` | 3977 | `kernel.subgroup.broadcast`, `kernel.subgroup.broadcast.first` |  | all | `kernel.subgroup.broadcast` 74 | not measured |
-| Shuffle | `air.simd_shuffle` | 3953, 3975 | `kernel.subgroup.shuffle<index>` |  | all | none | 0.58 x 10^12 pairs of one shuffle and one `fma` per second, an eleventh of the rate of `fma` alone |
-| Shuffle up and down | `air.simd_shuffle_down`, `air.simd_shuffle_up` | 3957, 3959 | `kernel.subgroup.shuffle<up>`, `kernel.subgroup.shuffle<down>` |  | all | `kernel.subgroup.shuffle<down>` 4, `kernel.subgroup.shuffle<up>` 60 | not measured |
+| Broadcast | (`air.simd_broadcast`), `air.simd_broadcast_first` | 4000 | `kernel.subgroup.broadcast`, `kernel.subgroup.broadcast.first` |  | all | `kernel.subgroup.broadcast` 74 | 3.2 x 10^12 per second for `simd_broadcast`, five times as many as shuffles |
+| Shuffle | `air.simd_shuffle` | 3976, 3998 | `kernel.subgroup.shuffle<index>` |  | all | none | 0.66 x 10^12 per second, an eleventh of the rate of `fma` |
+| Shuffle up and down | `air.simd_shuffle_down`, `air.simd_shuffle_up` | 3980, 3982 | `kernel.subgroup.shuffle<up>`, `kernel.subgroup.shuffle<down>` |  | all | `kernel.subgroup.shuffle<down>` 4, `kernel.subgroup.shuffle<up>` 60 | not measured |
 | Rotate | (`air.simd_shuffle_rotate_down`), (`air.simd_shuffle_rotate_up`) | no | no |  | MSL 2.1 | none | not measured |
 | Shuffle and fill | (`air.simd_shuffle_and_fill_down`), (`air.simd_shuffle_and_fill_up`) | no | no |  | MSL 2.4; Apple7 | none | not measured |
-| Shuffle by exclusive or | `air.simd_shuffle_xor` | 3955 | `kernel.subgroup.shuffle<xor>` |  | all | `kernel.subgroup.shuffle<xor>` 934 | not measured |
-| Sum and product | `air.simd_product`, `air.simd_sum` | 3930, 3932 | `kernel.subgroup.reduce<addf>`, `kernel.subgroup.reduce<addi>`, `kernel.subgroup.reduce<mulf>`, `kernel.subgroup.reduce<muli>` |  | Apple7 | `kernel.subgroup.reduce<addf>` 301 | not measured |
-| Minimum and maximum | `air.simd_max`, `air.simd_min` | 2559, 3937, 3939 | `kernel.subgroup.reduce<minnumf>`, `kernel.subgroup.reduce<maxnumf>`, `kernel.subgroup.reduce<minsi>`, and others |  | Apple7 | `kernel.subgroup.reduce<maxnumf>` 13, `kernel.subgroup.reduce<minsi>` 2 | not measured |
-| And, or, xor | `air.simd_and`, `air.simd_or`, `air.simd_xor` | 3941, 3943, 3945 | `kernel.subgroup.reduce<andi>`, `kernel.subgroup.reduce<ori>`, `kernel.subgroup.reduce<xori>` | 8, 16 and 32-bit integers | Apple7 | none | not measured |
-| Prefix sum and product | (`air.simd_prefix_exclusive_product`), `air.simd_prefix_exclusive_sum`, (`air.simd_prefix_inclusive_product`), `air.simd_prefix_inclusive_sum` | 3947, 3950 | `kernel.subgroup.scan<addi>`, `kernel.subgroup.scan<addf>` |  | Apple7 | none | not measured |
-| Votes | (`air.simd_active_threads_mask`), `air.simd_all`, `air.simd_any`, `air.simd_ballot`, (`air.simd_is_first`), (`air.simd_vote_all`) and 1 more | 2743, 2821, 3985, 3987 | `kernel.subgroup.vote.ballot`, `kernel.subgroup.vote.any`, `kernel.subgroup.vote.all` |  | all | `kernel.subgroup.vote.ballot` 5 | not measured |
+| Shuffle by exclusive or | `air.simd_shuffle_xor` | 3978 | `kernel.subgroup.shuffle<xor>` |  | all | `kernel.subgroup.shuffle<xor>` 942 | 3.0 x 10^12 per second, 4.6 times as many as shuffles |
+| Sum and product | `air.simd_product`, `air.simd_sum` | 3953, 3955 | `kernel.subgroup.reduce<addf>`, `kernel.subgroup.reduce<addi>`, `kernel.subgroup.reduce<mulf>`, `kernel.subgroup.reduce<muli>` |  | Apple7 | `kernel.subgroup.reduce<addf>` 301 | not measured |
+| Minimum and maximum | `air.simd_max`, `air.simd_min` | 2559, 3960, 3962 | `kernel.subgroup.reduce<minnumf>`, `kernel.subgroup.reduce<maxnumf>`, `kernel.subgroup.reduce<minsi>`, and others |  | Apple7 | `kernel.subgroup.reduce<maxnumf>` 13, `kernel.subgroup.reduce<minsi>` 2 | not measured |
+| And, or, xor | `air.simd_and`, `air.simd_or`, `air.simd_xor` | 3964, 3966, 3968 | `kernel.subgroup.reduce<andi>`, `kernel.subgroup.reduce<ori>`, `kernel.subgroup.reduce<xori>` | 8, 16 and 32-bit integers | Apple7 | none | not measured |
+| Prefix sum and product | (`air.simd_prefix_exclusive_product`), `air.simd_prefix_exclusive_sum`, (`air.simd_prefix_inclusive_product`), `air.simd_prefix_inclusive_sum` | 3970, 3973 | `kernel.subgroup.scan<addi>`, `kernel.subgroup.scan<addf>` |  | Apple7 | none | not measured |
+| Votes | (`air.simd_active_threads_mask`), `air.simd_all`, `air.simd_any`, `air.simd_ballot`, (`air.simd_is_first`), (`air.simd_vote_all`) and 1 more | 2743, 2821, 4008, 4010 | `kernel.subgroup.vote.ballot`, `kernel.subgroup.vote.any`, `kernel.subgroup.vote.all` |  | all | `kernel.subgroup.vote.ballot` 5 | not measured |
 | Quad-group shuffles | (`air.quad_broadcast`), (`air.quad_broadcast_first`), (`air.quad_shuffle`), (`air.quad_shuffle_and_fill_down`), (`air.quad_shuffle_and_fill_up`), (`air.quad_shuffle_down`) and 4 more | no | no |  | all | none | not measured |
 | Quad-group reductions and votes | (`air.quad_active_threads_mask`), (`air.quad_all`), (`air.quad_and`), (`air.quad_any`), (`air.quad_ballot`), (`air.quad_is_first`) and 12 more | no | no |  | all | none | not measured |
 
@@ -125,9 +125,9 @@ Apple ships 351 compute families; Loom emits 85 of them.
 
 | Operation | AIR | Emitted at | Loom | Types | Availability | Kernel uses | Measured rate |
 |---|---|---|---|---|---|---|---|
-| 16x16x16 multiply-accumulate, floating point | `air.simdgroup_matrix_16x16x16_multiply_accumulate`, (`air.supports_family`) | 3451 | `vector.mma` with `vector.fragment` operands; `f16` or `bf16` inputs of one type, `f32`, `f16` or `bf16` sums | *A*, *B* and *C* are `f16`, `bf16` or `f32`, in any combination | Apple10; macOS 26 | `vector.fragment` 2692, `vector.mma` 1587 | 60.1 TFLOP/s for `f16` inputs with `f32` sums. `f32` inputs and mixed inputs are as fast as `f16` |
-| 16x16x16 multiply-accumulate, 8-bit integers | (`air.simdgroup_matrix_16x16x16_fast_multiply_accumulate`), (`air.simdgroup_matrix_16x16x16_fast_multiply_accumulate_saturate`), `air.simdgroup_matrix_16x16x16_multiply_accumulate`, (`air.simdgroup_matrix_16x16x16_multiply_accumulate_saturate`), `air.simdgroup_matrix_16x16x16_widening_multiply_accumulate`, (`air.simdgroup_matrix_16x16x16_widening_multiply_accumulate_saturate`) | 3451 | `vector.mma` on `i8` fragments with `i32` sums | 8-bit inputs, signed or unsigned (`.s` or `.u` for each); `i32` sums | Apple10; macOS 26 | `vector.mma` 1587 | 112 x 10^12 operations per second, counting a multiply-add as two |
-| 8x8 multiply-accumulate | `air.simdgroup_matrix_8x8_multiply_accumulate` | 3163 | `vector.mma` on 8x8 fragments | *A*, *B* and *C* are `f16`, `bf16` or `f32` | Apple7 | `vector.mma` 1587 | 12.3 TFLOP/s for `f32` |
+| 16x16x16 multiply-accumulate, floating point | `air.simdgroup_matrix_16x16x16_multiply_accumulate`, (`air.supports_family`) | 3474 | `vector.mma` with `vector.fragment` operands; `f16`, `bf16` and `tf32` inputs, `f32` sums; also `f16` or `bf16` sums if both inputs have that type | *A*, *B* and *C* are `f16`, `bf16` or `f32`, in any combination | Apple10; macOS 26 | `vector.fragment` 2725, `vector.mma` 1598 | 66.2 TFLOP/s, whatever the types |
+| 16x16x16 multiply-accumulate, 8-bit integers | (`air.simdgroup_matrix_16x16x16_fast_multiply_accumulate`), (`air.simdgroup_matrix_16x16x16_fast_multiply_accumulate_saturate`), `air.simdgroup_matrix_16x16x16_multiply_accumulate`, (`air.simdgroup_matrix_16x16x16_multiply_accumulate_saturate`), `air.simdgroup_matrix_16x16x16_widening_multiply_accumulate`, (`air.simdgroup_matrix_16x16x16_widening_multiply_accumulate_saturate`) | 3474 | `vector.mma` on `i8` fragments with `i32` sums | 8-bit inputs, signed or unsigned (`.s` or `.u` for each); `i32` sums | Apple10; macOS 26 | `vector.mma` 1598 | 131.5 x 10^12 operations per second, counting a multiply-add as two, in all versions |
+| 8x8 multiply-accumulate | `air.simdgroup_matrix_8x8_multiply_accumulate` | 3163 | `vector.mma` on 8x8 fragments | *A*, *B* and *C* are `f16`, `bf16` or `f32` | Apple7 | `vector.mma` 1598 | 12.3 TFLOP/s for `f32` |
 | 8x8 load and store | `air.simdgroup_matrix_8x8_load`, (`air.simdgroup_matrix_8x8_load_bf16`), `air.simdgroup_matrix_8x8_store`, (`air.simdgroup_matrix_8x8_store_bf16`) | 3032, 3064 | `vector.fragment.load`, `vector.fragment.store` | `f16`, `bf16`, `f32`; device or threadgroup memory | Apple7 | `vector.fragment.load` 520, `vector.fragment.store` 145 | not measured |
 | 8x8 constants | (`air.simdgroup_matrix_8x8_get_element_coordinates`), (`air.simdgroup_matrix_8x8_get_num_elements_per_thread`), (`air.simdgroup_matrix_8x8_init_diag`), (`air.simdgroup_matrix_8x8_init_filled`) | no | no | `f16`, `bf16`, `f32` | Apple7 | none | not measured |
 
@@ -161,28 +161,28 @@ what the form computes.
 | `multiply_accumulate` | bf16 | bf16 | f32 | yes | yes |
 | `multiply_accumulate` | bf16 | f16 | bf16 | no | no |
 | `multiply_accumulate` | bf16 | f16 | f16 | no | no |
-| `multiply_accumulate` | bf16 | f16 | f32 | yes | no |
+| `multiply_accumulate` | bf16 | f16 | f32 | yes | yes |
 | `multiply_accumulate` | bf16 | f32 | bf16 | no | no |
 | `multiply_accumulate` | bf16 | f32 | f16 | no | no |
-| `multiply_accumulate` | bf16 | f32 | f32 | yes | no |
+| `multiply_accumulate` | bf16 | f32 | f32 | yes | yes |
 | `multiply_accumulate` | f16 | bf16 | bf16 | no | no |
 | `multiply_accumulate` | f16 | bf16 | f16 | no | no |
-| `multiply_accumulate` | f16 | bf16 | f32 | yes | no |
+| `multiply_accumulate` | f16 | bf16 | f32 | yes | yes |
 | `multiply_accumulate` | f16 | f16 | bf16 | no | no |
 | `multiply_accumulate` | f16 | f16 | f16 | no | no |
 | `multiply_accumulate` | f16 | f16 | f32 | yes | yes |
 | `multiply_accumulate` | f16 | f32 | bf16 | no | no |
 | `multiply_accumulate` | f16 | f32 | f16 | no | no |
-| `multiply_accumulate` | f16 | f32 | f32 | yes | no |
+| `multiply_accumulate` | f16 | f32 | f32 | yes | yes |
 | `multiply_accumulate` | f32 | bf16 | bf16 | no | no |
 | `multiply_accumulate` | f32 | bf16 | f16 | no | no |
-| `multiply_accumulate` | f32 | bf16 | f32 | yes | no |
+| `multiply_accumulate` | f32 | bf16 | f32 | yes | yes |
 | `multiply_accumulate` | f32 | f16 | bf16 | no | no |
 | `multiply_accumulate` | f32 | f16 | f16 | no | no |
-| `multiply_accumulate` | f32 | f16 | f32 | yes | no |
+| `multiply_accumulate` | f32 | f16 | f32 | yes | yes |
 | `multiply_accumulate` | f32 | f32 | bf16 | no | no |
 | `multiply_accumulate` | f32 | f32 | f16 | no | no |
-| `multiply_accumulate` | f32 | f32 | f32 | yes | no |
+| `multiply_accumulate` | f32 | f32 | f32 | yes | yes |
 | `multiply_accumulate` | i8 | i8 | i32 | no | no |
 | `multiply_accumulate` | i8 | u8 | i32 | no | no |
 | `multiply_accumulate` | u8 | i8 | i32 | no | no |

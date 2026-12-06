@@ -22,9 +22,12 @@ An M5 multiplies matrices in two ways.
 | --- | --- | --- |
 | Hardware | neural accelerator | shader ALUs |
 | Targets | `metal:apple10` | all |
-| Inputs | `f16`, `bf16`, `i8` | `f16`, `bf16`, `f32` |
+| Inputs | `f16`, `bf16`, `tf32`, `i8` | `f16`, `bf16`, `f32` |
 | Sums | `f32`, `f16`, `bf16`; `i32` for `i8` | `f32`, `f16`, `bf16` |
-| Rate | 60 TFLOP/s for `f16`, 112 trillion operations/s for `i8` | 12 TFLOP/s for `f32` |
+| Rate | 66 TFLOP/s for `f16` and `bf16`, 131 trillion operations/s for `i8` | 12 TFLOP/s for `f32` |
+
+`tf32` is `f32` cut to 11 significant bits. A fragment asks for it with the schema
+`#encoding.operand<element_format=tf32>`.
 
 Both come from `vector.mma`. The shape of its fragments decides which is used:
 

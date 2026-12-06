@@ -1,0 +1,31 @@
+//@ air: air.simdgroup_matrix
+// C(16x16) += A(16x32) * B(32x16), f32. The inputs are cut to 11 bits.
+metal.target<apple10> @apple10
+
+kernel.def target(@apple10) @mma_16x16x32_tf32() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%a: buffer, %b: buffer, %c: buffer) {
+  %origin = index.constant 0 : offset
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %zero = index.constant 0 : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  // Buffers hold each lane's elements in the native order.
+  %av = buffer.view %a[%origin] : buffer -> view<32x16xi32>
+  %bv = buffer.view %b[%origin] : buffer -> view<32x16xi32>
+  %cv = buffer.view %c[%origin] : buffer -> view<32x8xf32>
+  %ad = vector.load %av[%lane, %zero] : view<32x16xi32> -> vector<16xi32>
+  %bd = vector.load %bv[%lane, %zero] : view<32x16xi32> -> vector<16xi32>
+  %cd = vector.load %cv[%lane, %zero] : view<32x8xf32> -> vector<8xf32>
+  // The bits of f32 values, as integers.
+  %tf32 = encoding.define #encoding.operand<element_format=tf32, payload_elements=16, payload_registers=16> : encoding<schema>
+  %lhs = vector.fragment<lhs> %ad shape [%c16, %c32] using {schema = %tf32 : encoding<schema>} : vector<16xi32>
+  %rhs = vector.fragment<rhs> %bd shape [%c32, %c16] using {schema = %tf32 : encoding<schema>} : vector<16xi32>
+  %init = vector.fragment<init> %cd shape [%c16, %c16] : vector<8xf32>
+  %sum = vector.mma %lhs, %rhs, %init : vector<16xi32>, vector<16xi32>, vector<8xf32>
+  vector.store %sum, %cv[%lane, %zero] : vector<8xf32>, view<32x8xf32>
+  kernel.return
+}
