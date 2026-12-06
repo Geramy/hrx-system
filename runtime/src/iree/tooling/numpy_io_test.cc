@@ -6,7 +6,9 @@
 
 #include "iree/tooling/numpy_io.h"
 
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "iree/hal/memory/heap_pool.h"
 #include "iree/io/memory_stream.h"
@@ -409,6 +411,41 @@ TEST_F(NumpyIOTest, RoundTripArrayTypes) {
   auto target_stream = OpenOutputFile("array_types_out.npy");
   RoundTripArrays(source_stream.get(), target_stream.get(), pool_);
   CompareStreams(source_stream.get(), target_stream.get());
+}
+
+// numpy has no bfloat16; saving one writes raw 2-byte records with its bytes.
+TEST_F(NumpyIOTest, SaveBFloat16AsRawRecords) {
+  const uint16_t contents[3] = {0x3F80, 0xBF80, 0x7F7F};
+  const iree_hal_dim_t shape[1] = {3};
+  iree_hal_buffer_t* buffer = NULL;
+  IREE_ASSERT_OK(iree_hal_pool_allocate_buffer(
+      pool_, iree_hal_make_pool_reservation_request(sizeof(contents), 2),
+      iree_infinite_timeout(), &buffer));
+  IREE_ASSERT_OK(
+      iree_hal_buffer_map_write(buffer, 0, contents, sizeof(contents)));
+  iree_hal_buffer_view_t* buffer_view = NULL;
+  IREE_ASSERT_OK(iree_hal_buffer_view_create(
+      buffer, 1, shape, IREE_HAL_ELEMENT_TYPE_BFLOAT_16,
+      IREE_HAL_ENCODING_TYPE_DENSE_ROW_MAJOR, iree_allocator_system(),
+      &buffer_view));
+  iree_hal_buffer_release(buffer);
+
+  auto stream = OpenOutputFile("bf16_out.npy");
+  IREE_ASSERT_OK(iree_numpy_npy_save_ndarray(
+      stream.get(), IREE_NUMPY_NPY_SAVE_OPTION_DEFAULT, buffer_view,
+      iree_hal_pool_host_allocator(pool_)));
+  iree_hal_buffer_view_release(buffer_view);
+
+  iree_io_stream_pos_t size = iree_io_stream_length(stream.get());
+  std::vector<uint8_t> data(size);
+  IREE_ASSERT_OK(iree_io_stream_seek(stream.get(), IREE_IO_STREAM_SEEK_SET, 0));
+  IREE_ASSERT_OK(iree_io_stream_read(stream.get(), data.size(), data.data(),
+                                     NULL));
+  std::string file(data.begin(), data.end());
+  EXPECT_NE(file.find("'descr': '|V2'"), std::string::npos) << file;
+  ASSERT_GE(data.size(), sizeof(contents));
+  EXPECT_EQ(0, memcmp(data.data() + data.size() - sizeof(contents), contents,
+                      sizeof(contents)));
 }
 
 }  // namespace

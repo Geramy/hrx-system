@@ -393,13 +393,19 @@ static iree_status_t iree_numpy_npy_build_dtype(
       iree_hal_element_numerical_type(element_type);
   iree_host_size_t byte_count = iree_hal_element_dense_byte_count(element_type);
 
-  // Always little-endian, but 1 byte elements don't apply.
-  IREE_RETURN_IF_ERROR(
-      iree_string_builder_append_cstring(builder, byte_count == 1 ? "|" : "<"));
+  // numpy has no bfloat16 type. Like ml_dtypes, save it as raw 2-byte records
+  // so the bytes survive; loading such a file yields an opaque element type.
+  const bool raw = numerical_type == IREE_HAL_NUMERICAL_TYPE_UNKNOWN ||
+                   numerical_type == IREE_HAL_NUMERICAL_TYPE_FLOAT_BRAIN;
+
+  // Always little-endian, but 1 byte elements and raw records don't apply.
+  IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+      builder, byte_count == 1 || raw ? "|" : "<"));
 
   // Type prefix.
   switch (numerical_type) {
-    case IREE_HAL_NUMERICAL_TYPE_UNKNOWN: {
+    case IREE_HAL_NUMERICAL_TYPE_UNKNOWN:
+    case IREE_HAL_NUMERICAL_TYPE_FLOAT_BRAIN: {
       IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(builder, "V"));
       break;
     }
