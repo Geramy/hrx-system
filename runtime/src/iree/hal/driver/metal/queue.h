@@ -31,15 +31,24 @@ extern "C" {
 // GPU work (dispatch, fill, copy, update, command buffer execution) is encoded
 // into one MTLCommandBuffer per submission with a single concurrent compute
 // encoder. Waits that are already satisfied on the host are dropped; waits on
-// Metal semaphores whose GPU signal has already been committed on this device
+// Metal semaphores of this device whose signal is committed (queue_policy.h)
 // become encodeWaitForEvent:value:. Any other wait defers the submission to
 // the proactor until the host timeline satisfies it. Signals are encoded as
 // encodeSignalEvent:value: and published to the host timeline by the command
 // buffer completion handler.
 //
-// Host work (upload/download transfers, host calls, allocation transactions,
-// barriers) executes on the submitting thread when its waits are satisfied and
-// on the proactor thread otherwise.
+// Barriers and allocation transactions whose waits are encodable order their
+// signals behind those waits on the GPU with a command buffer holding only the
+// event waits and signals. An allocation acquires and commits its backing on
+// the submitting thread first, so later submissions can encode against it; a
+// deallocation returns its storage from that command buffer's completion
+// handler, once the waits retired.
+//
+// Host work (upload/download transfers, host calls, file transfers, and the
+// remaining barriers and allocation transactions) executes on the submitting
+// thread when its waits are satisfied and on the proactor thread otherwise.
+// Transfers and file transfers whose waits are all committed publish their own
+// signals as committed when accepted.
 typedef struct iree_hal_metal_queue_t {
   // Exact HAL queue resource. Must be at offset zero.
   iree_hal_queue_t base;

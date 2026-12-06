@@ -16,6 +16,7 @@
 #include "iree/async/proactor.h"
 #include "iree/base/threading/thread.h"
 #include "iree/hal/driver/metal/command_buffer.h"
+#include "iree/hal/driver/metal/queue_policy.h"
 #include "iree/hal/driver/metal/recording.h"
 #include "iree/hal/driver/metal/semaphore.h"
 #include "iree/hal/driver/metal/transient_buffer.h"
@@ -26,16 +27,6 @@
 //===----------------------------------------------------------------------===//
 // Queue operation records
 //===----------------------------------------------------------------------===//
-
-typedef enum iree_hal_metal_queue_op_type_e {
-  IREE_HAL_METAL_QUEUE_OP_BARRIER = 0,
-  IREE_HAL_METAL_QUEUE_OP_GPU,
-  IREE_HAL_METAL_QUEUE_OP_HOST_TRANSFER,
-  IREE_HAL_METAL_QUEUE_OP_HOST_CALL,
-  IREE_HAL_METAL_QUEUE_OP_ALLOCA,
-  IREE_HAL_METAL_QUEUE_OP_DEALLOCA,
-  IREE_HAL_METAL_QUEUE_OP_HOST_FILE,
-} iree_hal_metal_queue_op_type_t;
 
 typedef struct iree_hal_metal_queue_op_t {
   // Must be first: the proactor completes this operation.
@@ -57,6 +48,9 @@ typedef struct iree_hal_metal_queue_op_t {
   // Waits were encoded as GPU event waits and must be checked for failure when
   // the command buffer retires.
   bool waits_encoded;
+  // Status published once the waits are reached on the host, when an
+  // operation with encodable waits must complete without a command buffer.
+  iree_status_t deferred_status;
   // Time the operation was deferred to the proactor; journal only.
   iree_time_t journal_defer_time;
   union {
@@ -207,6 +201,7 @@ static void iree_hal_metal_queue_op_free(iree_hal_metal_queue_op_t* op) {
   if (op->resource_set) {
     iree_hal_resource_set_free(op->resource_set);
   }
+  iree_status_free(op->deferred_status);
   iree_hal_metal_queue_op_release_waits(op);
   iree_hal_semaphore_list_release(op->signal_semaphore_list);
   iree_arena_deinitialize(&op->arena);
@@ -413,6 +408,8 @@ static void iree_hal_metal_queue_journal_complete(iree_hal_metal_journal_t* jour
   }
 }
 
+static void iree_hal_metal_queue_dealloca_release(iree_hal_metal_queue_op_t* op);
+
 // |journal_ticket| is NULL when journaling is off.
 static void iree_hal_metal_queue_gpu_completed(
     iree_hal_metal_queue_op_t* op, id<MTLCommandBuffer> buffer,
@@ -429,6 +426,12 @@ static void iree_hal_metal_queue_gpu_completed(
        iree_status_is_ok(status) && op->waits_encoded && i < op->wait_semaphore_list.count; ++i) {
     uint64_t value = 0;
     status = iree_hal_semaphore_query(op->wait_semaphore_list.semaphores[i], &value);
+  }
+  if (iree_status_is_ok(status) && op->type == IREE_HAL_METAL_QUEUE_OP_DEALLOCA) {
+    // The encoded waits retired every prior use of the storage: release it
+    // now, before the signals publish. A failed wait leaves the storage
+    // allocated exactly as a failed host wait does.
+    iree_hal_metal_queue_dealloca_release(op);
   }
   iree_hal_metal_queue_t* queue = op->queue;
   if (journal_ticket) {
@@ -682,6 +685,196 @@ static void iree_hal_metal_queue_profile_complete(
 // stalled.
 #define IREE_HAL_METAL_QUEUE_JOURNAL_SLOW_COMMIT_MS 10
 
+// Returns a new autoreleased command buffer, or nil with |out_status| set.
+static id<MTLCommandBuffer> iree_hal_metal_queue_new_command_buffer(iree_hal_metal_queue_t* queue,
+                                                                    NSString* journal_label,
+                                                                    iree_status_t* out_status) {
+  *out_status = iree_ok_status();
+  id<MTLCommandBuffer> command_buffer = nil;
+  if (queue->journal) {
+    // Encoder execution status lets a failed command buffer report which
+    // encoder (and debug group) faulted.
+    MTLCommandBufferDescriptor* descriptor = [[MTLCommandBufferDescriptor new] autorelease];
+    descriptor.retainedReferences = NO;
+    descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    command_buffer = [queue->command_queue commandBufferWithDescriptor:descriptor];
+    command_buffer.label = journal_label;
+  } else {
+    command_buffer = [queue->command_queue commandBufferWithUnretainedReferences];
+  }
+  if (!command_buffer) {
+    *out_status =
+        iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "Metal failed to create a command buffer");
+  }
+  return command_buffer;
+}
+
+// Encodes a GPU event wait for every wait of |op| not yet reached on the host.
+// Only valid when classification found every unsatisfied wait encodable.
+static iree_status_t iree_hal_metal_queue_encode_waits(iree_hal_metal_queue_op_t* op,
+                                                       id<MTLCommandBuffer> command_buffer) {
+  for (iree_host_size_t i = 0; i < op->wait_semaphore_list.count; ++i) {
+    iree_hal_semaphore_t* semaphore = op->wait_semaphore_list.semaphores[i];
+    const uint64_t value = op->wait_semaphore_list.payload_values[i];
+    uint64_t current_value = 0;
+    IREE_RETURN_IF_ERROR(iree_hal_semaphore_query(semaphore, &current_value));
+    if (current_value < value) {
+      [command_buffer encodeWaitForEvent:iree_hal_metal_semaphore_event(semaphore) value:value];
+    }
+  }
+  return iree_ok_status();
+}
+
+// Encodes the device-side signals of |op|. Semaphores of other devices are
+// signaled on the host by the completion handler.
+static void iree_hal_metal_queue_encode_signals(iree_hal_metal_queue_op_t* op,
+                                                id<MTLCommandBuffer> command_buffer) {
+  for (iree_host_size_t i = 0; i < op->signal_semaphore_list.count; ++i) {
+    iree_hal_semaphore_t* semaphore = op->signal_semaphore_list.semaphores[i];
+    if (iree_hal_metal_semaphore_is_on_device(semaphore, op->queue->device)) {
+      [command_buffer encodeSignalEvent:iree_hal_metal_semaphore_event(semaphore)
+                                  value:op->signal_semaphore_list.payload_values[i]];
+    }
+  }
+}
+
+// Commits |command_buffer|, whose completion handler is already installed and
+// completes |op|, then publishes its signals as committed so later
+// submissions may encode GPU waits on them.
+static void iree_hal_metal_queue_commit(iree_hal_metal_queue_op_t* op,
+                                        id<MTLCommandBuffer> command_buffer,
+                                        const iree_hal_metal_journal_ticket_t* journal_ticket,
+                                        iree_time_t commit_start_time) {
+  iree_hal_metal_queue_t* queue = op->queue;
+  // Hold the operation across commit: completion may run before the
+  // committed signals below are published.
+  iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
+  iree_atomic_fetch_add(&queue->gpu_inflight_count, 1, iree_memory_order_relaxed);
+  iree_slim_mutex_lock(&queue->commit_mutex);
+  [command_buffer commit];
+  for (iree_host_size_t i = 0; i < op->signal_semaphore_list.count; ++i) {
+    iree_hal_metal_semaphore_mark_committed_signal(op->signal_semaphore_list.semaphores[i],
+                                                   op->signal_semaphore_list.payload_values[i]);
+  }
+  iree_slim_mutex_unlock(&queue->commit_mutex);
+  if (queue->journal) {
+    const iree_duration_t commit_duration = iree_time_now() - commit_start_time;
+    if (commit_duration >= iree_make_duration_ms(IREE_HAL_METAL_QUEUE_JOURNAL_SLOW_COMMIT_MS)) {
+      iree_hal_metal_journal_record_commit_slow(queue->journal, journal_ticket, commit_duration);
+    }
+  }
+  iree_hal_metal_queue_op_release(op);
+}
+
+static void iree_hal_metal_queue_deferred_wait_completion(void* user_data,
+                                                          iree_async_operation_t* base_operation,
+                                                          iree_status_t status,
+                                                          iree_async_completion_flags_t flags) {
+  iree_hal_metal_queue_op_t* op = (iree_hal_metal_queue_op_t*)base_operation;
+  iree_hal_metal_queue_journal_resume(op, status);
+  iree_hal_metal_queue_op_release_waits(op);
+  iree_status_t deferred_status = op->deferred_status;
+  op->deferred_status = iree_ok_status();
+  if (!iree_status_is_ok(status)) {
+    iree_status_free(deferred_status);
+    deferred_status = status;
+  }
+  if (iree_status_is_ok(deferred_status) && op->type == IREE_HAL_METAL_QUEUE_OP_DEALLOCA) {
+    iree_hal_metal_queue_dealloca_release(op);
+  }
+  iree_hal_metal_queue_op_complete(op, deferred_status);
+}
+
+// Completes an |op| whose waits were classified encodable with |status| once
+// those waits are reached on the host. Signals (including failures) never
+// overtake the waits: publishing a failure early would raise every GPU waiter
+// on the failed timeline while its producers still run.
+static void iree_hal_metal_queue_complete_after_waits(iree_hal_metal_queue_op_t* op,
+                                                      iree_status_t status) {
+  op->deferred_status = status;
+  op->waits_encoded = false;
+  op->wait_operation.semaphores = (iree_async_semaphore_t**)op->wait_semaphore_list.semaphores;
+  op->wait_operation.values = op->wait_semaphore_list.payload_values;
+  op->wait_operation.count = op->wait_semaphore_list.count;
+  op->wait_operation.mode = IREE_ASYNC_WAIT_MODE_ALL;
+  op->wait_operation.satisfied_index = 0;
+  iree_async_operation_initialize(
+      &op->wait_operation.base, IREE_ASYNC_OPERATION_TYPE_SEMAPHORE_WAIT,
+      IREE_ASYNC_OPERATION_FLAG_NONE, iree_hal_metal_queue_deferred_wait_completion,
+      /*user_data=*/NULL);
+  iree_hal_metal_queue_journal_defer(op, "signal_order");
+  iree_status_t submit_status =
+      iree_async_proactor_submit_one(op->queue->proactor, &op->wait_operation.base);
+  if (!iree_status_is_ok(submit_status)) {
+    // No ordered completion path remains; fail rather than signal early.
+    op->deferred_status = iree_ok_status();
+    iree_status_free(status);
+    iree_hal_metal_queue_op_complete(op, submit_status);
+  }
+}
+
+// Orders the signals of a payload-free |op| (barrier, allocation transaction)
+// behind its waits on the GPU: one command buffer holding only encoded event
+// waits and signals, so no host round trip separates the GPU work on either
+// side. Its completion handler publishes the host timeline and, for a
+// deallocation, releases the storage once the waits have retired. When no
+// command buffer can be committed the op completes after a host wait instead.
+static void iree_hal_metal_queue_issue_gpu_signal(iree_hal_metal_queue_op_t* op) {
+  iree_hal_metal_queue_t* queue = op->queue;
+  iree_hal_metal_journal_t* journal = queue->journal;
+  iree_hal_metal_journal_submission_t journal_submission;
+  iree_hal_metal_journal_ticket_t journal_ticket = {0, -1, 0};
+  NSString* journal_label = nil;
+  if (journal) {
+    iree_hal_metal_journal_submission_initialize(iree_hal_metal_queue_op_type_name(op->type),
+                                                 &journal_submission);
+    journal_submission.epoch = op->epoch;
+    journal_submission.wait_count = (uint32_t)op->wait_semaphore_list.count;
+    journal_submission.encoded_wait_count = journal_submission.wait_count;
+    journal_submission.signal_count = (uint32_t)op->signal_semaphore_list.count;
+    journal_ticket = iree_hal_metal_journal_begin(journal);
+    char label[128];
+    iree_hal_metal_journal_format_label(&journal_ticket, &journal_submission, label, sizeof(label));
+    journal_label = [[NSString alloc] initWithUTF8String:label];
+  }
+  iree_status_t status = iree_ok_status();
+  bool committed = false;
+  @autoreleasepool {
+    id<MTLCommandBuffer> command_buffer =
+        iree_hal_metal_queue_new_command_buffer(queue, journal_label, &status);
+    if (iree_status_is_ok(status)) {
+      status = iree_hal_metal_queue_encode_waits(op, command_buffer);
+    }
+    if (iree_status_is_ok(status)) {
+      iree_hal_metal_queue_encode_signals(op, command_buffer);
+      iree_time_t commit_start_time = 0;
+      if (journal) {
+        journal_submission.inflight_count =
+            iree_atomic_load(&queue->gpu_inflight_count, iree_memory_order_relaxed);
+        iree_hal_metal_journal_record_commit(journal, &journal_ticket, &journal_submission);
+        commit_start_time = iree_time_now();
+      }
+      const iree_hal_metal_journal_ticket_t completion_ticket = journal_ticket;
+      [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        iree_hal_metal_queue_gpu_completed(op, buffer, journal ? &completion_ticket : NULL);
+      }];
+      iree_hal_metal_queue_commit(op, command_buffer, &completion_ticket, commit_start_time);
+      committed = true;
+    }
+  }
+  [journal_label release];
+  if (committed) {
+    return;
+  }
+  if (journal) {
+    iree_hal_metal_journal_record_abandon(journal, &journal_ticket, status);
+  }
+  // Either command buffer creation failed or a wait already failed; the host
+  // wait orders the signals behind the waits and propagates any wait failure.
+  iree_status_free(status);
+  iree_hal_metal_queue_complete_after_waits(op, iree_ok_status());
+}
+
 static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* op) {
   iree_hal_metal_queue_t* queue = op->queue;
   const iree_hal_metal_recording_t* recording = iree_hal_metal_queue_op_recording(op);
@@ -732,36 +925,10 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
     }
     id<MTLCommandBuffer> command_buffer = nil;
     if (iree_status_is_ok(status)) {
-      if (journal) {
-        // Encoder execution status lets a failed command buffer report which
-        // encoder (and debug group) faulted.
-        MTLCommandBufferDescriptor* descriptor = [[MTLCommandBufferDescriptor new] autorelease];
-        descriptor.retainedReferences = NO;
-        descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
-        command_buffer = [queue->command_queue commandBufferWithDescriptor:descriptor];
-        command_buffer.label = journal_label;
-      } else {
-        command_buffer = [queue->command_queue commandBufferWithUnretainedReferences];
-      }
-      if (!command_buffer) {
-        status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
-                                  "Metal failed to create a command buffer");
-      }
+      command_buffer = iree_hal_metal_queue_new_command_buffer(queue, journal_label, &status);
     }
     if (iree_status_is_ok(status) && op->waits_encoded) {
-      for (iree_host_size_t i = 0; i < op->wait_semaphore_list.count; ++i) {
-        iree_hal_semaphore_t* semaphore = op->wait_semaphore_list.semaphores[i];
-        const uint64_t value = op->wait_semaphore_list.payload_values[i];
-        uint64_t current_value = 0;
-        iree_status_t query_status = iree_hal_semaphore_query(semaphore, &current_value);
-        if (!iree_status_is_ok(query_status)) {
-          status = query_status;
-          break;
-        }
-        if (current_value < value) {
-          [command_buffer encodeWaitForEvent:iree_hal_metal_semaphore_event(semaphore) value:value];
-        }
-      }
+      status = iree_hal_metal_queue_encode_waits(op, command_buffer);
     }
     if (iree_status_is_ok(status) && profiled) {
       const uint32_t stage_capacity =
@@ -831,13 +998,7 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
       [encoder endEncoding];
     }
     if (iree_status_is_ok(status)) {
-      for (iree_host_size_t i = 0; i < op->signal_semaphore_list.count; ++i) {
-        iree_hal_semaphore_t* semaphore = op->signal_semaphore_list.semaphores[i];
-        if (iree_hal_metal_semaphore_is_on_device(semaphore, queue->device)) {
-          [command_buffer encodeSignalEvent:iree_hal_metal_semaphore_event(semaphore)
-                                      value:op->signal_semaphore_list.payload_values[i]];
-        }
-      }
+      iree_hal_metal_queue_encode_signals(op, command_buffer);
       iree_time_t commit_start_time = 0;
       if (journal) {
         // Written before commit so a commit that never returns, or work that
@@ -871,29 +1032,12 @@ static iree_status_t iree_hal_metal_queue_issue_gpu(iree_hal_metal_queue_op_t* o
       transient_buffers = nil;
       profile_sample_buffers = nil;
       profile_stage_event = nil;
-      // Hold the operation across commit: completion may run before the
-      // committed signals below are published.
-      iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
-      iree_atomic_fetch_add(&queue->gpu_inflight_count, 1, iree_memory_order_relaxed);
-      iree_slim_mutex_lock(&queue->commit_mutex);
-      [command_buffer commit];
-      for (iree_host_size_t i = 0; i < op->signal_semaphore_list.count; ++i) {
-        iree_hal_metal_semaphore_mark_committed_signal(op->signal_semaphore_list.semaphores[i],
-                                                       op->signal_semaphore_list.payload_values[i]);
-      }
-      iree_slim_mutex_unlock(&queue->commit_mutex);
+      iree_hal_metal_queue_commit(op, command_buffer, &completion_ticket, commit_start_time);
       committed = true;
-      if (journal) {
-        const iree_duration_t commit_duration = iree_time_now() - commit_start_time;
-        if (commit_duration >= iree_make_duration_ms(IREE_HAL_METAL_QUEUE_JOURNAL_SLOW_COMMIT_MS)) {
-          iree_hal_metal_journal_record_commit_slow(journal, &completion_ticket, commit_duration);
-        }
-      }
     }
   }
   [journal_label release];
   if (committed) {
-    iree_hal_metal_queue_op_release(op);
     return iree_ok_status();
   }
   if (journal) {
@@ -1126,6 +1270,20 @@ static iree_status_t iree_hal_metal_queue_alloca_materialize(iree_hal_metal_queu
   return iree_ok_status();
 }
 
+// Publishes a materialized (or failed) allocation. With encoded waits the
+// backing was acquired before the waits were reached; the signals must still
+// follow them, so they are ordered behind the waits on the GPU.
+static void iree_hal_metal_queue_alloca_finish(iree_hal_metal_queue_op_t* op,
+                                               iree_status_t status) {
+  if (!op->waits_encoded) {
+    iree_hal_metal_queue_op_complete(op, status);
+  } else if (iree_status_is_ok(status)) {
+    iree_hal_metal_queue_issue_gpu_signal(op);
+  } else {
+    iree_hal_metal_queue_complete_after_waits(op, status);
+  }
+}
+
 static iree_status_t iree_hal_metal_queue_alloca_acquire(iree_hal_metal_queue_op_t* op);
 
 // Resumes an allocation after a capacity notification or reuse frontier.
@@ -1134,17 +1292,17 @@ static void iree_hal_metal_queue_alloca_wait_resolved(void* user_data, iree_stat
   iree_hal_metal_queue_journal_resume(op, status);
   if (!iree_status_is_ok(status)) {
     op->alloca.frontier_wait_pending = false;
-    iree_hal_metal_queue_op_complete(op, status);
+    iree_hal_metal_queue_alloca_finish(op, status);
     return;
   }
   if (op->alloca.frontier_wait_pending) {
     op->alloca.frontier_wait_pending = false;
-    iree_hal_metal_queue_op_complete(op, iree_hal_metal_queue_alloca_materialize(op));
+    iree_hal_metal_queue_alloca_finish(op, iree_hal_metal_queue_alloca_materialize(op));
     return;
   }
   iree_status_t acquire_status = iree_hal_metal_queue_alloca_acquire(op);
   if (!iree_status_is_ok(acquire_status)) {
-    iree_hal_metal_queue_op_complete(op, acquire_status);
+    iree_hal_metal_queue_alloca_finish(op, acquire_status);
   }
 }
 
@@ -1205,7 +1363,7 @@ static iree_status_t iree_hal_metal_queue_alloca_acquired(iree_hal_metal_queue_o
     case IREE_HAL_POOL_ACQUIRE_OK:
     case IREE_HAL_POOL_ACQUIRE_OK_FRESH:
       op->alloca.reservations_held = true;
-      iree_hal_metal_queue_op_complete(op, iree_hal_metal_queue_alloca_materialize(op));
+      iree_hal_metal_queue_alloca_finish(op, iree_hal_metal_queue_alloca_materialize(op));
       return iree_ok_status();
     case IREE_HAL_POOL_ACQUIRE_OK_NEEDS_WAIT:
       op->alloca.reservations_held = true;
@@ -1243,7 +1401,7 @@ static void iree_hal_metal_queue_alloca_acquire_callback(void* user_data, iree_s
   if (iree_atomic_fetch_sub(&op->alloca.pending, 1, iree_memory_order_acq_rel) == 1) {
     status = iree_hal_metal_queue_alloca_acquired(op);
     if (!iree_status_is_ok(status)) {
-      iree_hal_metal_queue_op_complete(op, status);
+      iree_hal_metal_queue_alloca_finish(op, status);
     }
   }
 }
@@ -1279,11 +1437,13 @@ static iree_status_t iree_hal_metal_queue_alloca_acquire(iree_hal_metal_queue_op
 static void iree_hal_metal_queue_issue_alloca(iree_hal_metal_queue_op_t* op) {
   iree_status_t status = iree_hal_metal_queue_alloca_acquire(op);
   if (!iree_status_is_ok(status)) {
-    iree_hal_metal_queue_op_complete(op, status);
+    iree_hal_metal_queue_alloca_finish(op, status);
   }
 }
 
-static void iree_hal_metal_queue_issue_dealloca(iree_hal_metal_queue_op_t* op) {
+// Returns the storage to its pool. Only valid once every wait of |op| has been
+// reached: the NULL death frontier makes it reusable immediately.
+static void iree_hal_metal_queue_dealloca_release(iree_hal_metal_queue_op_t* op) {
   for (iree_host_size_t i = 0; i < op->dealloca.count; ++i) {
     iree_hal_pool_t* source_pool = NULL;
     iree_hal_buffer_allocation_take_dealloca_reservation(op->dealloca.buffers[i], &source_pool,
@@ -1299,6 +1459,15 @@ static void iree_hal_metal_queue_issue_dealloca(iree_hal_metal_queue_op_t* op) {
   iree_hal_pool_release_reservations(op->dealloca.pool, op->dealloca.count,
                                      op->dealloca.reservations,
                                      /*death_frontier=*/NULL);
+}
+
+static void iree_hal_metal_queue_issue_dealloca(iree_hal_metal_queue_op_t* op) {
+  if (op->waits_encoded) {
+    // The release runs in the completion handler, after the waits retire.
+    iree_hal_metal_queue_issue_gpu_signal(op);
+    return;
+  }
+  iree_hal_metal_queue_dealloca_release(op);
   iree_hal_metal_queue_op_complete(op, iree_ok_status());
 }
 
@@ -1312,7 +1481,11 @@ static void iree_hal_metal_queue_issue_dealloca(iree_hal_metal_queue_op_t* op) {
 static iree_status_t iree_hal_metal_queue_issue(iree_hal_metal_queue_op_t* op) {
   switch (op->type) {
     case IREE_HAL_METAL_QUEUE_OP_BARRIER:
-      iree_hal_metal_queue_op_complete(op, iree_ok_status());
+      if (op->waits_encoded) {
+        iree_hal_metal_queue_issue_gpu_signal(op);
+      } else {
+        iree_hal_metal_queue_op_complete(op, iree_ok_status());
+      }
       return iree_ok_status();
     case IREE_HAL_METAL_QUEUE_OP_GPU:
       return iree_hal_metal_queue_issue_gpu(op);
@@ -1338,15 +1511,6 @@ static iree_status_t iree_hal_metal_queue_issue(iree_hal_metal_queue_op_t* op) {
   IREE_BUILTIN_UNREACHABLE();
 }
 
-typedef enum iree_hal_metal_wait_readiness_e {
-  // Every wait is satisfied on the host.
-  IREE_HAL_METAL_WAIT_READY = 0,
-  // Unsatisfied waits all have committed GPU signals on this device.
-  IREE_HAL_METAL_WAIT_ENCODABLE,
-  // At least one wait must be resolved on the host first.
-  IREE_HAL_METAL_WAIT_DEFER,
-} iree_hal_metal_wait_readiness_t;
-
 static iree_hal_metal_wait_readiness_t iree_hal_metal_queue_classify_waits(
     iree_hal_metal_queue_op_t* op) {
   bool encodable = false;
@@ -1363,8 +1527,7 @@ static iree_hal_metal_wait_readiness_t iree_hal_metal_queue_classify_waits(
     if (current_value >= value) {
       continue;
     }
-    if (op->type == IREE_HAL_METAL_QUEUE_OP_GPU &&
-        iree_hal_metal_semaphore_has_committed_signal(semaphore, op->queue->device, value)) {
+    if (iree_hal_metal_semaphore_has_committed_signal(semaphore, op->queue->device, value)) {
       encodable = true;
       continue;
     }
@@ -1386,18 +1549,22 @@ static iree_status_t iree_hal_metal_queue_submit(iree_hal_metal_queue_op_t* op) 
     op->type = IREE_HAL_METAL_QUEUE_OP_BARRIER;
   }
   // Once accepted, failures are published through the signal semaphores.
-  switch (iree_hal_metal_queue_classify_waits(op)) {
-    case IREE_HAL_METAL_WAIT_READY:
+  const iree_hal_metal_wait_action_t action =
+      iree_hal_metal_queue_wait_action(op->type, iree_hal_metal_queue_classify_waits(op));
+  switch (action) {
+    case IREE_HAL_METAL_WAIT_ACTION_ISSUE:
       iree_hal_metal_queue_op_release_waits(op);
       iree_status_free(iree_hal_metal_queue_issue(op));
       return iree_ok_status();
-    case IREE_HAL_METAL_WAIT_ENCODABLE:
+    case IREE_HAL_METAL_WAIT_ACTION_ENCODE:
       op->waits_encoded = true;
       iree_status_free(iree_hal_metal_queue_issue(op));
       return iree_ok_status();
-    case IREE_HAL_METAL_WAIT_DEFER:
+    case IREE_HAL_METAL_WAIT_ACTION_DEFER_COMMITTED:
+    case IREE_HAL_METAL_WAIT_ACTION_DEFER:
       break;
   }
+  const bool commits_signals = action == IREE_HAL_METAL_WAIT_ACTION_DEFER_COMMITTED;
   op->wait_operation.semaphores = (iree_async_semaphore_t**)op->wait_semaphore_list.semaphores;
   op->wait_operation.values = op->wait_semaphore_list.payload_values;
   op->wait_operation.count = op->wait_semaphore_list.count;
@@ -1408,12 +1575,30 @@ static iree_status_t iree_hal_metal_queue_submit(iree_hal_metal_queue_op_t* op) 
       IREE_ASYNC_OPERATION_FLAG_NONE, iree_hal_metal_queue_wait_completion,
       /*user_data=*/NULL);
   iree_hal_metal_queue_journal_defer(op, "semaphore_wait");
+  if (commits_signals) {
+    // Keeps the signal list alive past an inline completion until the signals
+    // are published as committed below.
+    iree_atomic_fetch_add(&op->reference_count, 1, iree_memory_order_relaxed);
+  }
   iree_status_t status =
       iree_async_proactor_submit_one(op->queue->proactor, &op->wait_operation.base);
   if (!iree_status_is_ok(status)) {
+    // Rejected before acceptance: nothing else references the operation and
+    // no signal was published as committed.
     iree_hal_metal_queue_op_free(op);
+    return status;
   }
-  return status;
+  if (commits_signals) {
+    // Accepted: the operation now signals or fails its semaphores once waits
+    // that are themselves committed are reached, so later GPU submissions may
+    // encode waits on these values.
+    for (iree_host_size_t i = 0; i < op->signal_semaphore_list.count; ++i) {
+      iree_hal_metal_semaphore_mark_committed_signal(op->signal_semaphore_list.semaphores[i],
+                                                     op->signal_semaphore_list.payload_values[i]);
+    }
+    iree_hal_metal_queue_op_release(op);
+  }
+  return iree_ok_status();
 }
 
 static void iree_hal_metal_queue_wait_completion(void* user_data,

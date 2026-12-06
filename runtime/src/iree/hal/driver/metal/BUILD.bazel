@@ -51,6 +51,7 @@ objc_library(
         ":executable_format",
         ":journal",
         ":profile",
+        ":queue_policy",
         ":transient_buffer",
         "//runtime/src/iree/async",
         "//runtime/src/iree/async/util:proactor_pool",
@@ -139,6 +140,24 @@ iree_runtime_cc_test(
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/hal/cts/util:profile_test_util",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+iree_runtime_cc_library(
+    name = "queue_policy",
+    srcs = ["queue_policy.c"],
+    hdrs = ["queue_policy.h"],
+    deps = ["//runtime/src/iree/base"],
+)
+
+iree_runtime_cc_test(
+    name = "queue_policy_test",
+    srcs = ["queue_policy_test.cc"],
+    deps = [
+        ":queue_policy",
+        "//runtime/src/iree/base",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],

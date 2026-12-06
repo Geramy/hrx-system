@@ -22,9 +22,10 @@ extern "C" {
 // MTLSharedEvent mirroring the timeline for GPU-side waits and signals.
 //
 // Queue submissions encode encodeSignalEvent:value: for signals and, when a
-// prior submission on the same MTLDevice has already committed a GPU signal of
-// the awaited value, encodeWaitForEvent:value: instead of a host-side wait.
-// Completion handlers advance the host timeline.
+// prior submission on the same MTLDevice has already committed a signal of the
+// awaited value, encodeWaitForEvent:value: instead of a host-side wait.
+// Completion handlers advance the host timeline. Host signals raise the shared
+// event and failures raise it to UINT64_MAX, releasing every GPU waiter.
 iree_status_t iree_hal_metal_semaphore_create(
     id<MTLDevice> device, iree_async_proactor_t* proactor,
     uint64_t initial_value, iree_hal_semaphore_flags_t flags,
@@ -41,13 +42,14 @@ bool iree_hal_metal_semaphore_is_on_device(iree_hal_semaphore_t* semaphore,
 id<MTLSharedEvent> iree_hal_metal_semaphore_event(
     iree_hal_semaphore_t* semaphore);
 
-// Returns true when |semaphore| is a Metal semaphore of |device| whose GPU
-// signal of at least |value| has already been committed to a command queue.
+// Returns true when |semaphore| is a Metal semaphore of |device| with a
+// committed signal of at least |value|: one its producer will publish (or fail)
+// without depending on any later submission. See queue_policy.h.
 bool iree_hal_metal_semaphore_has_committed_signal(
     iree_hal_semaphore_t* semaphore, id<MTLDevice> device, uint64_t value);
 
-// Records that a GPU signal of |value| has been committed. No-op for
-// non-Metal semaphores.
+// Records that a signal of |value| has been committed. No-op for non-Metal
+// semaphores.
 void iree_hal_metal_semaphore_mark_committed_signal(
     iree_hal_semaphore_t* semaphore, uint64_t value);
 

@@ -204,7 +204,8 @@ typedef struct iree_hal_metal_journal_grid_t {
 // is written; the journal copies what it keeps.
 typedef struct iree_hal_metal_journal_submission_t {
   // HAL entry point that produced the work: "execute", "dispatch" or
-  // "transfer".
+  // "transfer", or "barrier", "alloca" or "dealloca" for a command buffer
+  // holding only the event waits and signals of that queue operation.
   const char* origin;
   uint32_t queue_ordinal;
   // Queue epoch of the operation; matches defer/resume records.
