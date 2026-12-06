@@ -34,7 +34,7 @@ static iree_status_t loom_view_legalize_atomic(
   return iree_ok_status();
 }
 
-static iree_status_t loom_view_legalize_atomic_private(
+iree_status_t loom_view_target_legalize_private_atomic(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
     loom_target_legalizer_result_t* out_result) {
@@ -42,9 +42,6 @@ static iree_status_t loom_view_legalize_atomic_private(
   *out_result = (loom_target_legalizer_result_t){
       .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
   };
-  if (iree_any_bit_set(op->instance_flags, LOOM_MEMORY_ACCESS_FLAG_NOFTZ)) {
-    return iree_ok_status();
-  }
   const loom_memory_access_t access =
       loom_memory_access_cast(context->module, op);
   loom_value_fact_view_reference_t reference = {0};
@@ -59,6 +56,20 @@ static iree_status_t loom_view_legalize_atomic_private(
   IREE_RETURN_IF_ERROR(loom_view_atomic_rewrite_private(context->rewriter, op));
   out_result->action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
   return iree_ok_status();
+}
+
+static iree_status_t loom_view_legalize_atomic_private(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  if (iree_any_bit_set(op->instance_flags, LOOM_MEMORY_ACCESS_FLAG_NOFTZ)) {
+    *out_result = (loom_target_legalizer_result_t){
+        .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
+    };
+    return iree_ok_status();
+  }
+  return loom_view_target_legalize_private_atomic(entry, context, op,
+                                                  out_result);
 }
 
 static const loom_target_legalizer_rule_t kViewLegalizerRules[] = {

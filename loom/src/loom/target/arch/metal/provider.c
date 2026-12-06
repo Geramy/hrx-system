@@ -9,6 +9,7 @@
 #include "loom/ir/module.h"
 #include "loom/ops/callable_effects.h"
 #include "loom/ops/vector/ops.h"
+#include "loom/ops/view/ops.h"
 #include "loom/pass/builder.h"
 #include "loom/target/arch/metal/descriptors/descriptors.h"
 #include "loom/target/arch/metal/descriptors/low_registry.h"
@@ -27,6 +28,7 @@
 #include "loom/transforms/vector/packet_legalization.h"
 #include "loom/transforms/vector/shape_legalization.h"
 #include "loom/transforms/vector/to_scalar.h"
+#include "loom/transforms/view/target_legalization.h"
 
 // A Metal profile names its target row. Profile refinement (for example a
 // deployment execution-unit count) copies the profile storage but replaces
@@ -444,6 +446,18 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_TABLE_LOOKUP,
         .legalize = loom_metal_legalize_vector_table_lookup,
+    },
+    // f16 arithmetic keeps subnormals, so private noftz updates need no atomic
+    // instruction.
+    {
+        .root_kind = LOOM_OP_VIEW_ATOMIC_REDUCE,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_F16,
+        .legalize = loom_view_target_legalize_private_atomic,
+    },
+    {
+        .root_kind = LOOM_OP_VIEW_ATOMIC_RMW,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_F16,
+        .legalize = loom_view_target_legalize_private_atomic,
     },
     {
         .root_kind = LOOM_OP_VECTOR_FRAGMENT,

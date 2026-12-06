@@ -147,6 +147,7 @@ loom_cc_library(
         "//loom/src/loom/transforms/vector:packet_legalization",
         "//loom/src/loom/transforms/vector:shape_legalization",
         "//loom/src/loom/transforms/vector:to_scalar",
+        "//loom/src/loom/transforms/view:target_legalization",
         "//runtime/src/iree/base",
     ],
 )

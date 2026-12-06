@@ -21,6 +21,14 @@ extern "C" {
 const loom_target_legalizer_provider_t* loom_view_target_legalizer_provider(
     void);
 
+// Rewrites an atomic access to private memory as an ordinary load, combine and
+// store. A target calls it for a noftz access whose element arithmetic keeps
+// subnormals.
+iree_status_t loom_view_target_legalize_private_atomic(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result);
+
 #ifdef __cplusplus
 }
 #endif

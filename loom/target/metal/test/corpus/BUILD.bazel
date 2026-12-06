@@ -67,7 +67,6 @@ _METAL_EXECUTION_XFAILS = {
     "memory/atomic/narrow/vector.loom:@brain_mask_values": "TARGET/002",
     "memory/atomic/narrow/vector.loom:@half_snapshot_and_duplicate_old_values": "TARGET/002",
     "memory/atomic/private.loom:@private_carrier_results": "TARGET/098",
-    "memory/atomic/private.loom:@private_vector_results": "TARGET/002,TARGET/003",
     "memory/atomic/vector.loom:@vector_atomic_i64_high_words": "TARGET/098",
     "memory/atomic/workgroup/global.loom:@global_workgroup_publication_values_i64": "TARGET/098",
     "memory/atomic/workgroup/observations.loom:@lds_observation_bits_i64": "TARGET/098",
