@@ -853,6 +853,25 @@ iree_status_t loom_math_evaluation_build_ordered_equal(
       out_value);
 }
 
+iree_status_t loom_math_evaluation_build_finite_condition(
+    loom_math_evaluation_t* evaluation,
+    const loom_math_evaluation_value_t* input, loom_value_id_t* out_condition) {
+  loom_builder_t* builder = &evaluation->rewriter->builder;
+  loom_op_t* op = NULL;
+  if (loom_type_is_scalar(evaluation->value_type)) {
+    IREE_RETURN_IF_ERROR(loom_scalar_isfinitef_build(
+        builder, input->accumulator, evaluation->location, &op));
+  } else {
+    const loom_type_t mask_type = loom_math_evaluation_type_with_element(
+        evaluation->value_type, LOOM_SCALAR_TYPE_I1);
+    IREE_RETURN_IF_ERROR(
+        loom_vector_isfinitef_build(builder, input->accumulator, mask_type,
+                                    evaluation->location, &op));
+  }
+  *out_condition = loom_op_results(op)[0];
+  return iree_ok_status();
+}
+
 iree_status_t loom_math_evaluation_build_preserved_zero(
     loom_math_evaluation_t* evaluation,
     const loom_math_evaluation_value_t* input,

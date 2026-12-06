@@ -38,6 +38,28 @@ iree_status_t loom_math_build_preserved_trigonometric(
                                                    &signed_zero, out_value);
 }
 
+iree_status_t loom_math_build_nonfinite_trigonometric(
+    loom_target_math_op_t math_op, loom_math_evaluation_t* evaluation,
+    loom_math_value_t* out_value) {
+  loom_math_evaluation_t finite = *evaluation;
+  finite.fastmath_flags |= LOOM_TARGET_MATH_FASTMATH_FLAG_NNAN |
+                           LOOM_TARGET_MATH_FASTMATH_FLAG_NINF;
+  loom_math_value_t result;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_unary(
+      &finite,
+      math_op == LOOM_TARGET_MATH_OP_COSF ? LOOM_MATH_EVALUATION_UNARY_COSF
+                                          : LOOM_MATH_EVALUATION_UNARY_SINF,
+      &evaluation->input, &result));
+  loom_value_id_t is_finite;
+  IREE_RETURN_IF_ERROR(loom_math_evaluation_build_finite_condition(
+      evaluation, &evaluation->input, &is_finite));
+  loom_math_value_t nan_value;
+  IREE_RETURN_IF_ERROR(
+      loom_math_evaluation_build_constant(evaluation, NAN, &nan_value));
+  return loom_math_evaluation_build_select(evaluation, is_finite, &result,
+                                           &nan_value, out_value);
+}
+
 static iree_status_t loom_math_trigonometric_select_cardinal(
     loom_math_evaluation_t* evaluation, const loom_math_value_t* magnitude,
     double cardinal, const loom_math_value_t* cardinal_value,

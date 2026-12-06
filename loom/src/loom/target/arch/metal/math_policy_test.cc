@@ -45,7 +45,6 @@ loom_target_math_policy_decision_t Query(loom_target_math_op_t operation,
 TEST(MetalMathPolicyTest, TranscendentalsRequireApproximateFunctions) {
   for (auto operation :
        {LOOM_TARGET_MATH_OP_EXPF, LOOM_TARGET_MATH_OP_LOGF, LOOM_TARGET_MATH_OP_LOG2F,
-        LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF,
         LOOM_TARGET_MATH_OP_TANHF}) {
     SCOPED_TRACE(operation);
     for (auto element : {LOOM_SCALAR_TYPE_F16, LOOM_SCALAR_TYPE_F32}) {
@@ -273,7 +272,7 @@ TEST(MetalMathPolicyTest, TurnsTrigExpandsOnlyWithApproximateFunctions) {
   }
 }
 
-TEST(MetalMathPolicyTest, LogarithmsWidenNarrow) {
+TEST(MetalMathPolicyTest, LogarithmsAndTrigonometryWidenNarrow) {
   const struct {
     loom_target_math_op_t operation;
     bool native_f16;
@@ -282,6 +281,10 @@ TEST(MetalMathPolicyTest, LogarithmsWidenNarrow) {
       {LOOM_TARGET_MATH_OP_LOG2F, true},
       {LOOM_TARGET_MATH_OP_LOG10F, true},
       {LOOM_TARGET_MATH_OP_LOG1PF, false},
+      {LOOM_TARGET_MATH_OP_SINF, true},
+      {LOOM_TARGET_MATH_OP_COSF, true},
+      {LOOM_TARGET_MATH_OP_SINTURNSF, false},
+      {LOOM_TARGET_MATH_OP_COSTURNSF, false},
   };
   for (const auto& test_case : cases) {
     SCOPED_TRACE(test_case.operation);
@@ -314,36 +317,34 @@ TEST(MetalMathPolicyTest, LogarithmsWidenNarrow) {
   EXPECT_EQ(log1p.recipe, LOOM_TARGET_MATH_RECIPE_APPROXIMATE_LOGARITHM);
 }
 
-TEST(MetalMathPolicyTest, NarrowTrigonometryIsF16Only) {
-  for (int lanes : {0, 4}) {
-    SCOPED_TRACE(lanes);
-    for (auto operation : {LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF}) {
-      SCOPED_TRACE(operation);
-      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F16, lanes,
-                      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
-                    .action,
+TEST(MetalMathPolicyTest, F32TrigonometryIsNativeOnlyForFiniteInputs) {
+  const loom_target_math_fastmath_flags_t afn =
+      LOOM_TARGET_MATH_FASTMATH_FLAG_AFN;
+  const loom_target_math_fastmath_flags_t finite =
+      afn | LOOM_TARGET_MATH_FASTMATH_FLAG_NNAN |
+      LOOM_TARGET_MATH_FASTMATH_FLAG_NINF;
+  for (auto operation : {LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF}) {
+    SCOPED_TRACE(operation);
+    for (int lanes : {0, 1, 4}) {
+      SCOPED_TRACE(lanes);
+      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F32, lanes, finite).action,
                 LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
-    }
-    for (auto operation :
-         {LOOM_TARGET_MATH_OP_SINTURNSF, LOOM_TARGET_MATH_OP_COSTURNSF}) {
-      SCOPED_TRACE(operation);
-      const auto decision = Query(operation, LOOM_SCALAR_TYPE_F16, lanes,
-                                  LOOM_TARGET_MATH_FASTMATH_FLAG_AFN);
-      EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
-      EXPECT_EQ(decision.recipe, LOOM_TARGET_MATH_RECIPE_WIDEN_F32_ROUND);
-      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F16, lanes,
-                      LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
-                    .action,
-                LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
-    }
-    for (auto operation :
-         {LOOM_TARGET_MATH_OP_SINF, LOOM_TARGET_MATH_OP_COSF,
-          LOOM_TARGET_MATH_OP_SINTURNSF, LOOM_TARGET_MATH_OP_COSTURNSF}) {
-      for (auto element : {LOOM_SCALAR_TYPE_BF16, LOOM_SCALAR_TYPE_F8E4M3,
-                           LOOM_SCALAR_TYPE_F8E5M2}) {
+      for (int flag : {LOOM_TARGET_MATH_FASTMATH_FLAG_NONE,
+                       LOOM_TARGET_MATH_FASTMATH_FLAG_NNAN,
+                       LOOM_TARGET_MATH_FASTMATH_FLAG_NINF}) {
+        SCOPED_TRACE(flag);
+        const auto decision =
+            Query(operation, LOOM_SCALAR_TYPE_F32, lanes, afn | flag);
+        EXPECT_EQ(decision.action, LOOM_TARGET_MATH_POLICY_ACTION_REWRITE);
+        EXPECT_EQ(decision.recipe,
+                  LOOM_TARGET_MATH_RECIPE_TRIGONOMETRIC_NONFINITE);
+      }
+      EXPECT_EQ(Query(operation, LOOM_SCALAR_TYPE_F16, lanes, afn).action,
+                LOOM_TARGET_MATH_POLICY_ACTION_KEEP);
+      for (auto element : {LOOM_SCALAR_TYPE_F16, LOOM_SCALAR_TYPE_F32}) {
         SCOPED_TRACE(element);
         EXPECT_EQ(Query(operation, element, lanes,
-                        LOOM_TARGET_MATH_FASTMATH_FLAG_AFN)
+                        LOOM_TARGET_MATH_FASTMATH_FLAG_NONE)
                       .action,
                   LOOM_TARGET_MATH_POLICY_ACTION_REJECT);
       }

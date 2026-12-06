@@ -26,6 +26,12 @@ iree_status_t loom_math_build_preserved_trigonometric(
     loom_target_math_op_t math_op, loom_math_evaluation_t* evaluation,
     loom_math_evaluation_value_t* out_value);
 
+// Returns NaN for NaN and infinite inputs of the radian operations, and uses the
+// target's native operation, restricted to finite inputs, for the others.
+iree_status_t loom_math_build_nonfinite_trigonometric(
+    loom_target_math_op_t math_op, loom_math_evaluation_t* evaluation,
+    loom_math_evaluation_value_t* out_value);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

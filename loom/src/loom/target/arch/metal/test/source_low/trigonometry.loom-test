@@ -1,0 +1,47 @@
+// RUN: with-checks pass legalize-math
+
+// The f32 sine of the AIR library returns a number for NaN and infinite inputs.
+metal.target<apple9> @target
+
+func.def target(@target) @scalar_sine(%input: f32) -> (f32) {
+  %result = scalar.sinf<afn> %input : f32
+  func.return %result : f32
+}
+
+// ----
+CHECK: * = scalar.sinf<nnan|ninf|afn> %input : f32
+CHECK: * = scalar.isfinitef %input : f32
+CHECK: * = scalar.constant nan : f32
+CHECK: %result = scf.select *, *, * : f32
+
+// ====
+// RUN: with-checks pass legalize-math
+
+metal.target<apple9> @target
+
+func.def target(@target) @vector_cosine(%input: vector<4xf32>) -> (vector<4xf32>) {
+  %result = vector.cosf<afn> %input : vector<4xf32>
+  func.return %result : vector<4xf32>
+}
+
+// ----
+CHECK: * = vector.cosf<nnan|ninf|afn> %input : vector<4xf32>
+CHECK: * = vector.isfinitef %input : vector<4xf32>*
+CHECK: %result = vector.select *, *, * : vector<4xf32>
+
+// ====
+// RUN: with-checks pass legalize-math
+
+// A source that excludes both takes the native form, and so does f16.
+metal.target<apple9> @target
+
+func.def target(@target) @native(%input: f32, %narrow: f16) -> (f32, f16) {
+  %finite = scalar.sinf<nnan|ninf|afn> %input : f32
+  %half = scalar.cosf<afn> %narrow : f16
+  func.return %finite, %half : f32, f16
+}
+
+// ----
+CHECK: %finite = scalar.sinf<nnan|ninf|afn> %input : f32
+CHECK: %half = scalar.cosf<afn> %narrow : f16
+CHECK-NOT: scf.select*
