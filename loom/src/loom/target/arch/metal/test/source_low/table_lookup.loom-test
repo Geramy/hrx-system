@@ -1,0 +1,161 @@
+// Apple GPUs have no lane-indexed register read. A register table lookup
+// packs the table into 32-bit words, picks the word with a select tree on the
+// high index bits and shifts the entry down by the low bits; no dynamic
+// extractelement remains.
+// RUN: emit source-low output=low
+
+metal.target<apple9> @target
+
+// A 16-entry signed i8 codebook (four words) indexed by eight nibbles.
+kernel.def target(@target) @i8_codebook() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%codes_arg: buffer, %values_arg: buffer) {
+  %codes, %values = buffer.assume.noalias %codes_arg, %values_arg : buffer, buffer
+  %c0 = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %k0 = scalar.constant 0 : i8
+  %k1 = scalar.constant 1 : i8
+  %k2 = scalar.constant 2 : i8
+  %k3 = scalar.constant 3 : i8
+  %k4 = scalar.constant 4 : i8
+  %k6 = scalar.constant 6 : i8
+  %k8 = scalar.constant 8 : i8
+  %k12 = scalar.constant 12 : i8
+  %n1 = scalar.constant -1 : i8
+  %n2 = scalar.constant -2 : i8
+  %n3 = scalar.constant -3 : i8
+  %n4 = scalar.constant -4 : i8
+  %n6 = scalar.constant -6 : i8
+  %n8 = scalar.constant -8 : i8
+  %n12 = scalar.constant -12 : i8
+  %codebook = vector.from_elements %k0, %k1, %k2, %k3, %k4, %k6, %k8, %k12, %k0, %n1, %n2, %n3, %n4, %n6, %n8, %n12 : vector<16xi8>
+  %code_view = buffer.view %codes[%origin] : buffer -> view<8xi8>
+  %packed = vector.load %code_view[%c0] : view<8xi8> -> vector<8xi8>
+  %mask = vector.splati 15 : vector<8xi8>
+  %nibbles = vector.andi %packed, %mask : vector<8xi8>
+  %decoded = vector.table.lookup %codebook[%nibbles] : vector<16xi8>, vector<8xi8> -> vector<8xi8>
+  %value_view = buffer.view %values[%origin] : buffer -> view<8xi8>
+  vector.store %decoded, %value_view[%c0] : vector<8xi8>, view<8xi8>
+  kernel.return
+}
+
+// A runtime 16-entry f16 table (eight words) indexed by four i32 lanes.
+kernel.def target(@target) @f16_table() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%table_arg: buffer, %codes_arg: buffer, %values_arg: buffer) {
+  %table_buffer, %codes, %values = buffer.assume.noalias %table_arg, %codes_arg, %values_arg : buffer, buffer, buffer
+  %c0 = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %table_view = buffer.view %table_buffer[%origin] : buffer -> view<16xf16>
+  %table = vector.load %table_view[%c0] : view<16xf16> -> vector<16xf16>
+  %code_view = buffer.view %codes[%origin] : buffer -> view<4xi32>
+  %indices = vector.load %code_view[%c0] : view<4xi32> -> vector<4xi32>
+  %decoded = vector.table.lookup %table[%indices] : vector<16xf16>, vector<4xi32> -> vector<4xf16>
+  %value_view = buffer.view %values[%origin] : buffer -> view<4xf16>
+  vector.store %decoded, %value_view[%c0] : vector<4xf16>, view<4xf16>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @i8_codebook() asm {
+  %codes = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %values = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %117 = const 15 : reg<metal.value : i8>
+  %mask = splat %117 : reg<metal.value : vector<8xi8>>
+  %119 = const 0 : reg<metal.value : offset>
+  %120 = ptr.offset.device %codes, %119
+  %packed = load.device %120 : reg<metal.value : vector<8xi8>>
+  %nibbles = and %packed, %mask : reg<metal.value : vector<8xi8>>
+  %123 = const 50462976 : reg<metal.value : i32>
+  %124 = splat %123 : reg<metal.value : vector<8xi32>>
+  %125 = const 201852420 : reg<metal.value : i32>
+  %126 = splat %125 : reg<metal.value : vector<8xi32>>
+  %127 = const -33620224 : reg<metal.value : i32>
+  %128 = splat %127 : reg<metal.value : vector<8xi32>>
+  %129 = const -185009412 : reg<metal.value : i32>
+  %130 = splat %129 : reg<metal.value : vector<8xi32>>
+  %131 = zext %nibbles : reg<metal.value : vector<8xi32>>
+  %132 = const 0 : reg<metal.value : i32>
+  %133 = splat %132 : reg<metal.value : vector<8xi32>>
+  %134 = const 4 : reg<metal.value : i32>
+  %135 = splat %134 : reg<metal.value : vector<8xi32>>
+  %136 = and %131, %135 : reg<metal.value : vector<8xi32>>
+  %137 = icmp.ne %136, %133 : reg<metal.value : vector<8xi1>>
+  %138 = select %137, %126, %124 : reg<metal.value : vector<8xi32>>
+  %139 = select %137, %130, %128 : reg<metal.value : vector<8xi32>>
+  %140 = const 8 : reg<metal.value : i32>
+  %141 = splat %140 : reg<metal.value : vector<8xi32>>
+  %142 = and %131, %141 : reg<metal.value : vector<8xi32>>
+  %143 = icmp.ne %142, %133 : reg<metal.value : vector<8xi1>>
+  %144 = select %143, %139, %138 : reg<metal.value : vector<8xi32>>
+  %145 = const 3 : reg<metal.value : i32>
+  %146 = splat %145 : reg<metal.value : vector<8xi32>>
+  %147 = and %131, %146 : reg<metal.value : vector<8xi32>>
+  %148 = shl %147, %146 : reg<metal.value : vector<8xi32>>
+  %149 = lshr %144, %148 : reg<metal.value : vector<8xi32>>
+  %decoded = trunc %149 : reg<metal.value : vector<8xi8>>
+  %152 = ptr.offset.device %values, %119
+  store.device %152, %decoded
+  return
+}
+
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer, buffer) -> ()}) workgroup_size(1, 1, 1) workgroup_count(1, 1, 1) @f16_table() asm {
+  %table_buffer = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %codes = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %values = resource<hal_binding> {index = 2, source_type = hal.buffer} : reg<metal.ptr.device>
+  %156 = const 0 : reg<metal.value : offset>
+  %157 = ptr.offset.device %codes, %156
+  %indices = load.device %157 {alignment = 4} : reg<metal.value : vector<4xi32>>
+  %160 = ptr.offset.device %table_buffer, %156
+  %table = load.device %160 {alignment = 2} : reg<metal.value : vector<16xf16>>
+  %162 = bitcast %table : reg<metal.value : vector<8xi32>>
+  %163 = extractelement %162, 0 : reg<metal.value : i32>
+  %164 = splat %163 : reg<metal.value : vector<4xi32>>
+  %165 = extractelement %162, 1 : reg<metal.value : i32>
+  %166 = splat %165 : reg<metal.value : vector<4xi32>>
+  %167 = extractelement %162, 2 : reg<metal.value : i32>
+  %168 = splat %167 : reg<metal.value : vector<4xi32>>
+  %169 = extractelement %162, 3 : reg<metal.value : i32>
+  %170 = splat %169 : reg<metal.value : vector<4xi32>>
+  %171 = extractelement %162, 4 : reg<metal.value : i32>
+  %172 = splat %171 : reg<metal.value : vector<4xi32>>
+  %173 = extractelement %162, 5 : reg<metal.value : i32>
+  %174 = splat %173 : reg<metal.value : vector<4xi32>>
+  %175 = extractelement %162, 6 : reg<metal.value : i32>
+  %176 = splat %175 : reg<metal.value : vector<4xi32>>
+  %177 = extractelement %162, 7 : reg<metal.value : i32>
+  %178 = splat %177 : reg<metal.value : vector<4xi32>>
+  %179 = const 0 : reg<metal.value : i32>
+  %180 = splat %179 : reg<metal.value : vector<4xi32>>
+  %181 = const 2 : reg<metal.value : i32>
+  %182 = splat %181 : reg<metal.value : vector<4xi32>>
+  %183 = and %indices, %182 : reg<metal.value : vector<4xi32>>
+  %184 = icmp.ne %183, %180 : reg<metal.value : vector<4xi1>>
+  %185 = select %184, %166, %164 : reg<metal.value : vector<4xi32>>
+  %186 = select %184, %170, %168 : reg<metal.value : vector<4xi32>>
+  %187 = select %184, %174, %172 : reg<metal.value : vector<4xi32>>
+  %188 = select %184, %178, %176 : reg<metal.value : vector<4xi32>>
+  %189 = const 4 : reg<metal.value : i32>
+  %190 = splat %189 : reg<metal.value : vector<4xi32>>
+  %191 = and %indices, %190 : reg<metal.value : vector<4xi32>>
+  %192 = icmp.ne %191, %180 : reg<metal.value : vector<4xi1>>
+  %193 = select %192, %186, %185 : reg<metal.value : vector<4xi32>>
+  %194 = select %192, %188, %187 : reg<metal.value : vector<4xi32>>
+  %195 = const 8 : reg<metal.value : i32>
+  %196 = splat %195 : reg<metal.value : vector<4xi32>>
+  %197 = and %indices, %196 : reg<metal.value : vector<4xi32>>
+  %198 = icmp.ne %197, %180 : reg<metal.value : vector<4xi1>>
+  %199 = select %198, %194, %193 : reg<metal.value : vector<4xi32>>
+  %200 = const 1 : reg<metal.value : i32>
+  %201 = splat %200 : reg<metal.value : vector<4xi32>>
+  %202 = and %indices, %201 : reg<metal.value : vector<4xi32>>
+  %203 = shl %202, %190 : reg<metal.value : vector<4xi32>>
+  %204 = lshr %199, %203 : reg<metal.value : vector<4xi32>>
+  %205 = trunc %204 : reg<metal.value : vector<4xi16>>
+  %decoded = bitcast %205 : reg<metal.value : vector<4xf16>>
+  %208 = ptr.offset.device %values, %156
+  store.device %208, %decoded {alignment = 2}
+  return
+}

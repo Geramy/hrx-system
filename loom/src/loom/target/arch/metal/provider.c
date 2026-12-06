@@ -20,6 +20,7 @@
 #include "loom/target/arch/metal/ops/ops.h"
 #include "loom/target/arch/metal/ops/registry.h"
 #include "loom/target/arch/metal/records/target_records.h"
+#include "loom/target/arch/metal/table_legalization.h"
 #include "loom/target/registers.h"
 #include "loom/transforms/kernel/target_legalization.h"
 #include "loom/transforms/pipeline/workgroup.h"
@@ -359,6 +360,21 @@ static iree_status_t loom_metal_legalize_vector_memory(
   return iree_ok_status();
 }
 
+static iree_status_t loom_metal_legalize_vector_table_lookup(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  (void)entry;
+  bool rewritten = false;
+  IREE_RETURN_IF_ERROR(
+      loom_metal_table_lookup_rewrite(context, op, &rewritten));
+  *out_result = (loom_target_legalizer_result_t){
+      .action = rewritten ? LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN
+                          : LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
+  };
+  return iree_ok_status();
+}
+
 static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
     // SIMD-group lane exchanges have no i1 overloads; predicates travel as
     // i32 lanes.
@@ -412,6 +428,11 @@ static const loom_target_legalizer_rule_t kLoomMetalLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_DEINTERLEAVE,
         .legalize = loom_metal_legalize_vector_structure,
+    },
+    // Apple GPUs have no lane-indexed register read.
+    {
+        .root_kind = LOOM_OP_VECTOR_TABLE_LOOKUP,
+        .legalize = loom_metal_legalize_vector_table_lookup,
     },
     {
         .root_kind = LOOM_OP_VECTOR_FRAGMENT,

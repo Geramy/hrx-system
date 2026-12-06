@@ -113,10 +113,12 @@ loom_cc_library(
     srcs = [
         "fragment_legalization.c",
         "provider.c",
+        "table_legalization.c",
     ],
     hdrs = [
         "fragment_legalization.h",
         "provider.h",
+        "table_legalization.h",
     ],
     visibility = _METAL_PROVIDER_VISIBILITY,
     deps = [
