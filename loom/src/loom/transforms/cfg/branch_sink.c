@@ -11,6 +11,7 @@
 #include "loom/ir/module.h"
 #include "loom/ops/cfg/ops.h"
 #include "loom/ops/op_defs.h"
+#include "loom/ops/vector/ops.h"
 #include "loom/rewrite/materialize.h"
 #include "loom/rewrite/remap.h"
 #include "loom/rewrite/rewriter.h"
@@ -318,6 +319,30 @@ static loom_op_t* loom_branch_sink_value_producer(const loom_module_t* module,
 // Sinking
 //===----------------------------------------------------------------------===//
 
+// A matrix multiply may lower to an instruction that all lanes of a subgroup
+// execute together, so it must not move under a predicate that can differ
+// between lanes.
+static bool loom_branch_sink_contains_matrix_multiply(loom_op_t* op) {
+  if (loom_vector_mma_isa(op)) {
+    return true;
+  }
+  loom_region_t** regions = loom_op_regions(op);
+  for (uint8_t i = 0; i < op->region_count; ++i) {
+    if (!regions[i]) {
+      continue;
+    }
+    loom_block_t* block = NULL;
+    loom_region_for_each_block(regions[i], block) {
+      for (loom_op_t* child = block->first_op; child; child = child->next_op) {
+        if (loom_branch_sink_contains_matrix_multiply(child)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 static iree_status_t loom_branch_sink_push_child_regions(
     loom_branch_sink_context_t* context, loom_op_t* op) {
   loom_region_t** regions = loom_op_regions(op);
@@ -382,7 +407,8 @@ static iree_status_t loom_branch_sink_try_candidate(
     loom_branch_sink_context_t* context, loom_region_branch_t branch,
     loom_op_t* candidate_op, bool* out_sunk) {
   *out_sunk = false;
-  if (candidate_op->result_count == 0) {
+  if (candidate_op->result_count == 0 ||
+      loom_branch_sink_contains_matrix_multiply(candidate_op)) {
     return iree_ok_status();
   }
 
@@ -765,6 +791,7 @@ static iree_status_t loom_branch_sink_try_cfg_candidate(
     bool* out_changed) {
   *out_changed = false;
   if (candidate_op->result_count == 0 ||
+      loom_branch_sink_contains_matrix_multiply(candidate_op) ||
       !loom_branch_sink_results_require_cfg_locality(context->module,
                                                      candidate_op) ||
       !loom_motion_op_can_relocate_effect_free(context->module, candidate_op)) {

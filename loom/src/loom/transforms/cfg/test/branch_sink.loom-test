@@ -50,6 +50,29 @@ func.def @keeps_cross_branch_use(%cond: i1, %a: i32, %b: i32) {
 
 // ====
 
+// A matrix multiply is executed by all lanes of a subgroup together; the branch
+// may be taken by some of them only.
+func.def @keeps_matrix_multiply(%cond: i1, %lhs: vector<8xbf16>, %rhs: vector<8xbf16>, %init: vector<8xf32>) {
+  %sum = vector.mma %lhs, %rhs, %init : vector<8xbf16>, vector<8xbf16>, vector<8xf32>
+  scf.if %cond {
+    test.use %sum : vector<8xf32>
+  } else {
+  }
+  func.return
+}
+
+// ----
+func.def @keeps_matrix_multiply(%cond: i1, %lhs: vector<8xbf16>, %rhs: vector<8xbf16>, %init: vector<8xf32>) {
+  %sum = vector.mma %lhs, %rhs, %init : vector<8xbf16>, vector<8xbf16>, vector<8xf32>
+  scf.if %cond {
+    test.use %sum : vector<8xf32>
+  } else {
+  }
+  func.return
+}
+
+// ====
+
 // A use after the branch keeps the producer outside because the result still
 // needs to dominate non-branch code.
 func.def @keeps_external_use(%cond: i1, %a: i32, %b: i32) {
