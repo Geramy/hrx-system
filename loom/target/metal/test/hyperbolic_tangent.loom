@@ -1,0 +1,125 @@
+// Approximate hyperbolic tangent saturates at +-1. air.fast_tanh alone returns
+// NaN for large positive arguments.
+kernel.def @approximate_tanh() {
+  %unit = index.constant 1 : index
+  %width = index.constant 64 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%input: buffer, %vector_out: buffer, %scalar_out: buffer, %half_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %item0 = kernel.workitem.id<x> : index
+  %item = index.assume %item0 [range(%item0, 0, 63)] : index
+  %at = index.mul %item, %c8 : index
+  %in = buffer.view %input[%origin] : buffer -> view<512xf32>
+  %vo = buffer.view %vector_out[%origin] : buffer -> view<512xf32>
+  %so = buffer.view %scalar_out[%origin] : buffer -> view<64xf32>
+  %ho = buffer.view %half_out[%origin] : buffer -> view<512xf32>
+  %x = vector.load %in[%at] : view<512xf32> -> vector<8xf32>
+  %y = vector.tanhf<afn> %x : vector<8xf32>
+  vector.store %y, %vo[%at] : vector<8xf32>, view<512xf32>
+  %xh = vector.fptrunc %x : vector<8xf32> to vector<8xf16>
+  %yh = vector.tanhf<afn> %xh : vector<8xf16>
+  %yw = vector.extf %yh : vector<8xf16> to vector<8xf32>
+  vector.store %yw, %ho[%at] : vector<8xf32>, view<512xf32>
+  %x0 = view.load %in[%item] : view<512xf32> -> f32
+  %y0 = scalar.tanhf<afn> %x0 : f32
+  view.store %y0, %so[%item] : f32, view<64xf32>
+  kernel.return
+}
+
+// 1 - 2 / (exp(2x) + 1), whose exponential may overflow.
+func.def inline @tanh_reference(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %two = scalar.constant 2.0 : f32
+  %doubled = scalar.mulf %x, %two : f32
+  %exponential = scalar.expf<afn> %doubled : f32
+  %denominator = scalar.addf %exponential, %one : f32
+  %quotient = scalar.divf %two, %denominator : f32
+  %result = scalar.subf %one, %quotient : f32
+  func.return %result : f32
+}
+
+func.def @approximate_tanh_oracle(%input: buffer, %vector_out: buffer, %scalar_out: buffer, %half_out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c512 = index.constant 512 : index
+  %in = buffer.view %input[%origin] : buffer -> view<512xf32>
+  %vo = buffer.view %vector_out[%origin] : buffer -> view<512xf32>
+  %so = buffer.view %scalar_out[%origin] : buffer -> view<64xf32>
+  %ho = buffer.view %half_out[%origin] : buffer -> view<512xf32>
+  scf.for %i = [%c0 to %c512 step %c1] {
+    %x = view.load %in[%i] : view<512xf32> -> f32
+    %y = func.call @tanh_reference(%x) : (f32) -> (f32)
+    view.store %y, %vo[%i] : f32, view<512xf32>
+    view.store %y, %ho[%i] : f32, view<512xf32>
+  }
+  scf.for %i = [%c0 to %c64 step %c1] {
+    %x = view.load %in[%i] : view<512xf32> -> f32
+    %y = func.call @tanh_reference(%x) : (f32) -> (f32)
+    view.store %y, %so[%i] : f32, view<64xf32>
+  }
+  func.return
+}
+
+check.scenario @approximate_tanh_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(-128.0) step(0.5) : tensor<512xf32>
+    %vector_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    %scalar_out = check.generate.fill value(-2.0) : tensor<64xf32>
+    %half_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    check.compare<@approximate_tanh, @approximate_tanh_oracle>(%input, %vector_out, %scalar_out, %half_out) : (tensor<512xf32>, tensor<512xf32>, tensor<64xf32>, tensor<512xf32>) -> () {
+      check.expect.approximate actual(%vector_out) expected(%vector_out) atol(0.0001) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+      check.expect.approximate actual(%scalar_out) expected(%scalar_out) atol(0.0001) rtol(0.0) nan(same) : tensor<64xf32>, tensor<64xf32>
+      check.expect.approximate actual(%half_out) expected(%half_out) atol(0.004) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+    }
+  }
+  // The scalar form reads the first 64 inputs.
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(128.0) step(-0.5) : tensor<512xf32>
+    %vector_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    %scalar_out = check.generate.fill value(-2.0) : tensor<64xf32>
+    %half_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    check.compare<@approximate_tanh, @approximate_tanh_oracle>(%input, %vector_out, %scalar_out, %half_out) : (tensor<512xf32>, tensor<512xf32>, tensor<64xf32>, tensor<512xf32>) -> () {
+      check.expect.approximate actual(%vector_out) expected(%vector_out) atol(0.0001) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+      check.expect.approximate actual(%scalar_out) expected(%scalar_out) atol(0.0001) rtol(0.0) nan(same) : tensor<64xf32>, tensor<64xf32>
+      check.expect.approximate actual(%half_out) expected(%half_out) atol(0.004) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+    }
+  }
+  // Encodings of the largest finite values, of the infinities and of NaN.
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(2139095039) step(-2147483648) period(2) : tensor<512xi32>
+    %vector_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    %scalar_out = check.generate.fill value(-2.0) : tensor<64xf32>
+    %half_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    check.compare<@approximate_tanh, @approximate_tanh_oracle>(%input, %vector_out, %scalar_out, %half_out) : (tensor<512xi32>, tensor<512xf32>, tensor<64xf32>, tensor<512xf32>) -> () {
+      check.expect.approximate actual(%vector_out) expected(%vector_out) atol(0.0001) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+      check.expect.approximate actual(%scalar_out) expected(%scalar_out) atol(0.0001) rtol(0.0) nan(same) : tensor<64xf32>, tensor<64xf32>
+      check.expect.approximate actual(%half_out) expected(%half_out) atol(0.004) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(2139095040) step(-2147483648) period(2) : tensor<512xi32>
+    %vector_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    %scalar_out = check.generate.fill value(-2.0) : tensor<64xf32>
+    %half_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    check.compare<@approximate_tanh, @approximate_tanh_oracle>(%input, %vector_out, %scalar_out, %half_out) : (tensor<512xi32>, tensor<512xf32>, tensor<64xf32>, tensor<512xf32>) -> () {
+      check.expect.approximate actual(%vector_out) expected(%vector_out) atol(0.0001) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+      check.expect.approximate actual(%scalar_out) expected(%scalar_out) atol(0.0001) rtol(0.0) nan(same) : tensor<64xf32>, tensor<64xf32>
+      check.expect.approximate actual(%half_out) expected(%half_out) atol(0.004) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+    }
+  }
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(2143289344) step(1) period(2) : tensor<512xi32>
+    %vector_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    %scalar_out = check.generate.fill value(-2.0) : tensor<64xf32>
+    %half_out = check.generate.fill value(-2.0) : tensor<512xf32>
+    check.compare<@approximate_tanh, @approximate_tanh_oracle>(%input, %vector_out, %scalar_out, %half_out) : (tensor<512xi32>, tensor<512xf32>, tensor<64xf32>, tensor<512xf32>) -> () {
+      check.expect.approximate actual(%vector_out) expected(%vector_out) atol(0.0001) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+      check.expect.approximate actual(%scalar_out) expected(%scalar_out) atol(0.0001) rtol(0.0) nan(same) : tensor<64xf32>, tensor<64xf32>
+      check.expect.approximate actual(%half_out) expected(%half_out) atol(0.004) rtol(0.0) nan(same) : tensor<512xf32>, tensor<512xf32>
+    }
+  }
+  check.return
+}

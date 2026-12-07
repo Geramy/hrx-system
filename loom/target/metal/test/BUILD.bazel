@@ -143,6 +143,13 @@ loom_test(
 )
 
 loom_test(
+    name = "hyperbolic_tangent_tests",
+    srcs = ["hyperbolic_tangent.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [METAL_HARDWARE_PROFILE],
+)
+
+loom_test(
     name = "strict_exp2_tests",
     srcs = ["strict_exp2.loom"],
     benchmark_smoke = False,

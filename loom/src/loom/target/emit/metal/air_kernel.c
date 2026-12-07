@@ -1750,6 +1750,42 @@ static iree_status_t loom_metal_air_emit_math(
                                         LOOM_METAL_AIR_ATTRS_PURE);
 }
 
+// air.fast_tanh returns NaN for large positive arguments (57, not 33). tanh is
+// +-1 in f16 and f32 from |x| = 16 on. The ordered comparisons leave a NaN
+// operand as it is.
+static iree_status_t loom_metal_air_emit_tanh(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  const loom_metal_air_type_t type =
+      loom_metal_air_value_type(state->air, packet->operands[0]);
+  const loom_metal_air_type_t scalar_type =
+      loom_metal_air_scalar_of(state, type);
+  const bool is_half = loom_metal_air_type_kind(state->air, scalar_type) ==
+                       LOOM_METAL_AIR_TYPE_HALF;
+  const uint64_t limit_bits = is_half ? UINT64_C(0x4D00) : UINT64_C(0x41800000);
+  const uint64_t sign_bit = is_half ? UINT64_C(0x8000) : UINT64_C(0x80000000);
+  loom_metal_air_packet_t limited = *packet;
+  for (int i = 0; i < 2; ++i) {
+    loom_metal_air_value_t limit = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_const_float_bits(
+        state->air, scalar_type, i == 0 ? limit_bits : limit_bits | sign_bit,
+        &limit));
+    if (type != scalar_type) {
+      IREE_RETURN_IF_ERROR(
+          loom_metal_air_const_splat(state->air, type, limit, &limit));
+    }
+    loom_metal_air_value_t exceeds = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+        state->air, packet->block,
+        i == 0 ? LOOM_METAL_AIR_FCMP_OGT : LOOM_METAL_AIR_FCMP_OLT, 0,
+        limited.operands[0], limit, &exceeds));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_select(
+        state->air, packet->block, 0, exceeds, limit, limited.operands[0],
+        &limited.operands[0]));
+  }
+  return loom_metal_air_emit_math(state, &limited, "tanh", 1);
+}
+
 static iree_status_t loom_metal_air_emit_cast(
     loom_metal_air_kernel_state_t* state, const loom_metal_air_packet_t* packet,
     loom_metal_air_cast_op_t cast_op) {
@@ -4040,7 +4076,7 @@ static iree_status_t loom_metal_air_emit_packet(
     case METAL_AIR_CORE_DESCRIPTOR_REF_TAN:
       return loom_metal_air_emit_math(state, packet, "tan", 1);
     case METAL_AIR_CORE_DESCRIPTOR_REF_TANH:
-      return loom_metal_air_emit_math(state, packet, "tanh", 1);
+      return loom_metal_air_emit_tanh(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_POW:
       return loom_metal_air_emit_math(state, packet, "pow", 2);
 
