@@ -61,7 +61,9 @@ typedef iree_status_t (*loom_serve_text_cache_evaluate_fn_t)(
 // signed endpoint space. Every selected count has been evaluated against the
 // soft target; geometric search is a heuristic, not a promise of optimality for
 // arbitrary source size functions. The final evaluation is the selected source
-// declaration, ready for native compilation. Evaluation errors propagate
+// declaration, ready for native compilation. An automatic candidate whose
+// evaluation is RESOURCE_EXHAUSTED is too large, as if it exceeded the soft
+// target. The baseline evaluation and all other evaluation errors propagate
 // without disabling caches.
 iree_status_t loom_serve_text_cache_select(
     const loom_serve_text_cache_options_t* options,

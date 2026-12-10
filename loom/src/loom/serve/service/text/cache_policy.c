@@ -18,6 +18,25 @@ static iree_host_size_t loom_serve_text_cache_endpoints(
          (session_capacity ? session_capacity + 1 : 0);
 }
 
+static iree_status_t loom_serve_text_cache_evaluate_candidate(
+    loom_serve_text_cache_evaluate_fn_t evaluate, void* user_data,
+    iree_host_size_t checkpoint_capacity, uint64_t baseline_bytes,
+    uint64_t target_bytes, bool* out_fits, uint64_t* out_additional) {
+  *out_fits = false;
+  *out_additional = 0;
+  loom_serve_text_cache_cost_t cost = {0};
+  iree_status_t status = evaluate(user_data, checkpoint_capacity, &cost);
+  if (iree_status_is_resource_exhausted(status)) {
+    iree_status_free(status);
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(status);
+  *out_additional =
+      cost.storage_bytes - iree_min(cost.storage_bytes, baseline_bytes);
+  *out_fits = *out_additional <= target_bytes;
+  return iree_ok_status();
+}
+
 iree_status_t loom_serve_text_cache_select(
     const loom_serve_text_cache_options_t* options,
     iree_host_size_t explicit_capacity,
@@ -48,12 +67,12 @@ iree_status_t loom_serve_text_cache_select(
     for (iree_host_size_t count = maximum; count && iree_status_is_ok(status);
          --count) {
       evaluated_capacity = out_selection->checkpoint_capacity + count;
-      loom_serve_text_cache_cost_t cost = {0};
-      status = evaluate(user_data, evaluated_capacity, &cost);
-      const uint64_t additional =
-          cost.storage_bytes -
-          iree_min(cost.storage_bytes, baseline.storage_bytes);
-      if (iree_status_is_ok(status) && additional <= options->target_bytes) {
+      bool fits = false;
+      uint64_t additional = 0;
+      status = loom_serve_text_cache_evaluate_candidate(
+          evaluate, user_data, evaluated_capacity, baseline.storage_bytes,
+          options->target_bytes, &fits, &additional);
+      if (iree_status_is_ok(status) && fits) {
         out_selection->prefix_capacity = count;
         out_selection->checkpoint_capacity = evaluated_capacity;
         out_selection->additional_bytes = additional;
@@ -70,13 +89,13 @@ iree_status_t loom_serve_text_cache_select(
     while (lower < upper && iree_status_is_ok(status)) {
       evaluated_capacity =
           explicit_capacity + out_selection->prefix_capacity + candidate + 1;
-      loom_serve_text_cache_cost_t cost = {0};
-      status = evaluate(user_data, evaluated_capacity, &cost);
+      bool fits = false;
+      uint64_t additional = 0;
+      status = loom_serve_text_cache_evaluate_candidate(
+          evaluate, user_data, evaluated_capacity, baseline.storage_bytes,
+          options->target_bytes, &fits, &additional);
       if (iree_status_is_ok(status)) {
-        const uint64_t additional =
-            cost.storage_bytes -
-            iree_min(cost.storage_bytes, baseline.storage_bytes);
-        if (additional <= options->target_bytes) {
+        if (fits) {
           lower = candidate;
           out_selection->session_capacity = candidate;
           out_selection->checkpoint_capacity = evaluated_capacity;

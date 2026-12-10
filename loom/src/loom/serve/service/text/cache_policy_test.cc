@@ -30,6 +30,8 @@ struct CacheStorage {
   uint64_t alignment = 1;
   // A source error, independent of whether its size would fit the target.
   iree_host_size_t rejected = IREE_HOST_SIZE_MAX;
+  // First count whose fixed state no longer holds one model context.
+  iree_host_size_t exhausted = IREE_HOST_SIZE_MAX;
 
   static iree_status_t Evaluate(void* user_data, iree_host_size_t count,
                                 loom_serve_text_cache_cost_t* out_cost) {
@@ -37,6 +39,10 @@ struct CacheStorage {
     storage->evaluations.push_back(count);
     if (count == storage->rejected) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "source failure");
+    }
+    if (count >= storage->exhausted) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "state pool cannot hold one model context");
     }
     const uint64_t slots =
         count ? 2 * storage->residents + count : storage->residents;
@@ -142,6 +148,96 @@ TEST(TextCachePolicy, SourceFailureIsNotAReasonToSilentlyDisableCaching) {
       loom_serve_text_cache_select(&options, 0, CacheStorage::Evaluate,
                                    &storage, &selection));
   EXPECT_EQ(storage.evaluations, std::vector<iree_host_size_t>({0, 2}));
+}
+
+TEST(TextCachePolicy, DetachedCountsThatExhaustStateAreTooLarge) {
+  CacheStorage storage;
+  storage.exhausted = 6;
+  const loom_serve_text_cache_options_t options = {
+      UINT64_C(1) << 40, LOOM_SERVE_TEXT_CACHE_AUTOMATIC, 0};
+  loom_serve_text_cache_selection_t selection;
+  IREE_ASSERT_OK(loom_serve_text_cache_select(
+      &options, 0, CacheStorage::Evaluate, &storage, &selection));
+  EXPECT_EQ(selection.prefix_capacity, 0u);
+  EXPECT_EQ(selection.session_capacity, 4u);
+  EXPECT_EQ(selection.checkpoint_capacity, 5u);
+  EXPECT_EQ(selection.additional_bytes, 900u);
+  EXPECT_EQ(storage.evaluations,
+            std::vector<iree_host_size_t>({0, 2, 3, 5, 9, 7, 6, 5}));
+}
+
+TEST(TextCachePolicy, PrefixCountsThatExhaustStateAreTooLarge) {
+  const loom_serve_text_cache_options_t options = {
+      UINT64_C(1) << 40, LOOM_SERVE_TEXT_CACHE_AUTOMATIC,
+      LOOM_SERVE_TEXT_CACHE_AUTOMATIC};
+  {
+    CacheStorage storage;
+    storage.exhausted = 2;
+    loom_serve_text_cache_selection_t selection;
+    IREE_ASSERT_OK(loom_serve_text_cache_select(
+        &options, 0, CacheStorage::Evaluate, &storage, &selection));
+    EXPECT_EQ(selection.prefix_capacity, 1u);
+    EXPECT_EQ(selection.session_capacity, 0u);
+    EXPECT_EQ(selection.checkpoint_capacity, 1u);
+    EXPECT_EQ(selection.additional_bytes, 500u);
+    EXPECT_EQ(storage.evaluations,
+              std::vector<iree_host_size_t>({0, 2, 1, 3, 1}));
+  }
+  {
+    CacheStorage storage;
+    storage.exhausted = 1;
+    loom_serve_text_cache_selection_t selection;
+    IREE_ASSERT_OK(loom_serve_text_cache_select(
+        &options, 0, CacheStorage::Evaluate, &storage, &selection));
+    EXPECT_EQ(selection.prefix_capacity, 0u);
+    EXPECT_EQ(selection.session_capacity, 0u);
+    EXPECT_EQ(selection.checkpoint_capacity, 0u);
+    EXPECT_EQ(selection.additional_bytes, 0u);
+    EXPECT_EQ(storage.evaluations,
+              std::vector<iree_host_size_t>({0, 2, 1, 2, 0}));
+  }
+}
+
+TEST(TextCachePolicy, SourceFailureAfterExhaustedCandidatePropagates) {
+  CacheStorage storage;
+  storage.exhausted = 9;
+  storage.rejected = 7;
+  const loom_serve_text_cache_options_t options = {
+      UINT64_C(1) << 40, LOOM_SERVE_TEXT_CACHE_AUTOMATIC, 0};
+  loom_serve_text_cache_selection_t selection;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_serve_text_cache_select(&options, 0, CacheStorage::Evaluate,
+                                   &storage, &selection));
+  EXPECT_EQ(storage.evaluations,
+            std::vector<iree_host_size_t>({0, 2, 3, 5, 9, 7}));
+}
+
+TEST(TextCachePolicy, BaselineThatExhaustsStateFailsRegistration) {
+  {
+    CacheStorage storage;
+    storage.exhausted = 3;
+    const loom_serve_text_cache_options_t options = {
+        UINT64_C(1) << 40, LOOM_SERVE_TEXT_CACHE_AUTOMATIC,
+        LOOM_SERVE_TEXT_CACHE_AUTOMATIC};
+    loom_serve_text_cache_selection_t selection;
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_RESOURCE_EXHAUSTED,
+        loom_serve_text_cache_select(&options, 3, CacheStorage::Evaluate,
+                                     &storage, &selection));
+    EXPECT_EQ(storage.evaluations, std::vector<iree_host_size_t>({3}));
+  }
+  {
+    CacheStorage storage;
+    storage.exhausted = 4;
+    const loom_serve_text_cache_options_t options = {UINT64_C(1) << 40, 2, 1};
+    loom_serve_text_cache_selection_t selection;
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_RESOURCE_EXHAUSTED,
+        loom_serve_text_cache_select(&options, 0, CacheStorage::Evaluate,
+                                     &storage, &selection));
+    EXPECT_EQ(storage.evaluations, std::vector<iree_host_size_t>({4}));
+  }
 }
 
 }  // namespace
