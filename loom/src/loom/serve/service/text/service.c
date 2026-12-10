@@ -234,18 +234,31 @@ iree_status_t loom_serve_text_service_try_open(
   // Before this shard takes the request, every other shard of its ring has to
   // hold an equivalent one. Fanning out first means a failure costs nothing:
   // no consumer exists yet and the caller keeps its request.
+  loom_serve_text_ring_origin_t* origin = NULL;
+  if (loom_serve_text_shard_is_ringed(&service->shard)) {
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_ring_origin_allocate(service->host_allocator, &origin));
+  }
   loom_serve_text_shard_sequence_t ring_sequence = 0;
   iree_status_t status = loom_serve_text_shard_fan_out(
       service, iree_string_builder_view(&request->body), request->session,
       request->checkpoint, &ring_sequence);
+  if (!iree_status_is_ok(status)) {
+    loom_serve_text_ring_origin_free(origin);
+  }
   if (iree_status_is_deferred(status)) {
     iree_status_ignore(status);
     return iree_ok_status();
   }
   IREE_RETURN_IF_ERROR(status);
   loom_serve_text_consumer_t consumer;
-  IREE_RETURN_IF_ERROR(loom_serve_text_stream_allocate(
-      service->name, request, service->host_allocator, out_stream, &consumer));
+  status = loom_serve_text_stream_allocate(
+      service->name, request, service->host_allocator, out_stream, &consumer);
+  if (!iree_status_is_ok(status)) {
+    loom_serve_text_ring_origin_free(origin);
+    return status;
+  }
+  consumer = loom_serve_text_ring_origin_attach(origin, consumer);
   const loom_serve_text_request_t* input =
       loom_serve_text_stream_request(*out_stream);
   const loom_serve_text_receipt_t receipt =
@@ -490,9 +503,22 @@ static iree_status_t loom_serve_text_enqueue(
                          "pending request queue is full"),
         service->host_allocator);
   }
+  loom_serve_text_ring_origin_t* origin = NULL;
+  if (loom_serve_text_shard_is_ringed(&service->shard)) {
+    status =
+        loom_serve_text_ring_origin_allocate(service->host_allocator, &origin);
+    if (!iree_status_is_ok(status)) {
+      return loom_serve_text_http_reject(&service->telemetry, connection,
+                                         receipt, 503, "Service Unavailable",
+                                         status, service->host_allocator);
+    }
+  }
   loom_serve_text_shard_sequence_t ring_sequence = 0;
   status = loom_serve_text_shard_fan_out(service, request->body, name,
                                          checkpoint_name, &ring_sequence);
+  if (!iree_status_is_ok(status)) {
+    loom_serve_text_ring_origin_free(origin);
+  }
   if (iree_status_is_deferred(status)) {
     iree_status_ignore(status);
     if (service->held.count == service->held.capacity) {
@@ -517,10 +543,12 @@ static iree_status_t loom_serve_text_enqueue(
       connection, &service->telemetry, receipt, encodes,
       service->host_allocator, &consumer);
   if (!iree_status_is_ok(status)) {
+    loom_serve_text_ring_origin_free(origin);
     return loom_serve_text_http_reject(&service->telemetry, connection, receipt,
                                        503, "Service Unavailable", status,
                                        service->host_allocator);
   }
+  consumer = loom_serve_text_ring_origin_attach(origin, consumer);
   loom_serve_text_pending_push(service, consumer, request->body, name,
                                checkpoint, encodes ? &sequence : NULL,
                                ring_sequence, receipt);
