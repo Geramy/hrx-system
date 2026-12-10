@@ -39,6 +39,11 @@ iree_status_t loom_serve_text_eviction_initialize(
         (void**)&out_eviction->parking_prefixes);
   }
   if (iree_status_is_ok(status)) {
+    status = iree_allocator_malloc_array(host_allocator, capacity,
+                                         sizeof(*out_eviction->suspending),
+                                         (void**)&out_eviction->suspending);
+  }
+  if (iree_status_is_ok(status)) {
     out_eviction->capacity = capacity;
   }
   return status;
@@ -50,6 +55,7 @@ void loom_serve_text_eviction_deinitialize(
   iree_allocator_free(eviction->host_allocator, eviction->victims);
   iree_allocator_free(eviction->host_allocator, eviction->parking);
   iree_allocator_free(eviction->host_allocator, eviction->parking_prefixes);
+  iree_allocator_free(eviction->host_allocator, eviction->suspending);
   memset(eviction, 0, sizeof(*eviction));
 }
 
@@ -279,7 +285,8 @@ void loom_serve_text_eviction_propose(
     const loom_serve_text_session_cache_t* cache,
     const loom_serve_text_session_cache_entry_t* protected_entry,
     const loom_serve_text_row_t* row, loom_serve_text_reserve_mode_t mode,
-    iree_host_size_t extent, loom_serve_text_shard_decision_t* out_proposal) {
+    iree_host_size_t extent, bool force,
+    loom_serve_text_shard_decision_t* out_proposal) {
   out_proposal->value = 0;
   if (!eviction->capacity) {
     return;
@@ -289,7 +296,11 @@ void loom_serve_text_eviction_propose(
   loom_serve_text_eviction_demand_t demand = loom_serve_text_eviction_demand(
       &pool, mode, extent, loom_serve_text_row_pool_usage(row),
       loom_serve_text_row_pool_reclaimable(row));
-  if (demand.free_bytes >= demand.need_bytes && pool.page_bytes) {
+  if (demand.free_bytes >= demand.need_bytes) {
+    if (!force || !pool.page_bytes) {
+      ++eviction->unexplained_denials;
+      return;
+    }
     demand.need_bytes = iree_max(demand.need_bytes, pool.page_bytes);
     demand.free_bytes = demand.need_bytes - 1;
   }
@@ -322,6 +333,35 @@ static iree_status_t loom_serve_text_eviction_suspend(
   return iree_ok_status();
 }
 
+iree_status_t loom_serve_text_eviction_suspend_recurrence(
+    loom_serve_text_eviction_t* eviction,
+    loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    const char* name, loom_runtime_execution_frontier_t* out_frontier,
+    bool* out_ready, bool* out_acted) {
+  *out_ready = true;
+  *out_acted = false;
+  loom_serve_text_session_cache_entry_t* entry =
+      loom_serve_text_session_cache_find(cache, iree_make_cstring_view(name));
+  if (!eviction->capacity || !entry || !entry->endpoint.state ||
+      (!entry->endpoint.pending &&
+       !loom_serve_text_checkpoint_holds_recurrence(entry->endpoint.state))) {
+    return iree_ok_status();
+  }
+  if (entry == protected_entry || entry->endpoint.pending ||
+      !loom_serve_text_checkpoint_can_suspend_recurrence(
+          entry->endpoint.state)) {
+    *out_ready = false;
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_submit_suspend_recurrence(
+      entry->endpoint.state, true, out_frontier));
+  ++entry->endpoint.pending;
+  eviction->suspending[eviction->suspending_count++] = entry;
+  *out_acted = true;
+  return iree_ok_status();
+}
+
 static iree_status_t loom_serve_text_eviction_suspend_prefix(
     loom_serve_text_eviction_t* eviction, loom_serve_text_prefix_entry_t* entry,
     loom_runtime_execution_frontier_t* out_frontier) {
@@ -351,12 +391,17 @@ uint64_t loom_serve_text_eviction_decision_bytes(
       }
       continue;
     }
+    const char* name = decision->names[i];
+    const bool recurrence = name[0] == LOOM_SERVE_TEXT_EVICTION_SUSPEND_NAME;
     const loom_serve_text_session_cache_entry_t* entry =
         loom_serve_text_session_cache_find(
-            cache, iree_make_cstring_view(decision->names[i]));
+            cache, iree_make_cstring_view(name + recurrence));
     if (entry && entry != protected_entry && entry->endpoint.state &&
         !entry->endpoint.pending) {
-      bytes += loom_serve_text_checkpoint_snapshot_bytes(entry->endpoint.state);
+      bytes += recurrence ? loom_serve_text_checkpoint_recurrence_bytes(
+                                entry->endpoint.state)
+                          : loom_serve_text_checkpoint_snapshot_bytes(
+                                entry->endpoint.state);
     }
   }
   return bytes;
@@ -438,7 +483,16 @@ iree_status_t loom_serve_text_eviction_unfollowable(const char* name) {
       IREE_STATUS_INTERNAL,
       "this shard cannot follow its ring's decision on '%s'; its cards no "
       "longer hold the same histories",
-      name[0] > LOOM_SERVE_TEXT_EVICTION_RELEASE_NAME ? name : name + 1);
+      loom_serve_text_eviction_display_name(name));
+}
+
+const char* loom_serve_text_eviction_display_name(const char* name) {
+  return name[0] == LOOM_SERVE_TEXT_EVICTION_PREFIX_NAME ||
+                 name[0] == LOOM_SERVE_TEXT_EVICTION_RETAIN_NAME ||
+                 name[0] == LOOM_SERVE_TEXT_EVICTION_RELEASE_NAME ||
+                 name[0] == LOOM_SERVE_TEXT_EVICTION_SUSPEND_NAME
+             ? name + 1
+             : name;
 }
 
 // A frontier is only a copy of state its prompt can rebuild, so a shard that
@@ -544,6 +598,13 @@ iree_status_t loom_serve_text_eviction_complete_park(
     loom_serve_text_prefix_cache_park(eviction->prefixes, entry);
   }
   eviction->parking_prefix_count = 0;
+  for (iree_host_size_t i = 0; i < eviction->suspending_count; ++i) {
+    loom_serve_text_session_cache_entry_t* entry = eviction->suspending[i];
+    --entry->endpoint.pending;
+    loom_serve_text_checkpoint_complete_suspend_recurrence(
+        entry->endpoint.state);
+  }
+  eviction->suspending_count = 0;
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0; i < eviction->parking_count; ++i) {
     loom_serve_text_session_cache_entry_t* entry = eviction->parking[i];

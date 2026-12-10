@@ -46,6 +46,13 @@ typedef struct loom_serve_text_eviction_t {
   // Prefix records whose suspension is in flight, protected the same way.
   loom_serve_text_prefix_entry_t** parking_prefixes;
   iree_host_size_t parking_prefix_count;
+  // Detached histories whose recurrence alone is moving to host memory,
+  // protected the same way.
+  loom_serve_text_session_cache_entry_t** suspending;
+  iree_host_size_t suspending_count;
+  // Denials with room in the logical pool and a recurrent slot to spare, which
+  // parking cannot answer.
+  uint64_t unexplained_denials;
   // Snapshot bytes of the wake being admitted, or zero.
   uint64_t waking_bytes;
 } loom_serve_text_eviction_t;
@@ -109,14 +116,28 @@ iree_host_size_t loom_serve_text_eviction_collect(
 
 // Names the idle histories this shard would park for an admission that was
 // just denied, at most LOOM_SERVE_TEXT_SHARD_DECISION_NAMES of them. A denial
-// the estimate cannot explain still parks the oldest. A zero value parks
-// nothing.
+// known to want pages (|force|) parks the oldest even when the estimate fits,
+// since the estimate leaves out forked tails and cold prefixes. Any other
+// denial the estimate cannot explain parks nothing and is counted. A zero
+// value parks nothing.
 void loom_serve_text_eviction_propose(
     loom_serve_text_eviction_t* eviction, loom_serve_text_model_t* model,
     const loom_serve_text_session_cache_t* cache,
     const loom_serve_text_session_cache_entry_t* protected_entry,
     const loom_serve_text_row_t* row, loom_serve_text_reserve_mode_t mode,
-    iree_host_size_t extent, loom_serve_text_shard_decision_t* out_proposal);
+    iree_host_size_t extent, bool force,
+    loom_serve_text_shard_decision_t* out_proposal);
+
+// Starts moving the recurrence of the detached history |name| to host memory,
+// keeping its pages. out_ready is false while the history is borrowed or busy;
+// out_acted reports submitted work, completed by complete_park. A history
+// absent here or already without its recurrence needs nothing.
+iree_status_t loom_serve_text_eviction_suspend_recurrence(
+    loom_serve_text_eviction_t* eviction,
+    loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    const char* name, loom_runtime_execution_frontier_t* out_frontier,
+    bool* out_ready, bool* out_acted);
 
 // Names of prefix records start with this byte, which no session name holds.
 #define LOOM_SERVE_TEXT_EVICTION_PREFIX_NAME '\x01'
@@ -131,6 +152,9 @@ void loom_serve_text_eviction_propose(
 // Names of running requests a ring suspends start with this byte, followed by
 // the request's ring sequence in 16 hexadecimal digits. Parking ignores them.
 #define LOOM_SERVE_TEXT_EVICTION_ROW_NAME '\x04'
+// A ring decision whose only name starts with this byte moves the recurrence
+// of the detached history it names to host memory, keeping its pages.
+#define LOOM_SERVE_TEXT_EVICTION_SUSPEND_NAME '\x05'
 
 // Appends the name of running request |sequence| to proposal, which has room
 // for it.
@@ -188,6 +212,9 @@ loom_serve_text_eviction_standing_t loom_serve_text_eviction_classify(
 
 // The failure of a shard that can never follow its ring's decision on name.
 iree_status_t loom_serve_text_eviction_unfollowable(const char* name);
+
+// The history or record a decision name refers to, without its kind byte.
+const char* loom_serve_text_eviction_display_name(const char* name);
 
 // Whether this shard can park every name of decision now.
 bool loom_serve_text_eviction_followable(

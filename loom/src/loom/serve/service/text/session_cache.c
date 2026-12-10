@@ -41,8 +41,10 @@ bool loom_serve_text_session_cache_inspect(
 iree_status_t loom_serve_text_session_cache_initialize(
     iree_host_size_t capacity, iree_allocator_t host_allocator,
     loom_serve_text_session_cache_t* out_cache) {
-  *out_cache = (loom_serve_text_session_cache_t){
-      .host_allocator = host_allocator, .capacity = capacity};
+  *out_cache =
+      (loom_serve_text_session_cache_t){.host_allocator = host_allocator,
+                                        .capacity = capacity,
+                                        .resident_capacity = capacity};
   if (!capacity) {
     return iree_ok_status();
   }
@@ -234,6 +236,43 @@ loom_serve_text_session_cache_entry_t* loom_serve_text_session_cache_insert(
   ++cache->count;
   cache->entry_extent = iree_max(cache->entry_extent, index + 1);
   return entry;
+}
+
+iree_host_size_t loom_serve_text_session_cache_resident_count(
+    const loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry) {
+  iree_host_size_t count = 0;
+  for (iree_host_size_t i = 0; i < cache->entry_extent; ++i) {
+    const loom_serve_text_session_cache_entry_t* entry = &cache->entries[i];
+    count += entry != protected_entry && entry->endpoint.state &&
+             loom_serve_text_checkpoint_holds_recurrence(entry->endpoint.state);
+  }
+  return count;
+}
+
+bool loom_serve_text_session_cache_admits_resident(
+    const loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry) {
+  return loom_serve_text_session_cache_resident_count(cache, protected_entry) <
+         cache->resident_capacity;
+}
+
+loom_serve_text_session_cache_entry_t*
+loom_serve_text_session_cache_oldest_resident(
+    loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry) {
+  loom_serve_text_session_cache_entry_t* oldest = NULL;
+  for (iree_host_size_t i = 0; i < cache->entry_extent; ++i) {
+    loom_serve_text_session_cache_entry_t* entry = &cache->entries[i];
+    if (loom_serve_text_session_cache_entry_eligible(entry, protected_entry) &&
+        loom_serve_text_checkpoint_can_suspend_recurrence(
+            entry->endpoint.state) &&
+        (!oldest || loom_serve_text_session_lifetime_older(
+                        &entry->lifetime, &oldest->lifetime))) {
+      oldest = entry;
+    }
+  }
+  return oldest;
 }
 
 loom_serve_text_session_cache_entry_t* loom_serve_text_session_cache_oldest_idle(

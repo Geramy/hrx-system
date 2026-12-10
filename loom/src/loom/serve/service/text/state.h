@@ -39,6 +39,15 @@ enum loom_serve_text_state_flag_bits_e {
 typedef uint32_t loom_serve_text_state_flags_t;
 
 // Next owner action after the current maintenance frontier succeeds.
+// What the last reservation plan lacked when it returned none.
+typedef enum loom_serve_text_state_denial_e {
+  LOOM_SERVE_TEXT_STATE_DENIAL_NONE = 0,
+  // Logical page IDs.
+  LOOM_SERVE_TEXT_STATE_DENIAL_PAGES,
+  // A recurrent slot, or the carry entry an endpoint holds with one.
+  LOOM_SERVE_TEXT_STATE_DENIAL_RECURRENCE,
+} loom_serve_text_state_denial_t;
+
 typedef enum loom_serve_text_trim_phase_e {
   LOOM_SERVICE_TEXT_TRIM_COMPLETE,
   LOOM_SERVICE_TEXT_TRIM_RELOCATE,
@@ -93,6 +102,9 @@ typedef struct loom_serve_text_state_checkpoint_t {
   uint32_t source_position;
   // Retained recurrent slot, or UINT32_MAX while suspended.
   uint32_t recurrent_slot;
+  // Index among the endpoints holding a recurrent slot, which also selects
+  // the carry entry after the rows' entries; UINT32_MAX without a slot.
+  uint32_t resident;
   // Number of retained physical pages; zero while suspended.
   uint32_t block_count;
   // Owned logical-order IDs for this immutable endpoint's live extent.
@@ -100,6 +112,10 @@ typedef struct loom_serve_text_state_checkpoint_t {
   // Owned capture payload independent of active rows. Successful suspension
   // releases physical IDs; terminal failure retains them until teardown.
   loom_runtime_snapshot_t* snapshot;
+  // Owned capture of the recurrent slot and carry alone, taken while the pages
+  // stayed resident; NULL while they are resident. A snapshot captured after
+  // it holds only the pages.
+  loom_runtime_snapshot_t* recurrence;
 } loom_serve_text_state_checkpoint_t;
 
 // Retained text storage, independent of source compilation and VM invocation.
@@ -133,6 +149,8 @@ struct loom_serve_text_state_t {
   loom_serve_text_state_row_t** rows;
   // Prepared logical plans whose selected IDs exclude compaction until freed.
   struct loom_serve_text_state_reservation_t* prepared_reservations;
+  // Why the last plan prepared was refused, for choosing what to evict.
+  loom_serve_text_state_denial_t denial;
   // Validated source geometry and retained initialization payloads.
   loom_serve_text_storage_t storage;
   // Cold source-declared roots, stable across row growth and state compaction.
@@ -141,8 +159,13 @@ struct loom_serve_text_state_t {
   struct {
     // Configured cold record count, including before allocation.
     uint32_t capacity;
+    // Records that may hold a recurrent slot and carry entry at once, as
+    // source storage reserves them; the remaining records hold pages alone.
+    uint32_t resident_capacity;
     // Available checkpoint IDs; each live endpoint owns one.
     loom_runtime_block_pool_t pool;
+    // Available resident indices; each endpoint holding a slot owns one.
+    loom_runtime_block_pool_t residents;
     // Owned records indexed by checkpoint ID.
     loom_serve_text_state_checkpoint_t* values;
   } checkpoints;
@@ -276,20 +299,21 @@ void loom_serve_text_state_backing_deinitialize(loom_serve_text_state_t* state);
 // Recurrent writer replacement alone does not release row-private storage.
 void loom_serve_text_state_backing_row_changed(
     loom_serve_text_state_row_t* row);
-void loom_serve_text_state_backing_checkpoint_changed(
-    loom_serve_text_state_checkpoint_t* checkpoint);
+void loom_serve_text_state_backing_resident_changed(
+    loom_serve_text_state_t* state, uint32_t resident, bool live);
 
 // Joins an already-successful native frontier before reusing its operation
 // slot. The serialized owner has observed the model's successful readiness.
 void loom_serve_text_state_complete_backing(loom_serve_text_state_t* state);
 
 // Takes a free endpoint record for a parked snapshot, as if just suspended: no
-// pages or recurrent slot are held until a cold restore. *out_checkpoint is
-// NULL when every record is in use; ownership of snapshot then stays with the
-// caller.
+// pages or recurrent slot are held until a cold restore. recurrence is the
+// separate slot image when snapshot holds only pages, or NULL.
+// *out_checkpoint is NULL when every record is in use; ownership of both
+// snapshots then stays with the caller.
 iree_status_t loom_serve_text_state_checkpoint_adopt(
     loom_serve_text_state_t* state, uint32_t position, uint32_t source_position,
-    loom_runtime_snapshot_t* snapshot,
+    loom_runtime_snapshot_t* snapshot, loom_runtime_snapshot_t* recurrence,
     loom_serve_text_state_checkpoint_t** out_checkpoint);
 
 // Retains logical placement facts for the successfully published native edits.
@@ -475,6 +499,18 @@ iree_status_t loom_serve_text_state_checkpoint_snapshot_bytes(
 void loom_serve_text_state_checkpoint_complete_suspend(
     loom_serve_text_state_checkpoint_t* checkpoint);
 void loom_serve_text_state_checkpoint_release(
+    loom_serve_text_state_checkpoint_t* checkpoint);
+// Captures only the recurrent slot and carry of an endpoint holding them,
+// keeping its pages resident, charged as checkpoint_submit_suspend charges.
+// An endpoint without a slot captures nothing.
+iree_status_t loom_serve_text_state_checkpoint_submit_suspend_recurrence(
+    loom_serve_text_state_checkpoint_t* checkpoint, bool required);
+// Bytes that capture would take; zero without a slot.
+iree_status_t loom_serve_text_state_checkpoint_recurrence_bytes(
+    loom_serve_text_state_checkpoint_t* checkpoint, uint64_t* out_bytes);
+// After successful readiness, parks the image and releases the slot and its
+// resident index. The pages stay with the endpoint.
+void loom_serve_text_state_checkpoint_complete_suspend_recurrence(
     loom_serve_text_state_checkpoint_t* checkpoint);
 // Starts at a successfully completed model frontier and submits dead-backing
 // release. The owner excludes mutation until complete_trim finishes all phases;

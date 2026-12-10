@@ -31,6 +31,8 @@ typedef struct loom_serve_text_parked_list_t {
   loom_serve_text_parked_t* first;
   loom_serve_text_parked_t* last;
   iree_host_size_t count;
+  // Borrowed model whose spill store holds the snapshots, once recovered.
+  loom_serve_text_model_t* model;
 } loom_serve_text_parked_list_t;
 
 void loom_serve_text_parked_list_initialize(
@@ -49,7 +51,9 @@ loom_serve_text_parked_t* loom_serve_text_parked_find(
 // Describes the conversation of a suspended endpoint in its snapshot's tag, so
 // that a later process can recover it: its name, transcript and frontier. A
 // conversation without a name or with media is not described and is not
-// recovered. Requires a snapshot no store tracks yet.
+// recovered, nor is one whose recurrence was suspended apart, until a
+// persisting deinitialize joins its images. Requires a snapshot no store
+// tracks yet.
 iree_status_t loom_serve_text_parked_describe(
     const loom_serve_text_session_lifetime_t* lifetime,
     const loom_serve_text_checkpoint_entry_t* endpoint,
@@ -59,10 +63,16 @@ iree_status_t loom_serve_text_parked_describe(
 // model's spill prefix, oldest first, releasing snapshots whose tag describes
 // none. The newest of two for one name wins. Without |adopt| every snapshot is
 // released and its file removed: a ring shard recovers its own files alone,
-// and its peers may have persisted a different set.
+// and its peers may have persisted a different set. A later persisting
+// deinitialize joins split images through |model|.
 iree_status_t loom_serve_text_parked_recover(
     loom_serve_text_parked_list_t* list, loom_serve_text_model_t* model,
     bool adopt);
+
+// Starts making both images of a parked state resident without waiting on a
+// disk; see loom_runtime_snapshot_prefetch. NOT_FOUND when either file is gone.
+iree_status_t loom_serve_text_parked_prefetch(
+    const loom_serve_text_parked_state_t* state, bool* out_resident);
 
 // Ends a parked conversation whose K/V is gone.
 void loom_serve_text_parked_discard(loom_serve_text_parked_list_t* list,

@@ -17,6 +17,8 @@ enum loom_serve_text_reservation_flag_bits_t {
   LOOM_SERVE_TEXT_RESERVATION_INSTALLED = 1u << 2,
   // The complete physical requirements have been materialized and retained.
   LOOM_SERVE_TEXT_RESERVATION_REQUIREMENTS = 1u << 3,
+  // The checkpoint's pages left the device too; restored.blocks are owned.
+  LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES = 1u << 4,
 };
 typedef uint32_t loom_serve_text_reservation_flags_t;
 
@@ -58,6 +60,10 @@ struct loom_serve_text_state_reservation_t {
   loom_runtime_snapshot_range_t* restore_ranges;
   // Number of restore descriptors.
   iree_host_size_t restore_count;
+  // Owned restore descriptors of a separate recurrent slot image, or NULL.
+  loom_runtime_snapshot_range_t* recurrence_ranges;
+  // Number of recurrence descriptors.
+  iree_host_size_t recurrence_count;
   // Owned uncertain additions for native admission; admitted borrows are
   // absent.
   loom_runtime_memory_range_t* commitments;

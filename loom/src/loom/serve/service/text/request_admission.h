@@ -84,6 +84,20 @@ iree_status_t loom_serve_text_follow(
 void loom_serve_text_propose_one(char kind, const char* name,
                                  loom_serve_text_shard_decision_t* out);
 
+// Proposes moving the recurrence of the oldest detached history other than
+// protected_entry that holds one to host memory; a zero value when none can.
+void loom_serve_text_propose_suspend(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    loom_serve_text_shard_decision_t* out);
+
+// Applies a proposal off a ring: parks the histories it names or suspends the
+// recurrence it names. out_acted reports submitted work.
+iree_status_t loom_serve_text_park_proposed(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    const loom_serve_text_shard_decision_t* proposal, bool* out_acted);
+
 // Admits ready text work or protects media consumers without worker waits.
 iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
                                             loom_runtime_service_flags_t flags,

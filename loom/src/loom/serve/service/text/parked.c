@@ -28,18 +28,49 @@ static void loom_serve_text_parked_unlink(loom_serve_text_parked_list_t* list,
   --list->count;
 }
 
+static iree_status_t loom_serve_text_parked_tag(
+    const loom_serve_text_session_lifetime_t* lifetime,
+    const loom_serve_text_checkpoint_entry_t* endpoint,
+    const loom_serve_text_parked_state_t* state,
+    iree_allocator_t host_allocator);
+
+// Joins a parked state's split images into one tagged image in the store, as
+// a single suspension would have parked it.
+static iree_status_t loom_serve_text_parked_join(
+    loom_serve_text_parked_list_t* list, loom_serve_text_parked_t* parked) {
+  if (!parked->state.recurrence) {
+    return iree_ok_status();
+  }
+  if (!list->model) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "split parked images need their model to join");
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_model_join_parked(list->model, &parked->state));
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_parked_tag(&parked->lifetime, &parked->endpoint,
+                                 &parked->state, list->host_allocator));
+  loom_serve_text_model_park_snapshot(list->model, parked->state.snapshot);
+  return iree_ok_status();
+}
+
 void loom_serve_text_parked_list_deinitialize(
     loom_serve_text_parked_list_t* list, loom_serve_text_telemetry_t* telemetry,
     bool persist) {
   while (list->first) {
     loom_serve_text_parked_t* parked = list->first;
     loom_serve_text_parked_unlink(list, parked);
+    if (persist) {
+      iree_status_t status = loom_serve_text_parked_join(list, parked);
+      if (iree_status_is_ok(status)) {
+        status = loom_runtime_snapshot_persist(parked->state.snapshot);
+      }
+      iree_status_ignore(status);
+    }
     loom_serve_text_telemetry_session_end(telemetry, &parked->lifetime);
     loom_serve_text_chat_completion_deinitialize(&parked->endpoint.completion);
-    if (persist) {
-      iree_status_ignore(loom_runtime_snapshot_persist(parked->state.snapshot));
-    }
     loom_runtime_snapshot_release(parked->state.snapshot);
+    loom_runtime_snapshot_release(parked->state.recurrence);
     iree_allocator_free(list->host_allocator, parked);
   }
 }
@@ -84,6 +115,17 @@ iree_status_t loom_serve_text_parked_describe(
     iree_allocator_t host_allocator) {
   loom_serve_text_parked_state_t state;
   loom_serve_text_checkpoint_describe(endpoint->state, &state);
+  return state.recurrence ? iree_ok_status()
+                          : loom_serve_text_parked_tag(lifetime, endpoint,
+                                                       &state, host_allocator);
+}
+
+static iree_status_t loom_serve_text_parked_tag(
+    const loom_serve_text_session_lifetime_t* lifetime,
+    const loom_serve_text_checkpoint_entry_t* endpoint,
+    const loom_serve_text_parked_state_t* parked,
+    iree_allocator_t host_allocator) {
+  const loom_serve_text_parked_state_t state = *parked;
   const iree_string_view_t name = iree_make_cstring_view(lifetime->name);
   const iree_string_view_t transcript = endpoint->completion.transcript;
   if (!state.snapshot || !name.size || !endpoint->completion.storage ||
@@ -200,6 +242,7 @@ static iree_status_t loom_serve_text_parked_decode(
 iree_status_t loom_serve_text_parked_recover(
     loom_serve_text_parked_list_t* list, loom_serve_text_model_t* model,
     bool adopt) {
+  list->model = model;
   iree_status_t status = iree_ok_status();
   uint64_t id = UINT64_C(1) << 62;
   for (loom_runtime_snapshot_t* snapshot =
@@ -219,6 +262,7 @@ iree_status_t loom_serve_text_parked_recover(
       loom_serve_text_parked_unlink(list, older);
       loom_serve_text_chat_completion_deinitialize(&older->endpoint.completion);
       loom_runtime_snapshot_release(older->state.snapshot);
+      loom_runtime_snapshot_release(older->state.recurrence);
       iree_allocator_free(list->host_allocator, older);
     }
     loom_serve_text_parked_append(list, parked);
@@ -233,7 +277,23 @@ void loom_serve_text_parked_discard(loom_serve_text_parked_list_t* list,
   loom_serve_text_telemetry_session_end(telemetry, &parked->lifetime);
   loom_serve_text_chat_completion_deinitialize(&parked->endpoint.completion);
   loom_runtime_snapshot_release(parked->state.snapshot);
+  loom_runtime_snapshot_release(parked->state.recurrence);
   iree_allocator_free(list->host_allocator, parked);
+}
+
+iree_status_t loom_serve_text_parked_prefetch(
+    const loom_serve_text_parked_state_t* state, bool* out_resident) {
+  loom_runtime_snapshot_t* images[] = {state->snapshot, state->recurrence};
+  *out_resident = true;
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(images); ++i) {
+    bool resident = true;
+    if (images[i]) {
+      IREE_RETURN_IF_ERROR(
+          loom_runtime_snapshot_prefetch(images[i], &resident));
+    }
+    *out_resident &= resident;
+  }
+  return iree_ok_status();
 }
 
 iree_status_t loom_serve_text_parked_take(

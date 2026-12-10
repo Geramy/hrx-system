@@ -116,6 +116,8 @@ static void loom_serve_text_retention_remove_plan(
   }
   if (iree_any_bit_set(plan->flags, LOOM_SERVE_TEXT_RESERVATION_COLD)) {
     --recurrent[plan->restored.recurrent_slot];
+  }
+  if (iree_any_bit_set(plan->flags, LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES)) {
     loom_serve_text_retention_remove_blocks(blocks, plan->prefix,
                                             plan->restored.blocks);
   }
@@ -169,7 +171,7 @@ static iree_status_t loom_serve_text_retention_request(
   if (iree_status_is_ok(status) &&
       iree_any_bit_set(request->flags, LOOM_SERVE_TEXT_RESERVATION_COLD)) {
     const iree_host_size_t index =
-        state->row_count + (request->checkpoint - state->checkpoints.values);
+        state->row_count + request->restored.resident;
     status = loom_serve_text_retention_append(
         query, 6, index * state->storage.carry_stride,
         state->storage.carry_stride, state->storage.carry_stride);
@@ -268,7 +270,9 @@ iree_status_t loom_serve_text_retention_forecast(
       }
     } else if (checkpoint->recurrent_slot != UINT32_MAX) {
       loom_serve_text_retention_select(
-          state, 6, (state->row_count + i) * state->storage.carry_stride,
+          state, 6,
+          (state->row_count + checkpoint->resident) *
+              state->storage.carry_stride,
           state->storage.carry_stride);
     }
   }

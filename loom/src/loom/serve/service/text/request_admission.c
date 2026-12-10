@@ -313,6 +313,7 @@ static iree_status_t loom_serve_text_follow_retain(
     return iree_ok_status();
   }
   if (service->cache.count > service->cache.capacity ||
+      !loom_serve_text_model_pin_available(service->model) ||
       service->completion.work != TEXT_WORK_NONE) {
     *out_ready = false;
     return iree_ok_status();
@@ -339,7 +340,8 @@ static iree_status_t loom_serve_text_retain_decided(
     if (name[0] == LOOM_SERVE_TEXT_EVICTION_PREFIX_NAME ||
         loom_serve_text_session_cache_find(&service->cache,
                                            iree_make_cstring_view(name)) ||
-        service->cache.count >= service->cache.capacity) {
+        service->cache.count >= service->cache.capacity ||
+        !loom_serve_text_model_pin_available(service->model)) {
       continue;
     }
     bool ready = false;
@@ -368,6 +370,27 @@ static void loom_serve_text_follow_release(loom_serve_text_service_t* service,
   service->pool.trim.pending = true;
 }
 
+// Moves to host memory the recurrence of the detached history a suspend
+// decision names, keeping its pages on the device.
+static iree_status_t loom_serve_text_follow_suspend(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    const char* name, bool* out_ready, bool* out_acted) {
+  *out_acted = false;
+  if (service->completion.work != TEXT_WORK_NONE) {
+    *out_ready = false;
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(loom_serve_text_eviction_suspend_recurrence(
+      &service->eviction, &service->cache, protected_entry, name,
+      &service->completion.frontier, out_ready, out_acted));
+  if (!*out_acted) {
+    return iree_ok_status();
+  }
+  loom_serve_text_observe(service, "suspend");
+  return loom_serve_text_await_work(service, TEXT_WORK_PARK);
+}
+
 iree_status_t loom_serve_text_follow(
     loom_serve_text_service_t* service,
     const loom_serve_text_session_cache_entry_t* protected_entry,
@@ -384,6 +407,9 @@ iree_status_t loom_serve_text_follow(
         loom_serve_text_follow_retain(service, name + 1, &ready, out_acted);
   } else if (name[0] == LOOM_SERVE_TEXT_EVICTION_RELEASE_NAME) {
     loom_serve_text_follow_release(service, name + 1, &ready);
+  } else if (name[0] == LOOM_SERVE_TEXT_EVICTION_SUSPEND_NAME) {
+    status = loom_serve_text_follow_suspend(service, protected_entry, name + 1,
+                                            &ready, out_acted);
   } else if (!loom_serve_text_eviction_followable(
                  &service->eviction, &service->cache, &service->parked,
                  protected_entry, decision)) {
@@ -442,6 +468,27 @@ static bool loom_serve_text_spill_pauses(
   return service->spill_paused;
 }
 
+iree_status_t loom_serve_text_park_proposed(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    const loom_serve_text_shard_decision_t* proposal, bool* out_acted) {
+  *out_acted = false;
+  if (proposal->value &&
+      proposal->names[0][0] == LOOM_SERVE_TEXT_EVICTION_SUSPEND_NAME) {
+    bool ready = false;
+    return loom_serve_text_follow_suspend(
+        service, protected_entry, proposal->names[0] + 1, &ready, out_acted);
+  }
+  IREE_RETURN_IF_ERROR(loom_serve_text_eviction_park(
+      &service->eviction, &service->cache, protected_entry, proposal,
+      &service->completion.frontier, out_acted));
+  if (!*out_acted) {
+    return iree_ok_status();
+  }
+  loom_serve_text_observe(service, "park");
+  return loom_serve_text_await_work(service, TEXT_WORK_PARK);
+}
+
 // Off a ring parks the proposal itself. On one, takes round park_round of the
 // request: the first shard to reach it establishes its own proposal, and every
 // shard follows the answer whatever it would have chosen. A shard waiting to
@@ -456,14 +503,8 @@ static iree_status_t loom_serve_text_park_decided(
     return iree_ok_status();
   }
   if (!loom_serve_text_shard_is_ringed(&service->shard)) {
-    IREE_RETURN_IF_ERROR(loom_serve_text_eviction_park(
-        &service->eviction, &service->cache, protected_entry, proposal,
-        &service->completion.frontier, out_acted));
-    if (!*out_acted) {
-      return iree_ok_status();
-    }
-    loom_serve_text_observe(service, "park");
-    return loom_serve_text_await_work(service, TEXT_WORK_PARK);
+    return loom_serve_text_park_proposed(service, protected_entry, proposal,
+                                         out_acted);
   }
   if (!pending->ring_sequence ||
       pending->park_round >= LOOM_SERVE_TEXT_SHARD_ROUNDS) {
@@ -490,20 +531,38 @@ static bool loom_serve_text_admission_paused(
 }
 
 // Parks the idle detached histories the eviction policy picks for the
-// prepared request.
+// prepared request. A logical denial for want of a recurrent slot moves the
+// oldest detached recurrence to host memory instead, keeping its pages.
 static iree_status_t loom_serve_text_park_idle(
     loom_serve_text_service_t* service,
     const loom_serve_text_session_t* selected,
-    loom_serve_text_reserve_mode_t mode, iree_host_size_t extent,
+    loom_serve_text_reserve_mode_t mode, iree_host_size_t extent, bool physical,
     bool* out_parked) {
   *out_parked = false;
   if (!service->eviction.capacity) {
     return iree_ok_status();
   }
-  loom_serve_text_shard_decision_t proposal;
-  loom_serve_text_eviction_propose(
-      &service->eviction, service->model, &service->cache,
-      service->pending.prepared.cached, selected->row, mode, extent, &proposal);
+  loom_serve_text_shard_decision_t proposal = {0};
+  const bool recurrence =
+      !physical && loom_serve_text_model_recurrence_denied(service->model);
+  if (recurrence) {
+    loom_serve_text_propose_suspend(service, service->pending.prepared.cached,
+                                    &proposal);
+  }
+  if (!proposal.value) {
+    // Pages are what device memory, a logical page shortage or a recurrent
+    // slot nothing else yields need, however the estimate rounds.
+    const bool force = physical || recurrence ||
+                       loom_serve_text_model_pages_denied(service->model);
+    const uint64_t unexplained = service->eviction.unexplained_denials;
+    loom_serve_text_eviction_propose(
+        &service->eviction, service->model, &service->cache,
+        service->pending.prepared.cached, selected->row, mode, extent, force,
+        &proposal);
+    if (service->eviction.unexplained_denials != unexplained) {
+      loom_serve_text_observe(service, "unexplained_denial");
+    }
+  }
   if (!proposal.value) {
     return iree_ok_status();
   }
@@ -540,6 +599,42 @@ void loom_serve_text_propose_one(char kind, const char* name,
   snprintf(out->names[0], sizeof(out->names[0]), "%c%s", kind, name);
 }
 
+void loom_serve_text_propose_suspend(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    loom_serve_text_shard_decision_t* out) {
+  out->value = 0;
+  const loom_serve_text_session_cache_entry_t* oldest =
+      service->eviction.capacity
+          ? loom_serve_text_session_cache_oldest_resident(&service->cache,
+                                                          protected_entry)
+          : NULL;
+  if (oldest) {
+    loom_serve_text_propose_one(LOOM_SERVE_TEXT_EVICTION_SUSPEND_NAME,
+                                oldest->lifetime.name, out);
+  }
+}
+
+// Moves the oldest detached recurrence to host memory, keeping its pages, so
+// one more history can hold a recurrent slot.
+static iree_status_t loom_serve_text_suspend_oldest(
+    loom_serve_text_service_t* service,
+    loom_serve_text_pending_request_t* pending,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    bool* out_acted) {
+  *out_acted = false;
+  if (service->completion.work != TEXT_WORK_NONE) {
+    return iree_ok_status();
+  }
+  loom_serve_text_shard_decision_t proposal;
+  loom_serve_text_propose_suspend(service, protected_entry, &proposal);
+  if (!proposal.value) {
+    return iree_ok_status();
+  }
+  return loom_serve_text_park_decided(service, pending, protected_entry,
+                                      &proposal, out_acted);
+}
+
 static iree_status_t loom_serve_text_take_suspended(
     loom_serve_text_service_t* service,
     const loom_serve_text_session_cache_entry_t* protected_entry,
@@ -570,6 +665,12 @@ static iree_status_t loom_serve_text_retain_idle_row(
       &service->cache, service->row_count, service->sessions, selected);
   if (!row) {
     return iree_ok_status();
+  }
+  if (!loom_serve_text_session_cache_admits_resident(
+          &service->cache, service->pending.prepared.cached)) {
+    return loom_serve_text_suspend_oldest(
+        service, service->pending.prepared.request,
+        service->pending.prepared.cached, out_retained);
   }
   if (loom_serve_text_shard_is_ringed(&service->shard)) {
     loom_serve_text_shard_decision_t proposal;
@@ -640,7 +741,7 @@ static iree_status_t loom_serve_text_reclaim_idle(
       bool parked = false;
       const uint32_t round = service->pending.prepared.request->park_round;
       status = loom_serve_text_park_idle(service, selected, mode, reservation,
-                                         &parked);
+                                         true, &parked);
       if (iree_status_is_ok(status) && !parked) {
         status = loom_serve_text_retain_idle_row(service, selected, &parked);
       }
@@ -694,7 +795,7 @@ static iree_status_t loom_serve_text_reclaim_idle(
       bool parked = false;
       const uint32_t round = service->pending.prepared.request->park_round;
       status = loom_serve_text_park_idle(service, selected, mode, reservation,
-                                         &parked);
+                                         false, &parked);
       if (iree_status_is_ok(status) && !parked) {
         status = loom_serve_text_retain_idle_row(service, selected, &parked);
       }
@@ -901,7 +1002,15 @@ static bool loom_serve_text_begin_preparation_at(
     bool resident = true;
     status =
         loom_serve_text_checkpoint_prefetch(cached->endpoint.state, &resident);
-    if (iree_status_is_ok(status) && !resident) {
+    if (iree_status_is_not_found(status)) {
+      // The disk budget removed the recurrence this history kept on disk.
+      iree_status_ignore(status);
+      status = iree_ok_status();
+      loom_serve_text_session_cache_release(&service->cache, cached,
+                                            &service->telemetry);
+      service->pool.trim.pending = true;
+      cached = NULL;
+    } else if (iree_status_is_ok(status) && !resident) {
       return false;
     }
   }
@@ -914,7 +1023,7 @@ static bool loom_serve_text_begin_preparation_at(
     // back once its snapshot is in RAM; a full cache parks its oldest first.
     // One whose file the disk budget removed starts over.
     bool resident = true;
-    status = loom_runtime_snapshot_prefetch(parked->state.snapshot, &resident);
+    status = loom_serve_text_parked_prefetch(&parked->state, &resident);
     if (iree_status_is_not_found(status)) {
       iree_status_ignore(status);
       status = iree_ok_status();
@@ -1064,6 +1173,16 @@ static iree_status_t loom_serve_text_retain_selected(
                                             &service->telemetry);
       service->pool.trim.pending = true;
     }
+  }
+  if (service->eviction.capacity &&
+      !loom_serve_text_session_cache_admits_resident(
+          &service->cache, service->pending.prepared.cached)) {
+    // One more detached history can hold its recurrent slot only once the
+    // oldest one moves its own to host memory; their pages stay.
+    bool acted = false;
+    return loom_serve_text_suspend_oldest(
+        service, service->pending.prepared.request,
+        service->pending.prepared.cached, &acted);
   }
   loom_serve_text_pending_request_t* request =
       service->pending.prepared.request;
@@ -1810,7 +1929,7 @@ iree_status_t loom_serve_text_session_verify(loom_serve_text_service_t* service,
   bool resident = true;
   if (parked) {
     iree_status_t status =
-        loom_runtime_snapshot_prefetch(parked->state.snapshot, &resident);
+        loom_serve_text_parked_prefetch(&parked->state, &resident);
     if (iree_status_is_not_found(status)) {
       iree_status_ignore(status);
       return iree_ok_status();

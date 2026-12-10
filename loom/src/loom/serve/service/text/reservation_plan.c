@@ -61,6 +61,7 @@ iree_status_t loom_serve_text_state_reservation_requirements(
       &state->storage, row->index, views, true, IREE_ARRAYSIZE(spans), spans,
       state->host_allocator, &row_count, &row_ranges));
   iree_host_size_t capacity = row_count + reservation->restore_count +
+                              reservation->recurrence_count +
                               LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT + 1;
   if (reservation->tail != UINT32_MAX) {
     for (iree_host_size_t i = 0; i < state->storage.region_count; ++i) {
@@ -80,6 +81,11 @@ iree_status_t loom_serve_text_state_reservation_requirements(
       memcpy(ranges + count, reservation->restore_ranges,
              reservation->restore_count * sizeof(*ranges));
       count += reservation->restore_count;
+    }
+    if (reservation->recurrence_count) {
+      memcpy(ranges + count, reservation->recurrence_ranges,
+             reservation->recurrence_count * sizeof(*ranges));
+      count += reservation->recurrence_count;
     }
     for (iree_host_size_t i = 0; i < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT;
          ++i) {

@@ -1160,6 +1160,9 @@ static iree_status_t loom_serve_text_complete_epoch(
   return iree_ok_status();
 }
 
+static bool loom_serve_text_service_parks(
+    const loom_serve_text_service_t* service);
+
 static iree_status_t loom_serve_text_service_initialize(
     loom_serve_text_service_t* service, iree_host_size_t initial_count,
     loom_runtime_telemetry_stream_t* stream) {
@@ -1178,12 +1181,23 @@ static iree_status_t loom_serve_text_service_initialize(
         sizeof(*service->held.values), (void**)&service->held.values));
   }
   IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_registry_initialize(
-      loom_serve_text_model_checkpoint_capacity(service->model) -
+      loom_serve_text_model_resident_checkpoint_capacity(service->model) -
           (service->cache.capacity ? service->cache.capacity + 1 : 0) -
           service->prefixes.capacity,
       service->host_allocator, &service->checkpoints));
+  // Endpoint records beyond those holding a recurrent slot keep detached
+  // histories whose recurrence alone moved to host memory.
+  const iree_host_size_t resident_capacity = service->cache.capacity;
+  const iree_host_size_t page_records =
+      loom_serve_text_service_parks(service)
+          ? loom_serve_text_model_checkpoint_capacity(service->model) -
+                loom_serve_text_model_resident_checkpoint_capacity(
+                    service->model)
+          : 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_session_cache_initialize(
-      service->cache.capacity, service->host_allocator, &service->cache));
+      resident_capacity + page_records, service->host_allocator,
+      &service->cache));
+  service->cache.resident_capacity = resident_capacity;
   loom_serve_text_parked_list_initialize(service->host_allocator,
                                          &service->parked);
   IREE_RETURN_IF_ERROR(loom_serve_text_parked_recover(
@@ -1367,7 +1381,7 @@ iree_status_t loom_serve_text_service_allocate(
   }
   if (options->session_cache_capacity &&
       options->session_cache_capacity >=
-          loom_serve_text_model_checkpoint_capacity(model)) {
+          loom_serve_text_model_resident_checkpoint_capacity(model)) {
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
         "session cache requires capacity plus one native exchange endpoint");
@@ -1375,7 +1389,8 @@ iree_status_t loom_serve_text_service_allocate(
   const iree_host_size_t session_endpoints =
       options->session_cache_capacity ? options->session_cache_capacity + 1 : 0;
   if (options->prefix_cache_capacity >
-      loom_serve_text_model_checkpoint_capacity(model) - session_endpoints) {
+      loom_serve_text_model_resident_checkpoint_capacity(model) -
+          session_endpoints) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "prefix cache exceeds remaining native endpoints");
   }
@@ -1652,8 +1667,10 @@ static iree_status_t loom_serve_text_advance_work(
         status = loom_serve_text_eviction_complete_park(
             &service->eviction, &service->parked, &service->cache, &bytes,
             &parked);
-        loom_serve_text_record_spill(service, &LOOM_SERVICE_TEXT_PARK, parked,
-                                     bytes);
+        if (parked) {
+          loom_serve_text_record_spill(service, &LOOM_SERVICE_TEXT_PARK, parked,
+                                       bytes);
+        }
         service->pool.trim.pending = true;
         break;
       }
@@ -1874,10 +1891,11 @@ static void loom_serve_text_ring_owed_bound(
   iree_status_t status = iree_make_status(
       IREE_STATUS_INTERNAL,
       "this shard still cannot follow its ring's decision on '%s' after "
-      "%" PRIu64 " submissions and %" PRId64 " ms; its cards no longer hold "
+      "%" PRIu64 " submissions and %" PRId64
+      " ms; its cards no longer hold "
       "the same requests",
-      name[0] > LOOM_SERVE_TEXT_EVICTION_RELEASE_NAME ? name : name + 1,
-      submissions, waited / 1000000);
+      loom_serve_text_eviction_display_name(name), submissions,
+      waited / 1000000);
   loom_serve_text_telemetry_fail(&service->telemetry, status);
   iree_status_ignore(status);
 }

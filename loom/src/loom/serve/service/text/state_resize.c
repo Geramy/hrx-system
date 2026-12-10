@@ -15,8 +15,8 @@ static iree_status_t loom_serve_text_state_validate_resize(
     const loom_serve_text_storage_t* storage) {
   const loom_serve_text_storage_t* previous = &state->storage;
   const uint64_t required_slots =
-      state->checkpoints.capacity
-          ? 2 * (uint64_t)row_count + state->checkpoints.capacity
+      state->checkpoints.resident_capacity
+          ? 2 * (uint64_t)row_count + state->checkpoints.resident_capacity
           : row_count;
   if (storage->block_size != previous->block_size ||
       storage->blocks_per_row != previous->blocks_per_row ||
@@ -74,7 +74,7 @@ static iree_status_t loom_serve_text_state_validate_resize(
                               "source resize changes allocation role %zu", i);
     }
     if (i == 6 && storage->carry_stride &&
-        row_count + state->checkpoints.capacity >
+        row_count + state->checkpoints.resident_capacity >
             length / storage->carry_stride) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "source resize lacks checkpoint carry space");
@@ -273,10 +273,10 @@ iree_status_t loom_serve_text_state_resize(loom_serve_text_state_t* state,
                      .target_buffer = *root,
                      .region = &transfers_regions[transfer_count]}};
         ++transfer_count;
-        if (state->checkpoints.capacity) {
+        if (state->checkpoints.resident_capacity) {
           transfers_regions[transfer_count] = (iree_hal_transfer_region_t){
-              .row_length =
-                  state->checkpoints.capacity * state->storage.carry_stride,
+              .row_length = state->checkpoints.resident_capacity *
+                            state->storage.carry_stride,
               .row_count = 1,
               .slice_count = 1};
           transfers[transfer_count] = (iree_hal_transfer_operation_t){

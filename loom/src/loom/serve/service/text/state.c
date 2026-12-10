@@ -94,6 +94,34 @@ static iree_status_t loom_serve_text_prepare_recurrent(
       &state->recurrent.buffers[slot]);
 }
 
+static void loom_serve_text_checkpoint_acquire_resident(
+    loom_serve_text_state_checkpoint_t* checkpoint) {
+  loom_serve_text_state_t* state = checkpoint->owner;
+  loom_runtime_block_pool_acquire(&state->checkpoints.residents, 1,
+                                  &checkpoint->resident);
+  loom_serve_text_state_backing_resident_changed(state, checkpoint->resident,
+                                                 true);
+}
+
+// Drops the endpoint's recurrent slot and the resident index that goes with
+// it, keeping its pages.
+static void loom_serve_text_checkpoint_release_recurrent(
+    loom_serve_text_state_checkpoint_t* checkpoint) {
+  loom_serve_text_state_t* state = checkpoint->owner;
+  if (checkpoint->recurrent_slot != UINT32_MAX) {
+    loom_runtime_block_pool_release(&state->recurrent.pool, 1,
+                                    &checkpoint->recurrent_slot);
+    checkpoint->recurrent_slot = UINT32_MAX;
+  }
+  if (checkpoint->resident != UINT32_MAX) {
+    loom_serve_text_state_backing_resident_changed(state, checkpoint->resident,
+                                                   false);
+    loom_runtime_block_pool_release(&state->checkpoints.residents, 1,
+                                    &checkpoint->resident);
+    checkpoint->resident = UINT32_MAX;
+  }
+}
+
 static iree_status_t loom_serve_text_row_acquire_recurrent(
     loom_serve_text_state_row_t* row) {
   loom_serve_text_state_t* state = row->owner;
@@ -526,7 +554,8 @@ iree_status_t loom_serve_text_state_row_submit_pin(
     loom_serve_text_state_checkpoint_t** out_checkpoint) {
   *out_checkpoint = NULL;
   loom_serve_text_state_t* state = row->owner;
-  if (!state->checkpoints.pool.available) {
+  if (!state->checkpoints.pool.available ||
+      !state->checkpoints.residents.available) {
     return iree_ok_status();
   }
   uint32_t index = 0;
@@ -556,7 +585,7 @@ iree_status_t loom_serve_text_state_row_submit_pin(
                                  checkpoint->blocks);
   loom_runtime_block_pool_retain(&state->recurrent.pool, 1,
                                  &checkpoint->recurrent_slot);
-  loom_serve_text_state_backing_checkpoint_changed(checkpoint);
+  loom_serve_text_checkpoint_acquire_resident(checkpoint);
   // Sharing a reserved writer cannot defer COW admission to the next epoch.
   // The normal reservation planner preserves its unused private pages and
   // either backs the complete continuation or leaves the original row intact.
@@ -571,8 +600,8 @@ iree_status_t loom_serve_text_state_row_submit_pin(
   if (iree_status_is_ok(status) && !reserved) {
     loom_serve_text_state_checkpoint_release(checkpoint);
   } else if (iree_status_is_ok(status)) {
-    status =
-        loom_serve_text_copy_carry(state, row_index, state->row_count + index);
+    status = loom_serve_text_copy_carry(
+        state, row_index, state->row_count + checkpoint->resident);
   }
   if (iree_status_is_ok(status) && reserved) {
     *out_checkpoint = checkpoint;
@@ -582,7 +611,7 @@ iree_status_t loom_serve_text_state_row_submit_pin(
 
 iree_status_t loom_serve_text_state_checkpoint_adopt(
     loom_serve_text_state_t* state, uint32_t position, uint32_t source_position,
-    loom_runtime_snapshot_t* snapshot,
+    loom_runtime_snapshot_t* snapshot, loom_runtime_snapshot_t* recurrence,
     loom_serve_text_state_checkpoint_t** out_checkpoint) {
   *out_checkpoint = NULL;
   if (!state->checkpoints.pool.available) {
@@ -600,10 +629,11 @@ iree_status_t loom_serve_text_state_checkpoint_adopt(
   checkpoint->position = position;
   checkpoint->source_position = source_position;
   checkpoint->recurrent_slot = UINT32_MAX;
+  checkpoint->resident = UINT32_MAX;
   checkpoint->block_count = 0;
   checkpoint->blocks = blocks;
   checkpoint->snapshot = snapshot;
-  loom_serve_text_state_backing_checkpoint_changed(checkpoint);
+  checkpoint->recurrence = recurrence;
   *out_checkpoint = checkpoint;
   return iree_ok_status();
 }
@@ -613,52 +643,99 @@ void loom_serve_text_state_checkpoint_release(
   loom_serve_text_state_t* state = checkpoint->owner;
   loom_runtime_block_pool_release(&state->cache.pool, checkpoint->block_count,
                                   checkpoint->blocks);
-  if (checkpoint->recurrent_slot != UINT32_MAX) {
-    loom_runtime_block_pool_release(&state->recurrent.pool, 1,
-                                    &checkpoint->recurrent_slot);
-    checkpoint->recurrent_slot = UINT32_MAX;
-  }
+  loom_serve_text_checkpoint_release_recurrent(checkpoint);
   loom_runtime_snapshot_release(checkpoint->snapshot);
   checkpoint->snapshot = NULL;
+  loom_runtime_snapshot_release(checkpoint->recurrence);
+  checkpoint->recurrence = NULL;
   iree_allocator_free(state->host_allocator, checkpoint->blocks);
   checkpoint->blocks = NULL;
   checkpoint->block_count = 0;
   const uint32_t index = (uint32_t)(checkpoint - state->checkpoints.values);
-  loom_serve_text_state_backing_checkpoint_changed(checkpoint);
   loom_runtime_block_pool_release(&state->checkpoints.pool, 1, &index);
 }
 
+// An endpoint image in source order: the recurrent slot and its carry entry
+// when recurrent is set, then the held pages when pages is set.
 static iree_status_t loom_serve_text_checkpoint_plan_snapshot(
-    loom_serve_text_state_checkpoint_t* checkpoint, iree_host_size_t* out_count,
+    const loom_serve_text_state_checkpoint_t* checkpoint, bool recurrent,
+    bool pages, iree_host_size_t* out_count,
     loom_runtime_snapshot_range_t** out_ranges) {
   loom_serve_text_state_t* state = checkpoint->owner;
   iree_hal_buffer_t* views[5] = {0};
-  views[TEXT_RECURRENT - TEXT_CONTROL] =
-      state->recurrent.buffers[checkpoint->recurrent_slot];
-  const iree_host_size_t carry_index =
-      state->row_count + (checkpoint - state->checkpoints.values);
+  if (recurrent) {
+    views[TEXT_RECURRENT - TEXT_CONTROL] =
+        state->recurrent.buffers[checkpoint->recurrent_slot];
+  }
   return loom_serve_text_storage_plan_snapshot(
-      &state->storage, carry_index, views, true, 1,
-      &(loom_serve_text_storage_blocks_t){checkpoint->block_count,
+      &state->storage, recurrent ? state->row_count + checkpoint->resident : 0,
+      views, recurrent, 1,
+      &(loom_serve_text_storage_blocks_t){pages ? checkpoint->block_count : 0,
                                           checkpoint->blocks},
       state->host_allocator, out_count, out_ranges);
 }
 
-iree_status_t loom_serve_text_state_checkpoint_snapshot_bytes(
-    loom_serve_text_state_checkpoint_t* checkpoint, uint64_t* out_bytes) {
+static iree_status_t loom_serve_text_checkpoint_image_bytes(
+    loom_serve_text_state_checkpoint_t* checkpoint, bool pages,
+    uint64_t* out_bytes) {
   *out_bytes = 0;
-  if (checkpoint->snapshot || checkpoint->recurrent_slot == UINT32_MAX) {
+  const bool recurrent = checkpoint->recurrent_slot != UINT32_MAX;
+  if (checkpoint->snapshot || (!recurrent && !pages) ||
+      (!recurrent && !checkpoint->block_count)) {
     return iree_ok_status();
   }
   iree_host_size_t range_count = 0;
   loom_runtime_snapshot_range_t* ranges = NULL;
   IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_plan_snapshot(
-      checkpoint, &range_count, &ranges));
+      checkpoint, recurrent, pages, &range_count, &ranges));
   for (iree_host_size_t i = 0; i < range_count; ++i) {
     *out_bytes += ranges[i].length;
   }
   iree_allocator_free(checkpoint->owner->host_allocator, ranges);
   return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_state_checkpoint_snapshot_bytes(
+    loom_serve_text_state_checkpoint_t* checkpoint, uint64_t* out_bytes) {
+  return loom_serve_text_checkpoint_image_bytes(checkpoint, true, out_bytes);
+}
+
+iree_status_t loom_serve_text_state_checkpoint_recurrence_bytes(
+    loom_serve_text_state_checkpoint_t* checkpoint, uint64_t* out_bytes) {
+  return loom_serve_text_checkpoint_image_bytes(checkpoint, false, out_bytes);
+}
+
+iree_status_t loom_serve_text_state_checkpoint_submit_suspend_recurrence(
+    loom_serve_text_state_checkpoint_t* checkpoint, bool required) {
+  loom_serve_text_state_t* state = checkpoint->owner;
+  if (!state->cache.capacity) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "checkpoint suspension requires pooled state");
+  }
+  if (checkpoint->recurrent_slot == UINT32_MAX || checkpoint->snapshot ||
+      checkpoint->recurrence) {
+    return iree_ok_status();
+  }
+  iree_host_size_t range_count = 0;
+  loom_runtime_snapshot_range_t* ranges = NULL;
+  IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_plan_snapshot(
+      checkpoint, true, false, &range_count, &ranges));
+  iree_status_t status = loom_serve_text_state_capture(
+      state, required, range_count, ranges, &checkpoint->recurrence);
+  iree_allocator_free(state->host_allocator, ranges);
+  return status;
+}
+
+void loom_serve_text_state_checkpoint_complete_suspend_recurrence(
+    loom_serve_text_state_checkpoint_t* checkpoint) {
+  if (!checkpoint->recurrence || checkpoint->recurrent_slot == UINT32_MAX) {
+    return;
+  }
+  loom_serve_text_state_t* state = checkpoint->owner;
+  if (state->spill_store) {
+    loom_runtime_snapshot_park(state->spill_store, checkpoint->recurrence);
+  }
+  loom_serve_text_checkpoint_release_recurrent(checkpoint);
 }
 
 iree_status_t loom_serve_text_state_checkpoint_submit_suspend(
@@ -668,13 +745,14 @@ iree_status_t loom_serve_text_state_checkpoint_submit_suspend(
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "checkpoint suspension requires pooled state");
   }
-  if (checkpoint->snapshot) {
+  const bool recurrent = checkpoint->recurrent_slot != UINT32_MAX;
+  if (checkpoint->snapshot || (!recurrent && !checkpoint->block_count)) {
     return iree_ok_status();
   }
   iree_host_size_t range_count = 0;
   loom_runtime_snapshot_range_t* ranges = NULL;
   IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_plan_snapshot(
-      checkpoint, &range_count, &ranges));
+      checkpoint, recurrent, true, &range_count, &ranges));
   iree_status_t status = loom_serve_text_state_capture(
       state, required, range_count, ranges, &checkpoint->snapshot);
   iree_allocator_free(state->host_allocator, ranges);
@@ -683,7 +761,7 @@ iree_status_t loom_serve_text_state_checkpoint_submit_suspend(
 
 void loom_serve_text_state_checkpoint_complete_suspend(
     loom_serve_text_state_checkpoint_t* checkpoint) {
-  if (checkpoint->recurrent_slot == UINT32_MAX) {
+  if (checkpoint->recurrent_slot == UINT32_MAX && !checkpoint->block_count) {
     return;
   }
   loom_serve_text_state_t* state = checkpoint->owner;
@@ -693,10 +771,7 @@ void loom_serve_text_state_checkpoint_complete_suspend(
   loom_runtime_block_pool_release(&state->cache.pool, checkpoint->block_count,
                                   checkpoint->blocks);
   checkpoint->block_count = 0;
-  loom_runtime_block_pool_release(&state->recurrent.pool, 1,
-                                  &checkpoint->recurrent_slot);
-  checkpoint->recurrent_slot = UINT32_MAX;
-  loom_serve_text_state_backing_checkpoint_changed(checkpoint);
+  loom_serve_text_checkpoint_release_recurrent(checkpoint);
 }
 
 static iree_host_size_t loom_serve_text_row_private_ranges(
@@ -715,83 +790,123 @@ static iree_host_size_t loom_serve_text_row_private_ranges(
   return count;
 }
 
+static void loom_serve_text_restore_buffers(
+    loom_serve_text_state_t* state,
+    iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT]) {
+  for (iree_host_size_t i = 0; i < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT;
+       ++i) {
+    buffers[i] = *loom_serve_text_state_allocation(state, i);
+  }
+}
+
 // Admission covers both owners before replacing either. The checkpoint's
-// image has no row-private execution state, so warming it never mutates the
-// selected row. Ordinary denial returns the tentative IDs and keeps the image.
+// images have no row-private execution state, so warming it never mutates the
+// selected row. Only what left the device comes back: the pages from a page
+// image and the recurrent slot and carry from whichever image holds them.
+// Ordinary denial returns the tentative IDs and keeps the images.
 static iree_status_t loom_serve_text_checkpoint_try_resume(
     loom_serve_text_state_checkpoint_t* checkpoint,
     const loom_serve_text_state_row_t* row, bool* out_resumed) {
   *out_resumed = false;
   loom_serve_text_state_t* state = checkpoint->owner;
-  IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(checkpoint->snapshot));
-  const uint32_t needed = (uint32_t)iree_host_size_ceil_div(
-      checkpoint->position, state->storage.block_size);
+  loom_runtime_snapshot_t* pages = checkpoint->snapshot;
+  loom_runtime_snapshot_t* recurrence = checkpoint->recurrence;
+  if (pages) {
+    IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(pages));
+  }
+  if (recurrence) {
+    IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(recurrence));
+  }
+  const uint32_t needed =
+      pages ? (uint32_t)iree_host_size_ceil_div(checkpoint->position,
+                                                state->storage.block_size)
+            : 0;
   bool available = false;
   IREE_RETURN_IF_ERROR(
       loom_serve_text_cache_ensure_available(state, needed, &available));
-  if (!available) {
+  if (!available || !state->checkpoints.residents.available) {
     return iree_ok_status();
   }
-  loom_runtime_block_pool_acquire(&state->cache.pool, needed,
-                                  checkpoint->blocks);
-  checkpoint->block_count = needed;
+  if (pages) {
+    loom_runtime_block_pool_acquire(&state->cache.pool, needed,
+                                    checkpoint->blocks);
+    checkpoint->block_count = needed;
+  }
   loom_runtime_block_pool_acquire(&state->recurrent.pool, 1,
                                   &checkpoint->recurrent_slot);
-  iree_host_size_t range_count = 0;
-  loom_runtime_snapshot_range_t* ranges = NULL;
+  loom_serve_text_checkpoint_acquire_resident(checkpoint);
+  iree_host_size_t page_count = 0, recurrence_count = 0;
+  loom_runtime_snapshot_range_t* page_ranges = NULL;
+  loom_runtime_snapshot_range_t* recurrence_ranges = NULL;
   iree_status_t status =
       loom_serve_text_prepare_recurrent(state, checkpoint->recurrent_slot);
-  if (iree_status_is_ok(status)) {
-    status = loom_serve_text_checkpoint_plan_snapshot(checkpoint, &range_count,
-                                                      &ranges);
+  if (iree_status_is_ok(status) && pages) {
+    status = loom_serve_text_checkpoint_plan_snapshot(
+        checkpoint, !recurrence, true, &page_count, &page_ranges);
+  }
+  if (iree_status_is_ok(status) && recurrence) {
+    status = loom_serve_text_checkpoint_plan_snapshot(
+        checkpoint, true, false, &recurrence_count, &recurrence_ranges);
   }
   loom_runtime_memory_range_t* commitments = NULL;
   if (iree_status_is_ok(status)) {
-    status =
-        iree_allocator_malloc_array(state->host_allocator, range_count + 4,
-                                    sizeof(*commitments), (void**)&commitments);
+    status = iree_allocator_malloc_array(
+        state->host_allocator, page_count + recurrence_count + 4,
+        sizeof(*commitments), (void**)&commitments);
   }
   bool admitted = false;
   if (iree_status_is_ok(status)) {
     iree_host_size_t count =
         loom_serve_text_row_private_ranges(row, commitments);
-    for (iree_host_size_t i = 0; i < range_count; ++i) {
-      const loom_runtime_snapshot_range_t* range = &ranges[i];
-      loom_runtime_virtual_buffer_t* buffer =
-          state->memory.buffers[range->buffer_index];
-      if (buffer) {
-        commitments[count++] =
-            (loom_runtime_memory_range_t){buffer, range->offset, range->length};
+    const loom_runtime_snapshot_range_t* plans[] = {page_ranges,
+                                                    recurrence_ranges};
+    const iree_host_size_t plan_counts[] = {page_count, recurrence_count};
+    for (iree_host_size_t p = 0; p < IREE_ARRAYSIZE(plans); ++p) {
+      for (iree_host_size_t i = 0; i < plan_counts[p]; ++i) {
+        const loom_runtime_snapshot_range_t* range = &plans[p][i];
+        loom_runtime_virtual_buffer_t* buffer =
+            state->memory.buffers[range->buffer_index];
+        if (buffer) {
+          commitments[count++] = (loom_runtime_memory_range_t){
+              buffer, range->offset, range->length};
+        }
       }
     }
     status = loom_serve_text_try_commit(state, count, commitments, &admitted);
   }
   if (iree_status_is_ok(status) && admitted) {
     iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
-    for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(buffers); ++i) {
-      buffers[i] = *loom_serve_text_state_allocation(state, i);
+    loom_serve_text_restore_buffers(state, buffers);
+    if (pages) {
+      status = loom_runtime_snapshot_restore(pages, state->execution,
+                                             IREE_ARRAYSIZE(buffers), buffers,
+                                             page_count, page_ranges);
     }
-    status = loom_runtime_snapshot_restore(
-        checkpoint->snapshot, state->execution, IREE_ARRAYSIZE(buffers),
-        buffers, range_count, ranges);
+    if (iree_status_is_ok(status) && recurrence) {
+      status = loom_runtime_snapshot_restore(
+          recurrence, state->execution, IREE_ARRAYSIZE(buffers), buffers,
+          recurrence_count, recurrence_ranges);
+    }
     status = iree_status_join(status,
                               loom_runtime_execution_drain(state->execution));
   }
   if (iree_status_is_ok(status) && admitted) {
     loom_runtime_snapshot_release(checkpoint->snapshot);
     checkpoint->snapshot = NULL;
+    loom_runtime_snapshot_release(checkpoint->recurrence);
+    checkpoint->recurrence = NULL;
     *out_resumed = true;
   } else if (!admitted) {
-    loom_runtime_block_pool_release(&state->cache.pool, needed,
-                                    checkpoint->blocks);
-    checkpoint->block_count = 0;
-    loom_runtime_block_pool_release(&state->recurrent.pool, 1,
-                                    &checkpoint->recurrent_slot);
-    checkpoint->recurrent_slot = UINT32_MAX;
+    if (pages) {
+      loom_runtime_block_pool_release(&state->cache.pool, needed,
+                                      checkpoint->blocks);
+      checkpoint->block_count = 0;
+    }
+    loom_serve_text_checkpoint_release_recurrent(checkpoint);
   }
-  loom_serve_text_state_backing_checkpoint_changed(checkpoint);
   iree_allocator_free(state->host_allocator, commitments);
-  iree_allocator_free(state->host_allocator, ranges);
+  iree_allocator_free(state->host_allocator, recurrence_ranges);
+  iree_allocator_free(state->host_allocator, page_ranges);
   return status;
 }
 
@@ -801,7 +916,7 @@ iree_status_t loom_serve_text_state_row_try_restore(
   *out_restored = false;
   loom_serve_text_state_t* state = row->owner;
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(state->execution));
-  if (checkpoint->snapshot) {
+  if (checkpoint->recurrent_slot == UINT32_MAX) {
     bool resumed = false;
     IREE_RETURN_IF_ERROR(
         loom_serve_text_checkpoint_try_resume(checkpoint, row, &resumed));
@@ -834,10 +949,8 @@ iree_status_t loom_serve_text_state_row_try_restore(
   uint32_t* blocks = state->cache.maps + map_index;
   memcpy(blocks, checkpoint->blocks, row->block_count * sizeof(*blocks));
   loom_runtime_block_pool_retain(&state->cache.pool, row->block_count, blocks);
-  const iree_host_size_t checkpoint_index =
-      (iree_host_size_t)(checkpoint - state->checkpoints.values);
   iree_status_t status = loom_serve_text_copy_carry(
-      state, state->row_count + checkpoint_index, row_index);
+      state, state->row_count + checkpoint->resident, row_index);
   const iree_hal_transfer_region_t uploads_region = {
       .row_length = row->block_count * sizeof(*blocks),
       .row_count = 1,
@@ -1005,9 +1118,13 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
                                    : mode == LOOM_SERVE_TEXT_RESERVE_CONTINUE
                                        ? row->source_position
                                        : 0;
-  const bool cold = checkpoint && checkpoint->snapshot;
-  if (cold) {
+  const bool cold = checkpoint && checkpoint->recurrent_slot == UINT32_MAX;
+  const bool cold_pages = cold && checkpoint->snapshot;
+  if (cold_pages) {
     IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(checkpoint->snapshot));
+  }
+  if (cold && checkpoint->recurrence) {
+    IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(checkpoint->recurrence));
   }
   const bool pooled = state->cache.capacity != 0;
   const uint32_t prefix = pooled ? (uint32_t)iree_host_size_ceil_div(
@@ -1031,7 +1148,7 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
       state->cache.maps
           ? state->cache.maps + index * state->storage.blocks_per_row
           : NULL;
-  uint32_t preserved = cold ? 0 : prefix - fork_tail;
+  uint32_t preserved = cold_pages ? 0 : prefix - fork_tail;
   if (mode == LOOM_SERVE_TEXT_RESERVE_CONTINUE && !fork_tail) {
     // Preserve private completion credit in place, as well as the consumed
     // prefix. Shared unused storage must still be replaced before writing.
@@ -1051,29 +1168,33 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
     reusable +=
         !loom_runtime_block_pool_is_shared(&state->cache.pool, old_blocks[i]);
   }
-  const uint32_t needed =
-      count - iree_max(prefix, preserved) + fork_tail + (cold ? prefix : 0);
+  const uint32_t needed = count - iree_max(prefix, preserved) + fork_tail +
+                          (cold_pages ? prefix : 0);
   const uint32_t recurrent_needed = cold + (!position || fork_recurrent);
   const uint32_t recurrent_reusable =
       row->recurrent.slot != UINT32_MAX &&
       !loom_runtime_block_pool_is_shared(&state->recurrent.pool,
                                          row->recurrent.slot);
-  if (recurrent_needed > state->recurrent.pool.available + recurrent_reusable) {
+  state->denial = LOOM_SERVE_TEXT_STATE_DENIAL_RECURRENCE;
+  if (recurrent_needed > state->recurrent.pool.available + recurrent_reusable ||
+      (cold && !state->checkpoints.residents.available)) {
     return iree_ok_status();
   }
   const uint32_t free_needed = needed - iree_min(needed, reusable);
   bool available = false;
+  state->denial = LOOM_SERVE_TEXT_STATE_DENIAL_PAGES;
   IREE_RETURN_IF_ERROR(
       loom_serve_text_cache_ensure_available(state, free_needed, &available));
   if (!available) {
     return iree_ok_status();
   }
+  state->denial = LOOM_SERVE_TEXT_STATE_DENIAL_NONE;
   loom_serve_text_state_reservation_t* reservation = NULL;
   iree_host_size_t allocation_length = 0;
   IREE_RETURN_IF_ERROR(IREE_STRUCT_LAYOUT(
       sizeof(*reservation), &allocation_length,
-      IREE_STRUCT_FIELD_FAM((uint64_t)count - preserved + (cold ? prefix : 0),
-                            uint32_t)));
+      IREE_STRUCT_FIELD_FAM(
+          (uint64_t)count - preserved + (cold_pages ? prefix : 0), uint32_t)));
   IREE_RETURN_IF_ERROR(iree_allocator_malloc(
       state->host_allocator, allocation_length, (void**)&reservation));
   uint32_t* blocks = reservation->blocks;
@@ -1081,15 +1202,19 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
   bool restore_recurrent_acquired = false;
   if (cold) {
     restored = *checkpoint;
-    restored.blocks = blocks + count - preserved;
-    restored.block_count = prefix;
-    for (uint32_t i = 0; i < prefix; ++i) {
-      restored.blocks[i] = loom_serve_text_reserve_block(state, &replacement);
+    if (cold_pages) {
+      restored.blocks = blocks + count - preserved;
+      restored.block_count = prefix;
+      for (uint32_t i = 0; i < prefix; ++i) {
+        restored.blocks[i] = loom_serve_text_reserve_block(state, &replacement);
+      }
     }
     restored.recurrent_slot = loom_serve_text_reserve_recurrent(
         state, &replacement, &restore_recurrent_acquired);
+    loom_runtime_block_pool_acquire(&state->checkpoints.residents, 1,
+                                    &restored.resident);
   }
-  const uint32_t* source_blocks = cold         ? restored.blocks
+  const uint32_t* source_blocks = cold_pages   ? restored.blocks
                                   : checkpoint ? checkpoint->blocks
                                                : old_blocks;
   const uint32_t restore_acquired = replacement.acquired;
@@ -1135,6 +1260,7 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
       .writer = writer,
       .tail = tail,
       .flags = (cold ? LOOM_SERVE_TEXT_RESERVATION_COLD : 0) |
+               (cold_pages ? LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES : 0) |
                (mode == LOOM_SERVE_TEXT_RESERVE_CONTINUE
                     ? LOOM_SERVE_TEXT_RESERVATION_CONTINUE
                     : 0),
@@ -1149,16 +1275,15 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
   if (iree_status_is_ok(status) && cold) {
     status = loom_serve_text_prepare_recurrent(state, restored.recurrent_slot);
   }
-  if (iree_status_is_ok(status) && cold) {
-    iree_hal_buffer_t* views[5] = {0};
-    views[TEXT_RECURRENT - TEXT_CONTROL] =
-        state->recurrent.buffers[restored.recurrent_slot];
-    status = loom_serve_text_storage_plan_snapshot(
-        &state->storage,
-        state->row_count + (checkpoint - state->checkpoints.values), views,
-        true, 1, &(loom_serve_text_storage_blocks_t){prefix, restored.blocks},
-        state->host_allocator, &reservation->restore_count,
+  if (iree_status_is_ok(status) && cold_pages) {
+    status = loom_serve_text_checkpoint_plan_snapshot(
+        &restored, !checkpoint->recurrence, true, &reservation->restore_count,
         &reservation->restore_ranges);
+  }
+  if (iree_status_is_ok(status) && cold && checkpoint->recurrence) {
+    status = loom_serve_text_checkpoint_plan_snapshot(
+        &restored, true, false, &reservation->recurrence_count,
+        &reservation->recurrence_ranges);
   }
   // Installed rows and borrowed endpoints already own their backing. Only
   // newly acquired IDs and an inactive destination's private views are
@@ -1174,7 +1299,7 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
     const loom_serve_text_storage_blocks_t spans[] = {
         {acquired, blocks + count - preserved - acquired},
         {restore_acquired,
-         cold ? restored.blocks + prefix - restore_acquired : NULL},
+         cold_pages ? restored.blocks + prefix - restore_acquired : NULL},
     };
     iree_host_size_t range_count = 0;
     loom_runtime_snapshot_range_t* ranges = NULL;
@@ -1202,7 +1327,7 @@ iree_status_t loom_serve_text_state_row_prepare_reserve(
         reservation->commitments[reservation->commitment_count++] =
             (loom_runtime_memory_range_t){
                 state->memory.buffers[6],
-                (state->row_count + (checkpoint - state->checkpoints.values)) *
+                (state->row_count + restored.resident) *
                     state->storage.carry_stride,
                 state->storage.carry_stride};
       }
@@ -1279,11 +1404,14 @@ iree_status_t loom_serve_text_state_reservation_submit(
       loom_runtime_block_pool_set_preferred(&state->recurrent.pool,
                                             reservation->writer, true);
       if (iree_any_bit_set(reservation->flags,
-                           LOOM_SERVE_TEXT_RESERVATION_COLD)) {
+                           LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES)) {
         for (uint32_t i = 0; i < reservation->prefix; ++i) {
           loom_runtime_block_pool_set_preferred(
               &state->cache.pool, reservation->restored.blocks[i], true);
         }
+      }
+      if (iree_any_bit_set(reservation->flags,
+                           LOOM_SERVE_TEXT_RESERVATION_COLD)) {
         loom_runtime_block_pool_set_preferred(
             &state->recurrent.pool, reservation->restored.recurrent_slot, true);
       }
@@ -1332,10 +1460,15 @@ iree_status_t loom_serve_text_state_reservation_submit(
     if (iree_any_bit_set(reservation->flags,
                          LOOM_SERVE_TEXT_RESERVATION_COLD)) {
       checkpoint->recurrent_slot = reservation->restored.recurrent_slot;
+      checkpoint->resident = reservation->restored.resident;
+      loom_serve_text_state_backing_resident_changed(
+          state, checkpoint->resident, true);
+    }
+    if (iree_any_bit_set(reservation->flags,
+                         LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES)) {
       checkpoint->block_count = reservation->prefix;
       memcpy(checkpoint->blocks, reservation->restored.blocks,
              reservation->prefix * sizeof(*blocks));
-      loom_serve_text_state_backing_checkpoint_changed(checkpoint);
     }
     row->position = position;
     row->source_position = reservation->source_position;
@@ -1359,23 +1492,33 @@ iree_status_t loom_serve_text_state_reservation_submit(
         iree_any_bit_set(reservation->flags,
                          LOOM_SERVE_TEXT_RESERVATION_COLD)) {
       iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
-      for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(buffers); ++i) {
-        buffers[i] = *loom_serve_text_state_allocation(state, i);
+      loom_serve_text_restore_buffers(state, buffers);
+      if (iree_any_bit_set(reservation->flags,
+                           LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES)) {
+        status = loom_runtime_snapshot_restore(
+            checkpoint->snapshot, state->execution, IREE_ARRAYSIZE(buffers),
+            buffers, reservation->restore_count, reservation->restore_ranges);
+        if (iree_status_is_ok(status)) {
+          loom_runtime_snapshot_release(checkpoint->snapshot);
+          checkpoint->snapshot = NULL;
+        }
       }
-      status = loom_runtime_snapshot_restore(
-          checkpoint->snapshot, state->execution, IREE_ARRAYSIZE(buffers),
-          buffers, reservation->restore_count, reservation->restore_ranges);
-      if (iree_status_is_ok(status)) {
-        loom_runtime_snapshot_release(checkpoint->snapshot);
-        checkpoint->snapshot = NULL;
+      if (iree_status_is_ok(status) && checkpoint->recurrence) {
+        status = loom_runtime_snapshot_restore(
+            checkpoint->recurrence, state->execution, IREE_ARRAYSIZE(buffers),
+            buffers, reservation->recurrence_count,
+            reservation->recurrence_ranges);
+        if (iree_status_is_ok(status)) {
+          loom_runtime_snapshot_release(checkpoint->recurrence);
+          checkpoint->recurrence = NULL;
+        }
       }
     }
     if (iree_status_is_ok(status) && !position) {
       status = loom_serve_text_row_initialize(row);
     } else if (iree_status_is_ok(status) && checkpoint) {
       status = loom_serve_text_copy_carry(
-          state, state->row_count + (checkpoint - state->checkpoints.values),
-          index);
+          state, state->row_count + checkpoint->resident, index);
     }
     if (iree_status_is_ok(status) && reservation->tail != UINT32_MAX) {
       status = loom_serve_text_fork_cache_block(
@@ -1458,6 +1601,11 @@ void loom_serve_text_state_reservation_free(
                          LOOM_SERVE_TEXT_RESERVATION_COLD)) {
       loom_runtime_block_pool_release(&state->recurrent.pool, 1,
                                       &reservation->restored.recurrent_slot);
+      loom_runtime_block_pool_release(&state->checkpoints.residents, 1,
+                                      &reservation->restored.resident);
+    }
+    if (iree_any_bit_set(reservation->flags,
+                         LOOM_SERVE_TEXT_RESERVATION_COLD_PAGES)) {
       loom_runtime_block_pool_release(&state->cache.pool, reservation->prefix,
                                       reservation->restored.blocks);
     }
@@ -1472,6 +1620,7 @@ void loom_serve_text_state_reservation_free(
   iree_allocator_free(state->host_allocator, reservation->requirements);
   iree_allocator_free(state->host_allocator, reservation->commitments);
   iree_allocator_free(state->host_allocator, reservation->restore_ranges);
+  iree_allocator_free(state->host_allocator, reservation->recurrence_ranges);
   iree_allocator_free(state->host_allocator, reservation);
 }
 

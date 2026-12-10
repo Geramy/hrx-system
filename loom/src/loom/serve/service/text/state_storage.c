@@ -20,6 +20,7 @@ void loom_serve_text_state_initialize(const loom_serve_text_options_t* options,
       .row_count = options->row_count,
       .cache.capacity = options->pool_capacity,
       .checkpoints.capacity = (uint32_t)options->checkpoint_capacity,
+      .checkpoints.resident_capacity = (uint32_t)options->checkpoint_capacity,
       .spill = options->spill,
   };
   loom_runtime_retirement_initialize(&out_state->retirement);
@@ -257,6 +258,11 @@ iree_status_t loom_serve_text_state_allocate(
                                                 state->host_allocator,
                                                 &state->checkpoints.pool);
     if (iree_status_is_ok(status)) {
+      status = loom_runtime_block_pool_initialize(
+          state->checkpoints.resident_capacity, state->host_allocator,
+          &state->checkpoints.residents);
+    }
+    if (iree_status_is_ok(status)) {
       status = iree_allocator_malloc_array(state->host_allocator,
                                            state->checkpoints.capacity,
                                            sizeof(*state->checkpoints.values),
@@ -266,6 +272,7 @@ iree_status_t loom_serve_text_state_allocate(
          i < state->checkpoints.capacity && iree_status_is_ok(status); ++i) {
       state->checkpoints.values[i].owner = state;
       state->checkpoints.values[i].recurrent_slot = UINT32_MAX;
+      state->checkpoints.values[i].resident = UINT32_MAX;
     }
   }
   for (iree_host_size_t i = 0;
@@ -378,6 +385,8 @@ void loom_serve_text_state_retire(loom_serve_text_state_t* state,
     for (uint32_t i = 0; i < state->checkpoints.capacity; ++i) {
       loom_runtime_snapshot_release(state->checkpoints.values[i].snapshot);
       state->checkpoints.values[i].snapshot = NULL;
+      loom_runtime_snapshot_release(state->checkpoints.values[i].recurrence);
+      state->checkpoints.values[i].recurrence = NULL;
     }
   }
   iree_hal_buffer_release(state->draft.next_results);
@@ -441,6 +450,7 @@ iree_status_t loom_serve_text_state_deinitialize(
     iree_allocator_free(state->host_allocator, state->recurrent.buffers);
     loom_runtime_block_pool_deinitialize(&state->recurrent.pool);
     loom_runtime_block_pool_deinitialize(&state->checkpoints.pool);
+    loom_runtime_block_pool_deinitialize(&state->checkpoints.residents);
     for (uint32_t i = 0;
          state->checkpoints.values && i < state->checkpoints.capacity; ++i) {
       iree_allocator_free(state->host_allocator,

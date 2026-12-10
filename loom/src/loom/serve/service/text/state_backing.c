@@ -126,10 +126,10 @@ iree_status_t loom_serve_text_state_backing_initialize(
   const loom_index_set_layout_t row_layout =
       loom_index_set_calculate_layout((uint32_t)state->row_count);
   const loom_index_set_layout_t checkpoint_layout =
-      loom_index_set_calculate_layout(state->memory.buffers[6] &&
-                                              state->storage.carry_stride
-                                          ? state->checkpoints.pool.capacity
-                                          : 0);
+      loom_index_set_calculate_layout(
+          state->memory.buffers[6] && state->storage.carry_stride
+              ? state->checkpoints.residents.capacity
+              : 0);
   iree_host_size_t size = 0, nodes_offset = 0, rows_offset = 0,
                    checkpoints_offset = 0;
   IREE_RETURN_IF_ERROR(IREE_STRUCT_LAYOUT(
@@ -200,7 +200,7 @@ iree_status_t loom_serve_text_state_backing_initialize(
     const uint64_t begin = state->row_count * state->storage.carry_stride;
     backing->nodes[count++] = (loom_serve_text_backing_node_t){
         .begin = begin,
-        .maximum_end = begin + state->checkpoints.pool.capacity *
+        .maximum_end = begin + state->checkpoints.residents.capacity *
                                    state->storage.carry_stride,
         .allocation = 6,
         .domain = LOOM_TEXT_BACKING_CHECKPOINT_CARRY};
@@ -283,15 +283,13 @@ void loom_serve_text_state_backing_row_changed(
   }
 }
 
-void loom_serve_text_state_backing_checkpoint_changed(
-    loom_serve_text_state_checkpoint_t* checkpoint) {
-  loom_serve_text_state_t* state = checkpoint->owner;
+void loom_serve_text_state_backing_resident_changed(
+    loom_serve_text_state_t* state, uint32_t index, bool live) {
   loom_serve_text_backing_t* backing = state->memory.index;
   if (!backing || !backing->checkpoint_layout.word_count) {
     return;
   }
-  const uint32_t index = (uint32_t)(checkpoint - state->checkpoints.values);
-  if (checkpoint->recurrent_slot != UINT32_MAX) {
+  if (live) {
     loom_index_set_insert(&backing->checkpoint_layout, backing->checkpoints,
                           index);
     loom_index_set_erase(&backing->checkpoint_layout,
@@ -347,7 +345,7 @@ static loom_serve_text_backing_interval_t loom_serve_text_backing_owned(
       break;
     case LOOM_TEXT_BACKING_CHECKPOINT_CARRY:
       stride = length = state->storage.carry_stride;
-      capacity = state->checkpoints.pool.capacity;
+      capacity = state->checkpoints.residents.capacity;
       break;
   }
   loom_serve_text_backing_interval_t result = {end, end};
@@ -623,8 +621,9 @@ static iree_status_t loom_serve_text_release_backing(
   }
   uint32_t checkpoint = loom_serve_text_backing_next(
       &backing->checkpoint_layout, backing->released_checkpoints,
-      backing->checkpoint_layout.word_count ? state->checkpoints.pool.capacity
-                                            : 0,
+      backing->checkpoint_layout.word_count
+          ? state->checkpoints.residents.capacity
+          : 0,
       0);
   while (checkpoint != LOOM_INDEX_SET_NONE && iree_status_is_ok(status)) {
     status = loom_serve_text_backing_release(
@@ -632,7 +631,7 @@ static iree_status_t loom_serve_text_release_backing(
         state->storage.carry_stride);
     checkpoint = loom_serve_text_backing_next(
         &backing->checkpoint_layout, backing->released_checkpoints,
-        state->checkpoints.pool.capacity, checkpoint + 1);
+        state->checkpoints.residents.capacity, checkpoint + 1);
   }
   if (iree_status_is_ok(status) && backing->range_count) {
     status = loom_runtime_memory_pool_trim_async(

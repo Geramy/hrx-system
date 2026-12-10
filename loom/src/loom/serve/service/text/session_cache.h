@@ -31,6 +31,9 @@ typedef struct loom_serve_text_session_cache_t {
   loom_serve_text_session_cache_entry_t* entries;
   // Configured retained endpoint bound, excluding the transient exchange slot.
   iree_host_size_t capacity;
+  // Retained endpoints that may hold a recurrent slot at once, excluding the
+  // exchange slot; the rest keep only their pages on the device.
+  iree_host_size_t resident_capacity;
   // Occupied records, including a pending pin before publication.
   iree_host_size_t count;
   // One past the last claimed record, bounding sparse owner inspection.
@@ -88,6 +91,23 @@ iree_status_t loom_serve_text_session_cache_submit(
 void loom_serve_text_session_cache_publish(
     loom_serve_text_session_cache_entry_t* entry,
     loom_serve_text_session_t* session);
+
+// Entries other than protected that hold a recurrent slot on the device.
+iree_host_size_t loom_serve_text_session_cache_resident_count(
+    const loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry);
+
+// Whether one more entry may hold a recurrent slot, beside protected.
+bool loom_serve_text_session_cache_admits_resident(
+    const loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry);
+
+// The least recently active unborrowed published entry whose recurrent slot
+// can move to host memory while its pages stay, or NULL.
+loom_serve_text_session_cache_entry_t*
+loom_serve_text_session_cache_oldest_resident(
+    loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry);
 
 // The least recently active unborrowed published entry whose history is still
 // in device memory and owned by this entry alone, or NULL.

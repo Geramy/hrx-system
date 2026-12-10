@@ -906,6 +906,47 @@ void loom_serve_text_checkpoint_complete_suspend(
 iree_status_t loom_serve_text_checkpoint_suspend(
     loom_serve_text_checkpoint_t* checkpoint);
 
+// Queues capture of only the recurrence and carry of an endpoint holding them,
+// as checkpoint_submit_suspend queues a whole capture; its pages stay on the
+// device. An endpoint without them submits nothing.
+iree_status_t loom_serve_text_checkpoint_submit_suspend_recurrence(
+    loom_serve_text_checkpoint_t* checkpoint, bool required,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+// Consumes successful ALL readiness and releases the endpoint's recurrent
+// slot. A later reservation or restore uploads it again.
+void loom_serve_text_checkpoint_complete_suspend_recurrence(
+    loom_serve_text_checkpoint_t* checkpoint);
+
+// Whether the endpoint holds a recurrent slot on the device.
+bool loom_serve_text_checkpoint_holds_recurrence(
+    const loom_serve_text_checkpoint_t* checkpoint);
+
+// Whether the endpoint holds a recurrent slot no prepared continuation reads.
+bool loom_serve_text_checkpoint_can_suspend_recurrence(
+    const loom_serve_text_checkpoint_t* checkpoint);
+
+// Whether the last reservation refused found no recurrent slot or carry entry
+// for its request, so suspending a recurrence is what admits it.
+bool loom_serve_text_model_recurrence_denied(
+    const loom_serve_text_model_t* model);
+
+// Whether the last reservation refused found too few logical pages, which
+// only parking pages answers whatever the estimate says.
+bool loom_serve_text_model_pages_denied(const loom_serve_text_model_t* model);
+
+// Whether an endpoint record and a recurrent slot are free for one more pin.
+bool loom_serve_text_model_pin_available(const loom_serve_text_model_t* model);
+
+// Endpoints that may hold a recurrent slot and carry entry at once; the
+// remaining endpoint records hold pages alone.
+iree_host_size_t loom_serve_text_model_resident_checkpoint_capacity(
+    const loom_serve_text_model_t* model);
+
+// Host bytes suspending the recurrence alone would take; zero without it.
+uint64_t loom_serve_text_checkpoint_recurrence_bytes(
+    const loom_serve_text_checkpoint_t* checkpoint);
+
 // Host bytes suspending a resident endpoint would take; zero once suspended.
 uint64_t loom_serve_text_checkpoint_snapshot_bytes(
     const loom_serve_text_checkpoint_t* checkpoint);
@@ -924,6 +965,9 @@ iree_host_size_t loom_serve_text_checkpoint_suspended_bytes(
 // A suspended endpoint held by one owner, reduced to what waking it needs.
 typedef struct loom_serve_text_parked_state_t {
   loom_runtime_snapshot_t* snapshot;
+  // The recurrence image taken apart from the pages, which snapshot then
+  // holds alone; NULL when snapshot holds both.
+  loom_runtime_snapshot_t* recurrence;
   uint32_t position;
   uint32_t source_position;
   bool has_prediction;
@@ -955,6 +999,16 @@ bool loom_serve_text_checkpoint_is_spilled(
 // live branch retains the same native state.
 iree_host_size_t loom_serve_text_checkpoint_references(
     const loom_serve_text_checkpoint_t* checkpoint);
+
+// Joins a parked state's recurrence and page images into one image, as a
+// single suspension would have captured it, untracked by any store. Loads
+// spilled images on the calling thread; for shutdown only.
+iree_status_t loom_serve_text_model_join_parked(
+    loom_serve_text_model_t* model, loom_serve_text_parked_state_t* parked);
+
+// Parks a joined, tagged image in this model's spill store.
+void loom_serve_text_model_park_snapshot(loom_serve_text_model_t* model,
+                                         loom_runtime_snapshot_t* snapshot);
 
 // Total host snapshot payload across unique native endpoints, independent of
 // the number of names/owners retaining each handle. Cold observation query at

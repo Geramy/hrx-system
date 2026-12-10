@@ -167,8 +167,20 @@ static iree_status_t loom_serve_text_load_prepare(
       model->jit, options, model->host_allocator, &model->source,
       &model->state.storage));
   model->state.cache.capacity = model->source.pool_capacity;
-  model->state.checkpoints.capacity =
+  model->state.checkpoints.resident_capacity =
       (uint32_t)model->source.cache.checkpoint_capacity;
+  model->state.checkpoints.capacity =
+      model->state.checkpoints.resident_capacity;
+  // Records beyond those source storage gives a recurrent slot hold pages
+  // alone, so the pages bound how many can be resident.
+  if (model->state.checkpoints.resident_capacity &&
+      options->spill.directory.size && model->state.storage.block_size) {
+    const uint64_t pages =
+        model->state.cache.capacity / model->state.storage.block_size;
+    model->state.checkpoints.capacity = (uint32_t)iree_min(
+        (uint64_t)model->state.checkpoints.resident_capacity + pages,
+        (uint64_t)INT32_MAX);
+  }
   const iree_host_size_t stage_count =
       loom_runtime_preparation_stage_count(model->source.preparation);
   for (iree_host_size_t i = 0; i < stage_count; ++i) {

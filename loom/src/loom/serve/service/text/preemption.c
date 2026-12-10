@@ -517,10 +517,12 @@ static iree_status_t loom_serve_text_preemption_make_resume_room(
     loom_serve_text_shard_decision_t decision;
     loom_serve_text_eviction_propose(&service->eviction, service->model,
                                      &service->cache, NULL, head->row, mode,
-                                     extent, &decision);
+                                     extent, true, &decision);
     if (!decision.value && service->cache.count >= service->cache.capacity) {
       loom_serve_text_eviction_propose_oldest(&service->cache, NULL, &decision);
     }
+    const bool resident =
+        loom_serve_text_session_cache_admits_resident(&service->cache, NULL);
     if (decision.value &&
         loom_serve_text_model_spill_waits(
             service->model,
@@ -534,6 +536,10 @@ static iree_status_t loom_serve_text_preemption_make_resume_room(
             ? loom_serve_text_session_cache_oldest_row(
                   &service->cache, service->row_count, service->sessions, NULL)
             : NULL;
+    if (!decision.value && row && !resident) {
+      loom_serve_text_propose_suspend(service, NULL, &decision);
+      row = NULL;
+    }
     if (loom_serve_text_preemption_ringed(service)) {
       if (!decision.value && row && !service->pending.prepared.retaining) {
         loom_serve_text_propose_one(LOOM_SERVE_TEXT_EVICTION_RETAIN_NAME,
@@ -558,13 +564,11 @@ static iree_status_t loom_serve_text_preemption_make_resume_room(
     } else {
       bool parked = false;
       if (decision.value) {
-        IREE_RETURN_IF_ERROR(loom_serve_text_eviction_park(
-            &service->eviction, &service->cache, NULL, &decision,
-            &service->completion.frontier, &parked));
+        IREE_RETURN_IF_ERROR(
+            loom_serve_text_park_proposed(service, NULL, &decision, &parked));
       }
       if (parked) {
-        loom_serve_text_observe(service, "park");
-        return loom_serve_text_await_work(service, TEXT_WORK_PARK);
+        return iree_ok_status();
       }
       if (row && !service->pending.prepared.retaining) {
         loom_serve_text_observe(service, "retain");

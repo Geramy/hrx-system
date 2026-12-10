@@ -87,7 +87,8 @@ iree_status_t loom_serve_text_reservation_prepare(
   loom_serve_text_state_reservation_t* state = NULL;
   // One cold restore installs the endpoint's newly selected physical IDs.
   // Another plan can share it after that restore has completed, not before.
-  if (checkpoint && checkpoint->reservations && checkpoint->state->snapshot) {
+  if (checkpoint && checkpoint->reservations &&
+      checkpoint->state->recurrent_slot == UINT32_MAX) {
     return iree_ok_status();
   }
   IREE_RETURN_IF_ERROR(loom_serve_text_state_row_prepare_reserve(

@@ -245,6 +245,7 @@ void loom_serve_text_checkpoint_describe(
   const loom_serve_text_state_checkpoint_t* state = checkpoint->state;
   *out_parked = (loom_serve_text_parked_state_t){
       .snapshot = state->snapshot,
+      .recurrence = state->recurrence,
       .position = state->position,
       .source_position = state->source_position,
       .has_prediction = checkpoint->has_prediction,
@@ -256,6 +257,7 @@ void loom_serve_text_checkpoint_detach(loom_serve_text_checkpoint_t* checkpoint,
                                        loom_serve_text_parked_state_t* out_parked) {
   loom_serve_text_checkpoint_describe(checkpoint, out_parked);
   checkpoint->state->snapshot = NULL;
+  checkpoint->state->recurrence = NULL;
   loom_serve_text_checkpoint_release(checkpoint);
 }
 
@@ -266,7 +268,7 @@ iree_status_t loom_serve_text_checkpoint_adopt(
   loom_serve_text_state_checkpoint_t* state = NULL;
   IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_adopt(
       &model->state, parked->position, parked->source_position,
-      parked->snapshot, &state));
+      parked->snapshot, parked->recurrence, &state));
   if (!state) {
     return iree_ok_status();
   }
@@ -280,6 +282,7 @@ iree_status_t loom_serve_text_checkpoint_adopt(
       .has_prediction = parked->has_prediction,
       .token = parked->token};
   parked->snapshot = NULL;
+  parked->recurrence = NULL;
   *out_checkpoint = checkpoint;
   return iree_ok_status();
 }
@@ -303,6 +306,65 @@ void loom_serve_text_checkpoint_complete_suspend(
   loom_serve_text_state_checkpoint_complete_suspend(checkpoint->state);
 }
 
+iree_status_t loom_serve_text_checkpoint_submit_suspend_recurrence(
+    loom_serve_text_checkpoint_t* checkpoint, bool required,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  *out_frontier = (loom_runtime_execution_frontier_t){0};
+  if (checkpoint->reservations) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "checkpoint has a prepared continuation");
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_state_checkpoint_submit_suspend_recurrence(
+          checkpoint->state, required));
+  *out_frontier = loom_runtime_execution_frontier(checkpoint->model->execution);
+  return iree_ok_status();
+}
+
+void loom_serve_text_checkpoint_complete_suspend_recurrence(
+    loom_serve_text_checkpoint_t* checkpoint) {
+  loom_serve_text_state_checkpoint_complete_suspend_recurrence(
+      checkpoint->state);
+}
+
+bool loom_serve_text_checkpoint_holds_recurrence(
+    const loom_serve_text_checkpoint_t* checkpoint) {
+  return checkpoint->state->recurrent_slot != UINT32_MAX;
+}
+
+bool loom_serve_text_checkpoint_can_suspend_recurrence(
+    const loom_serve_text_checkpoint_t* checkpoint) {
+  return loom_serve_text_checkpoint_holds_recurrence(checkpoint) &&
+         !checkpoint->reservations && !checkpoint->state->snapshot;
+}
+
+bool loom_serve_text_model_recurrence_denied(
+    const loom_serve_text_model_t* model) {
+  return model->state.denial == LOOM_SERVE_TEXT_STATE_DENIAL_RECURRENCE;
+}
+
+bool loom_serve_text_model_pages_denied(const loom_serve_text_model_t* model) {
+  return model->state.denial == LOOM_SERVE_TEXT_STATE_DENIAL_PAGES;
+}
+
+bool loom_serve_text_model_pin_available(const loom_serve_text_model_t* model) {
+  return model->state.checkpoints.pool.available &&
+         model->state.checkpoints.residents.available;
+}
+
+iree_host_size_t loom_serve_text_model_resident_checkpoint_capacity(
+    const loom_serve_text_model_t* model) {
+  return model->state.checkpoints.resident_capacity;
+}
+
+uint64_t loom_serve_text_checkpoint_recurrence_bytes(
+    const loom_serve_text_checkpoint_t* checkpoint) {
+  uint64_t bytes = 0;
+  iree_status_ignore(loom_serve_text_state_checkpoint_recurrence_bytes(
+      checkpoint->state, &bytes));
+  return bytes;
+}
+
 iree_status_t loom_serve_text_checkpoint_suspend(
     loom_serve_text_checkpoint_t* checkpoint) {
   loom_runtime_execution_t* execution = checkpoint->model->execution;
@@ -319,10 +381,18 @@ iree_status_t loom_serve_text_checkpoint_suspend(
 
 iree_status_t loom_serve_text_checkpoint_prefetch(
     const loom_serve_text_checkpoint_t* checkpoint, bool* out_resident) {
-  loom_runtime_snapshot_t* snapshot = checkpoint->state->snapshot;
+  loom_runtime_snapshot_t* images[] = {checkpoint->state->snapshot,
+                                       checkpoint->state->recurrence};
   *out_resident = true;
-  return snapshot ? loom_runtime_snapshot_prefetch(snapshot, out_resident)
-                  : iree_ok_status();
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(images); ++i) {
+    bool resident = true;
+    if (images[i]) {
+      IREE_RETURN_IF_ERROR(
+          loom_runtime_snapshot_prefetch(images[i], &resident));
+    }
+    *out_resident &= resident;
+  }
+  return iree_ok_status();
 }
 
 iree_host_size_t loom_serve_text_checkpoint_suspended_bytes(
@@ -333,7 +403,9 @@ iree_host_size_t loom_serve_text_checkpoint_suspended_bytes(
 bool loom_serve_text_checkpoint_is_spilled(
     const loom_serve_text_checkpoint_t* checkpoint) {
   const loom_runtime_snapshot_t* snapshot = checkpoint->state->snapshot;
-  return snapshot && !loom_runtime_snapshot_is_resident(snapshot);
+  const loom_runtime_snapshot_t* recurrence = checkpoint->state->recurrence;
+  return (snapshot && !loom_runtime_snapshot_is_resident(snapshot)) ||
+         (recurrence && !loom_runtime_snapshot_is_resident(recurrence));
 }
 
 iree_host_size_t loom_serve_text_checkpoint_references(
@@ -347,10 +419,56 @@ iree_host_size_t loom_serve_text_model_checkpoint_suspended_bytes(
   for (iree_host_size_t i = 0; i < model->state.checkpoints.capacity; ++i) {
     const loom_serve_text_checkpoint_t* checkpoint = &model->checkpoints[i];
     if (checkpoint->references) {
-      bytes += loom_serve_text_checkpoint_suspended_bytes(checkpoint);
+      bytes += loom_serve_text_checkpoint_suspended_bytes(checkpoint) +
+               loom_runtime_snapshot_size(checkpoint->state->recurrence);
     }
   }
   return bytes;
+}
+
+iree_status_t loom_serve_text_model_join_parked(
+    loom_serve_text_model_t* model, loom_serve_text_parked_state_t* parked) {
+  if (!parked->recurrence || !parked->snapshot) {
+    return iree_ok_status();
+  }
+  // Loading one image can push the other back to disk unless both are wanted.
+  bool resident = false;
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_snapshot_prefetch(parked->recurrence, &resident));
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_snapshot_prefetch(parked->snapshot, &resident));
+  IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(parked->recurrence));
+  IREE_RETURN_IF_ERROR(loom_runtime_snapshot_load(parked->snapshot));
+  const iree_host_size_t head = loom_runtime_snapshot_size(parked->recurrence);
+  const iree_host_size_t tail = loom_runtime_snapshot_size(parked->snapshot);
+  if (!loom_runtime_snapshot_data(parked->recurrence) ||
+      !loom_runtime_snapshot_data(parked->snapshot)) {
+    return iree_make_status(IREE_STATUS_UNAVAILABLE,
+                            "parked images left host memory while joining");
+  }
+  uint8_t* bytes = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(model->host_allocator, head + tail,
+                                             (void**)&bytes));
+  memcpy(bytes, loom_runtime_snapshot_data(parked->recurrence), head);
+  memcpy(bytes + head, loom_runtime_snapshot_data(parked->snapshot), tail);
+  loom_runtime_snapshot_t* joined = NULL;
+  iree_status_t status = loom_runtime_snapshot_create_from_bytes(
+      bytes, head + tail, model->host_allocator, &joined);
+  iree_allocator_free(model->host_allocator, bytes);
+  if (iree_status_is_ok(status)) {
+    loom_runtime_snapshot_release(parked->recurrence);
+    loom_runtime_snapshot_release(parked->snapshot);
+    parked->recurrence = NULL;
+    parked->snapshot = joined;
+  }
+  return status;
+}
+
+void loom_serve_text_model_park_snapshot(loom_serve_text_model_t* model,
+                                         loom_runtime_snapshot_t* snapshot) {
+  if (model->state.spill_store && snapshot) {
+    loom_runtime_snapshot_park(model->state.spill_store, snapshot);
+  }
 }
 
 loom_runtime_snapshot_t* loom_serve_text_model_recover_snapshot(
