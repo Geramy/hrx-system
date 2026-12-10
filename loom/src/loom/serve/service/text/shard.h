@@ -46,6 +46,12 @@ typedef uint64_t loom_serve_text_shard_sequence_t;
 // its ring's table.
 #define LOOM_SERVE_TEXT_SHARD_ROUNDS 32
 
+// How long a shard may owe its ring a decision a peer has moved past. Shards
+// that still hold the same requests follow within a pass or two of the request
+// the decision names leaving this one; past either bound they no longer do.
+#define LOOM_SERVE_TEXT_SHARD_OWED_SUBMISSIONS 16
+#define LOOM_SERVE_TEXT_SHARD_OWED_TIMEOUT_NS (60ll * 1000000000ll)
+
 // One ring-wide round of a request: value is the number of names. A park round
 // names the idle histories and frontiers to park or the row histories to move
 // into the detached cache; the name step names the history the request takes.
@@ -188,8 +194,33 @@ typedef struct loom_serve_text_shard_vtable_t {
   // LOOM_SERVE_TEXT_SHARD_REASON_CAPACITY bytes.
   bool (*rejection)(void* self, loom_serve_text_shard_sequence_t sequence,
                     iree_status_code_t* out_code, char* out_message);
-  // Publishes how many epochs shard |shard_index| has submitted.
-  void (*submitted)(void* self, iree_host_size_t shard_index, uint64_t count);
+  // Publishes that shard |shard_index| has made |count| submissions, the last
+  // with packet identity |plan|. Returns false, having failed the ring, when a
+  // peer made that submission with a different packet: the reduce would sum
+  // partials of different requests, and nothing on the cards can see a
+  // difference in the tokens they were fed.
+  bool (*submitted)(void* self, iree_host_size_t shard_index, uint64_t count,
+                    uint64_t plan);
+  // Suspends running request |sequence| on every shard of the ring to make
+  // room for request |beneficiary|. As with cancel, every shard keeps it in its
+  // submissions below the recorded index and leaves it out from that one,
+  // which no shard has planned yet. Each shard then moves its copy's K/V out
+  // of device memory once nothing of it is in flight, and keeps the request
+  // until it resumes it. Repeating a suspension changes nothing. A full table
+  // fails the ring rather than let the shards hold different rows resident.
+  void (*suspend)(void* self, loom_serve_text_shard_sequence_t sequence,
+                  loom_serve_text_shard_sequence_t beneficiary,
+                  iree_host_size_t shard_index);
+  // Whether |sequence| is suspended and shard |shard_index| has not resumed
+  // it yet, with the first submission without it and the request it makes
+  // room for.
+  bool (*suspended)(void* self, loom_serve_text_shard_sequence_t sequence,
+                    iree_host_size_t shard_index, uint64_t* out_submission,
+                    loom_serve_text_shard_sequence_t* out_beneficiary);
+  // Records that shard |shard_index| resumed |sequence|. The suspension is
+  // forgotten once every shard has resumed or released the request.
+  void (*resumed)(void* self, loom_serve_text_shard_sequence_t sequence,
+                  iree_host_size_t shard_index);
 } loom_serve_text_shard_vtable_t;
 
 // One text service's membership in a tensor-parallel ring. A count below two is

@@ -4,15 +4,16 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-#include <stdlib.h>
-#include <stdio.h>
 #include "loom/serve/service/text/request_admission.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "iree/base/threading/mutex.h"
 #include "loom/serve/service/text/eviction.h"
 #include "loom/serve/service/text/pending_continuation.h"
+#include "loom/serve/service/text/preemption.h"
 #include "loom/serve/service/text/reservation.h"
 #include "loom/serve/service/text/retention.h"
 
@@ -266,15 +267,22 @@ typedef enum loom_serve_text_admission_result_e {
 
 // Whether this shard runs a request, holds work in flight or protects a
 // history for its selected request: a shard with none of them has seen
-// everything its peers saw and can follow anything they decided.
+// everything its peers saw and can follow anything they decided. A suspended
+// or restored request waiting to resume does not count: an owed decision
+// holds its resume, so it can never make the decision followable.
 static bool loom_serve_text_quiescent(
     const loom_serve_text_service_t* service) {
   if (loom_serve_text_has_work(service) || service->pending.prepared.cached) {
     return false;
   }
   for (iree_host_size_t i = 0; i < service->row_count; ++i) {
-    if (service->sessions[i]->request.consumer.self ||
-        service->sessions[i]->preparing) {
+    const loom_serve_text_session_t* session = service->sessions[i];
+    const loom_serve_text_suspension_phase_t phase =
+        session->request.suspension.phase;
+    if ((session->request.consumer.self &&
+         phase != LOOM_SERVE_TEXT_SUSPENSION_SUSPENDED &&
+         phase != LOOM_SERVE_TEXT_SUSPENSION_RESUMING) ||
+        session->preparing) {
       return false;
     }
   }
@@ -360,11 +368,7 @@ static void loom_serve_text_follow_release(loom_serve_text_service_t* service,
   service->pool.trim.pending = true;
 }
 
-// Follows a decision of the ring, whichever shard took it. One this shard
-// cannot follow yet is owed and followed before anything else; one a shard
-// with nothing in flight still cannot follow fails the ring rather than leave
-// its cards holding different histories. out_acted reports submitted work.
-static iree_status_t loom_serve_text_follow(
+iree_status_t loom_serve_text_follow(
     loom_serve_text_service_t* service,
     const loom_serve_text_session_cache_entry_t* protected_entry,
     const loom_serve_text_shard_decision_t* decision, bool* out_acted) {
@@ -419,11 +423,10 @@ static bool loom_serve_text_ring_parks_unread(
   if (service->ring_owed.value) {
     return true;
   }
-  const iree_host_size_t held =
-      loom_serve_text_pending_queue_held(&service->pending);
+  const iree_host_size_t held = loom_serve_text_preemption_held(service);
   return service->shard.vtable->catch_up(service->shard.self,
                                          service->shard.index,
-                                         service->pending.held, held, NULL);
+                                         service->preemption.held, held, NULL);
 }
 
 // Off a ring parks the proposal itself. On one, takes round park_round of the
@@ -454,6 +457,8 @@ static iree_status_t loom_serve_text_park_decided(
   IREE_RETURN_IF_ERROR(service->shard.vtable->decide(
       service->shard.self, pending->ring_sequence, pending->park_round++,
       service->shard.index, proposal, &decision));
+  loom_serve_text_preemption_apply_decision(service, pending->ring_sequence,
+                                            &decision);
   IREE_RETURN_IF_ERROR(
       loom_serve_text_follow(service, protected_entry, &decision, out_acted));
   *out_acted |= service->ring_owed.value != 0;
@@ -513,8 +518,7 @@ static iree_status_t loom_serve_text_park_oldest(
                                       &proposal, out_parked);
 }
 
-// Proposes one ring decision of kind for the history name.
-static void loom_serve_text_propose_one(char kind, const char* name,
+void loom_serve_text_propose_one(char kind, const char* name,
                                         loom_serve_text_shard_decision_t* out) {
   *out = (loom_serve_text_shard_decision_t){.value = 1};
   snprintf(out->names[0], sizeof(out->names[0]), "%c%s", kind, name);
@@ -1459,6 +1463,7 @@ static iree_status_t loom_serve_text_admit_request(
     loom_serve_text_prefix_cache_touch(&service->prefixes,
                                        service->pending.prepared.prefix);
   }
+  loom_serve_text_session_t* session = service->pending.prepared.session;
   // A nameless history could never leave its row, so parking names it.
   if (service->eviction.capacity && !pending->name.size &&
       service->scheduling.model_mode != LOOM_SERVE_TEXT_MODE_ENCODE) {
@@ -1466,12 +1471,17 @@ static iree_status_t loom_serve_text_admit_request(
   }
   const iree_status_t status = loom_serve_text_pending_queue_admit(
       &service->pending, &service->cache, service->name);
+  session->request.runs_from = service->ring_submissions;
   loom_serve_text_pending_observe(service);
   return status;
 }
 
 iree_status_t loom_serve_text_complete_reservation(
     loom_serve_text_service_t* service, loom_runtime_service_flags_t flags) {
+  if (service->preemption.reserving) {
+    loom_serve_text_preemption_complete_resume(service);
+    return iree_ok_status();
+  }
   loom_serve_text_row_complete_reserve(service->pending.prepared.session->row);
   return loom_serve_text_admit_request(service, flags);
 }
@@ -1494,9 +1504,8 @@ static iree_status_t loom_serve_text_catch_up_parks(
       service->ring_owed.value = 0;
     } else if (!service->shard.vtable->catch_up(
                    service->shard.self, service->shard.index,
-                   service->pending.held,
-                   loom_serve_text_pending_queue_held(&service->pending),
-                   &decision)) {
+                   service->preemption.held,
+                   loom_serve_text_preemption_held(service), &decision)) {
       break;
     }
     IREE_RETURN_IF_ERROR(loom_serve_text_follow(
@@ -1546,6 +1555,11 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
       service->pool.trim.pending = true;
     }
   }
+  bool blocked = false;
+  IREE_RETURN_IF_ERROR(loom_serve_text_preemption_resume(service, &blocked));
+  if (blocked || loom_serve_text_has_work(service)) {
+    return iree_ok_status();
+  }
   iree_status_t status = iree_ok_status();
   while (service->pending.count && iree_status_is_ok(status)) {
     if (!service->pending.prepared.session) {
@@ -1562,6 +1576,7 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
     loom_serve_text_session_t* session = service->pending.prepared.session;
     const iree_host_size_t retained_count = pending->input.retained_count;
     const iree_host_size_t reservation = pending->reservation;
+    const uint32_t park_round = pending->park_round;
     bool media_ready = true;
     bool state_capacity = false;
     status =
@@ -1670,6 +1685,19 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
         service->media_preparation_end = 0;
         loom_serve_text_media_projector_start(service->projector);
       }
+      if (service->completion.work == TEXT_WORK_NONE) {
+        bool suspending = false;
+        status = loom_serve_text_preemption_make_room(
+            service, pending, session,
+            checkpoint       ? LOOM_SERVE_TEXT_RESERVE_CHECKPOINT
+            : retained_count ? LOOM_SERVE_TEXT_RESERVE_CONTINUE
+                             : LOOM_SERVE_TEXT_RESERVE_FRESH,
+            reservation, &suspending);
+        if (!iree_status_is_ok(status) || suspending ||
+            service->completion.work != TEXT_WORK_NONE) {
+          break;
+        }
+      }
       bool active =
           loom_serve_text_media_projector_is_pending(service->projector);
       for (iree_host_size_t i = 0; i < service->pending.count; ++i) {
@@ -1677,7 +1705,13 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
                   service->pending.values[i]->continuation.session != NULL;
       }
       for (iree_host_size_t i = 0; i < service->row_count; ++i) {
-        active |= service->sessions[i]->request.consumer.self != NULL;
+        active |= loom_serve_text_preemption_is_active(service->sessions[i]);
+      }
+      // A ring round a peer took for something else freed nothing here, but
+      // the next round may: only a request out of rounds is beyond room.
+      if (!active && pending->park_round != park_round &&
+          pending->park_round < LOOM_SERVE_TEXT_SHARD_ROUNDS) {
+        continue;
       }
       if (active) {
         if (admission == TEXT_ADMISSION_CAPACITY) {

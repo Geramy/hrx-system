@@ -254,7 +254,9 @@ loom_cc_library(
         ":model",
         ":parked",
         ":ring_decision",
+        ":ring_suspension",
         ":source_service_fixture",
+        ":telemetry",
         "//loom/src/loom/runtime/device",
         "//loom/src/loom/runtime/execution",
         "//loom/src/loom/runtime/host",
@@ -1049,6 +1051,45 @@ loom_cc_test(
     ],
 )
 
+loom_cc_library(
+    name = "ring_plan",
+    srcs = ["ring_plan.c"],
+    hdrs = ["ring_plan.h"],
+    deps = ["//runtime/src/iree/base"],
+)
+
+loom_cc_test(
+    name = "ring_plan_test",
+    srcs = ["ring_plan_test.cc"],
+    deps = [
+        ":ring_plan",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
+    name = "ring_suspension",
+    srcs = ["ring_suspension.c"],
+    hdrs = ["ring_suspension.h"],
+    deps = [
+        ":shard",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_test(
+    name = "ring_suspension_test",
+    srcs = ["ring_suspension_test.cc"],
+    deps = [
+        ":ring_suspension",
+        ":shard",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
 loom_cc_test(
     name = "ring_control_test",
     srcs = ["ring_control_test.cc"],
@@ -1487,6 +1528,8 @@ loom_cc_library(
 loom_cc_library(
     name = "service",
     srcs = [
+        "preemption.c",
+        "preemption.h",
         "request_admission.c",
         "request_admission.h",
         "service.c",
