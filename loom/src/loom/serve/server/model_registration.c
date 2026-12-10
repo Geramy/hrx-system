@@ -771,11 +771,6 @@ static iree_status_t loom_serve_text_registration_check(
   return loom_serve_text_service_check_mirror(self, name, checkpoint);
 }
 
-static bool loom_serve_text_registration_parkable(void* self,
-                                                  const char* name) {
-  return loom_serve_text_service_parkable(self, name);
-}
-
 static iree_status_t loom_serve_text_registration_open_checkpoint(
     void* self, const loom_serve_text_checkpoint_request_t* request,
     loom_serve_text_checkpoint_control_t** out_control) {
@@ -887,6 +882,9 @@ struct loom_serve_shard_ring_t {
     uint64_t sequence;
     uint64_t submission;
     uint64_t released;
+    // Why a shard rejected it, or OK; see reject in shard.h.
+    iree_status_code_t code;
+    char message[LOOM_SERVE_TEXT_SHARD_REASON_CAPACITY];
   } cancels[LOOM_SERVE_SHARD_RING_MAX_CLAIMS];
 };
 
@@ -1342,32 +1340,19 @@ static iree_status_t loom_serve_shard_ring_decide(
     const loom_serve_text_shard_decision_t* proposal,
     loom_serve_text_shard_decision_t* out_decision) {
   loom_serve_shard_ring_t* ring = self;
-  loom_serve_text_shard_decision_t agreed = {0};
-  for (uint32_t i = 0; i < proposal->value && i < IREE_ARRAYSIZE(agreed.names);
-       ++i) {
-    bool parkable = true;
-    for (iree_host_size_t j = 0; j < ring->shard_count && parkable; ++j) {
-      const loom_serve_shard_ring_member_t member = ring->members[j];
-      parkable = member.self && member.parkable &&
-                 member.parkable(member.self, proposal->names[i]);
-    }
-    if (parkable) {
-      memcpy(agreed.names[agreed.value++], proposal->names[i],
-             sizeof(agreed.names[0]));
-    }
-  }
   return loom_serve_text_ring_decisions_decide(&ring->decisions,
                                                ring->shard_count, sequence,
-                                               step, shard_index, &agreed,
+                                               step, shard_index, proposal,
                                                out_decision);
 }
 
 static bool loom_serve_shard_ring_catch_up(
     void* self, iree_host_size_t shard_index,
+    const loom_serve_text_shard_sequence_t* held, iree_host_size_t held_count,
     loom_serve_text_shard_decision_t* out_decision) {
   loom_serve_shard_ring_t* ring = self;
-  return loom_serve_text_ring_decisions_catch_up(&ring->decisions, shard_index,
-                                                 out_decision);
+  return loom_serve_text_ring_decisions_catch_up(
+      &ring->decisions, shard_index, held, held_count, out_decision);
 }
 
 static void loom_serve_shard_ring_fail(void* self, iree_host_size_t shard_index,
@@ -1423,34 +1408,81 @@ static uint64_t loom_serve_shard_ring_placed_rows(void* self,
 
 // A cancellation is planned two submissions past the furthest shard: a shard
 // may already hold the next packet planned without it, and none can be further.
-static void loom_serve_shard_ring_cancel(void* self, uint64_t sequence) {
-  loom_serve_shard_ring_t* ring = self;
+// A rejection is planned at submission zero, since no shard placed it.
+static void loom_serve_shard_ring_record_cancel(loom_serve_shard_ring_t* ring,
+                                                uint64_t sequence,
+                                                bool rejected,
+                                                iree_status_code_t code,
+                                                iree_string_view_t message) {
   if (!sequence) {
     return;
   }
   iree_slim_mutex_lock(&ring->claims_mutex);
-  iree_host_size_t free_slot = IREE_ARRAYSIZE(ring->cancels);
+  iree_host_size_t slot = IREE_ARRAYSIZE(ring->cancels);
   bool found = false;
   for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->cancels); ++i) {
     if (ring->cancels[i].sequence == sequence) {
       found = true;
+      slot = i;
+      if (rejected) {
+        ring->cancels[i].submission = 0;
+      }
       break;
     }
-    if (!ring->cancels[i].sequence &&
-        free_slot == IREE_ARRAYSIZE(ring->cancels)) {
-      free_slot = i;
+    if (!ring->cancels[i].sequence && slot == IREE_ARRAYSIZE(ring->cancels)) {
+      slot = i;
     }
   }
-  if (!found && free_slot != IREE_ARRAYSIZE(ring->cancels)) {
+  if (!found && slot != IREE_ARRAYSIZE(ring->cancels)) {
     uint64_t furthest = 0;
     for (iree_host_size_t i = 0; i < ring->shard_count && i < 64; ++i) {
       furthest = iree_max(furthest, ring->submitted[i]);
     }
-    ring->cancels[free_slot].sequence = sequence;
-    ring->cancels[free_slot].submission = furthest + 2;
-    ring->cancels[free_slot].released = 0;
+    ring->cancels[slot].sequence = sequence;
+    ring->cancels[slot].submission = rejected ? 0 : furthest + 2;
+    ring->cancels[slot].released = 0;
+    ring->cancels[slot].code = IREE_STATUS_OK;
+  }
+  if (slot != IREE_ARRAYSIZE(ring->cancels) && code &&
+      !ring->cancels[slot].code) {
+    ring->cancels[slot].code = code;
+    snprintf(ring->cancels[slot].message, sizeof(ring->cancels[slot].message),
+             "%.*s", (int)message.size, message.data);
   }
   iree_slim_mutex_unlock(&ring->claims_mutex);
+}
+
+static void loom_serve_shard_ring_cancel(void* self, uint64_t sequence) {
+  loom_serve_shard_ring_record_cancel(self, sequence, false, IREE_STATUS_OK,
+                                      iree_string_view_empty());
+}
+
+static void loom_serve_shard_ring_reject(void* self, uint64_t sequence,
+                                         iree_status_code_t code,
+                                         iree_string_view_t message) {
+  loom_serve_shard_ring_record_cancel(self, sequence, true, code, message);
+}
+
+static bool loom_serve_shard_ring_rejection(void* self, uint64_t sequence,
+                                            iree_status_code_t* out_code,
+                                            char* out_message) {
+  loom_serve_shard_ring_t* ring = self;
+  *out_code = IREE_STATUS_OK;
+  out_message[0] = 0;
+  if (!sequence) {
+    return false;
+  }
+  iree_slim_mutex_lock(&ring->claims_mutex);
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(ring->cancels); ++i) {
+    if (ring->cancels[i].sequence == sequence) {
+      *out_code = ring->cancels[i].code;
+      memcpy(out_message, ring->cancels[i].message,
+             sizeof(ring->cancels[i].message));
+      break;
+    }
+  }
+  iree_slim_mutex_unlock(&ring->claims_mutex);
+  return *out_code != IREE_STATUS_OK;
 }
 
 static bool loom_serve_shard_ring_cancelled(void* self, uint64_t sequence,
@@ -1500,7 +1532,9 @@ loom_serve_shard_ring_text_vtable(void) {
       .fail = loom_serve_shard_ring_fail,
       .failed = loom_serve_shard_ring_failed,
       .cancel = loom_serve_shard_ring_cancel,
+      .reject = loom_serve_shard_ring_reject,
       .cancelled = loom_serve_shard_ring_cancelled,
+      .rejection = loom_serve_shard_ring_rejection,
       .submitted = loom_serve_shard_ring_submitted,
   };
   return &vtable;
@@ -1908,8 +1942,7 @@ static iree_status_t loom_serve_text_registration_prepare(
             .self = registration->service,
             .mirror = loom_serve_text_registration_mirror,
             .check = loom_serve_text_registration_check,
-            .open_checkpoint = loom_serve_text_registration_open_checkpoint,
-            .parkable = loom_serve_text_registration_parkable});
+            .open_checkpoint = loom_serve_text_registration_open_checkpoint});
   }
   if (iree_status_is_ok(status)) {
     *out_service = loom_serve_text_service_interface(registration->service);
