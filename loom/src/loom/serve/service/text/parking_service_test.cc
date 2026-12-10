@@ -377,7 +377,7 @@ TEST_F(SmallCacheParkingTextServiceTest,
                                                 /*adopt=*/false));
   EXPECT_EQ(parked.count, 0u);
   EXPECT_EQ(SpillFileCount(), 0u);
-  loom_serve_text_parked_list_deinitialize(&parked, nullptr);
+  loom_serve_text_parked_list_deinitialize(&parked, nullptr, /*persist=*/false);
   Start();
   for (size_t i = 0; i < replies.size(); ++i) {
     EXPECT_EQ(Content(SecondTurn(i, replies[i])),
@@ -1469,6 +1469,46 @@ TEST_F(MirrorRefusesRingedPairParkingTextServiceTest,
             Oracle::Complete(fits, 2));
 }
 
+TEST_F(RingedPairParkingTextServiceTest, StoppingLeavesNoParkedHistoryOnDisk) {
+  StartPair();
+  for (size_t i = 0; i < kSessions; ++i) {
+    EXPECT_EQ(FirstTurn(i), Oracle::Complete("abxa", 2));
+  }
+  ExpectShardsAgree(IdleMetrics());
+  ASSERT_GT(ParkedCount(0), 0u);
+  EXPECT_EQ(SpillFileCount(), 0u);
+  loom_serve_http_server_request_stop(server_);
+  IREE_ASSERT_OK(http_.Join());
+  EXPECT_EQ(SpillFileCount(), 0u);
+}
+
+class DiskRingedPairParkingTextServiceTest
+    : public RingedPairParkingTextServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = RingedPairParkingTextServiceTest::ModelOptions();
+    options.spill.ram_budget_bytes = 0;
+    return options;
+  }
+};
+
+TEST_F(DiskRingedPairParkingTextServiceTest,
+       StoppingRemovesTheSpillFilesOfParkedHistories) {
+  StartPair();
+  for (size_t i = 0; i < kSessions; ++i) {
+    EXPECT_EQ(FirstTurn(i), Oracle::Complete("abxa", 2));
+  }
+  ExpectShardsAgree(IdleMetrics());
+  ASSERT_GT(ParkedCount(0), 0u);
+  for (int i = 0; i < 500 && !SpillFileCount(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GT(SpillFileCount(), 0u);
+  loom_serve_http_server_request_stop(server_);
+  IREE_ASSERT_OK(http_.Join());
+  EXPECT_EQ(SpillFileCount(), 0u);
+}
+
 class DiskParkingTextServiceTest : public ParkingTextServiceTest {
  protected:
   loom_serve_text_options_t ModelOptions() const override {
@@ -1657,6 +1697,29 @@ class RingedPairPreemptionTextServiceTest
     return suspensions;
   }
 
+  size_t Parks(size_t shard) {
+    return Records(streams_[shard].load(), "spill_park").size();
+  }
+
+  // Every shard's stores are settled once both have completed the same parks
+  // and neither holds a capture it has not yet handed to its spill store.
+  bool StoresSettled() {
+    bool settled = Parks(0) == Parks(1);
+    for (size_t shard = 0; shard < 2; ++shard) {
+      loom_runtime_snapshot_store_stats_t stats;
+      loom_serve_text_model_spill_stats(shard ? peer_model_ : model_, &stats);
+      settled = settled && stats.host_bytes == stats.ram_bytes;
+    }
+    return settled;
+  }
+
+  void ExpectStoresSettled() {
+    for (int i = 0; i < 1000 && !StoresSettled(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(StoresSettled());
+  }
+
   // Waits for |event| on both shards and expects one record of it on each,
   // naming the same request in the same row at the same submission.
   void ExpectOneSuspensionEach(const char* event) {
@@ -1718,6 +1781,7 @@ TEST_F(RingedPairPreemptionTextServiceTest,
              Request(Message("user", SecondPrompt()), kSecondMax), "POST",
              "X-Loom-Model: fixture-text\r\n"));
   ASSERT_NO_FATAL_FAILURE(ExpectOneSuspensionEach("row_suspend"));
+  ASSERT_NO_FATAL_FAILURE(ExpectStoresSettled());
   const uint64_t parked = ParkedCount(0);
   ASSERT_GT(parked, 0u);
   a.Close();

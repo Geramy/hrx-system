@@ -429,6 +429,19 @@ static bool loom_serve_text_ring_parks_unread(
                                          service->preemption.held, held, NULL);
 }
 
+// Pauses the admission pass while parking |proposal| must wait for spill
+// writes to return RAM budget.
+static bool loom_serve_text_spill_pauses(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry,
+    const loom_serve_text_shard_decision_t* proposal) {
+  const uint64_t bytes = loom_serve_text_eviction_decision_bytes(
+      &service->eviction, &service->cache, protected_entry, proposal);
+  service->spill_paused |=
+      bytes && loom_serve_text_model_spill_waits(service->model, bytes);
+  return service->spill_paused;
+}
+
 // Off a ring parks the proposal itself. On one, takes round park_round of the
 // request: the first shard to reach it establishes its own proposal, and every
 // shard follows the answer whatever it would have chosen. A shard waiting to
@@ -439,6 +452,9 @@ static iree_status_t loom_serve_text_park_decided(
     const loom_serve_text_session_cache_entry_t* protected_entry,
     const loom_serve_text_shard_decision_t* proposal, bool* out_acted) {
   *out_acted = false;
+  if (loom_serve_text_spill_pauses(service, protected_entry, proposal)) {
+    return iree_ok_status();
+  }
   if (!loom_serve_text_shard_is_ringed(&service->shard)) {
     IREE_RETURN_IF_ERROR(loom_serve_text_eviction_park(
         &service->eviction, &service->cache, protected_entry, proposal,
@@ -470,7 +486,7 @@ static iree_status_t loom_serve_text_park_decided(
 static bool loom_serve_text_admission_paused(
     const loom_serve_text_service_t* service) {
   return service->completion.work != TEXT_WORK_NONE ||
-         service->ring_owed.value;
+         service->ring_owed.value || service->spill_paused;
 }
 
 // Parks the idle detached histories the eviction policy picks for the
@@ -765,19 +781,24 @@ loom_serve_text_session_t* loom_serve_text_select_row(
 
 static iree_status_t loom_serve_text_prepare_admission(void* user_data) {
   loom_serve_text_service_t* service = user_data;
-  bool wait = false;
-  const loom_serve_text_session_t* pinned = loom_serve_text_select_row(
-      service, service->pending.prepared.request,
-      service->pending.prepared.request->chat.policy &&
-              !service->pending.prepared.request->checkpoint
-          ? &service->pending.prepared.request->chat
-          : NULL,
-      &wait);
+  const loom_serve_text_pending_request_t* request =
+      service->pending.prepared.request;
+  iree_host_size_t pinned_row = LOOM_SERVE_TEXT_SHARD_ROW_NONE;
+  if (loom_serve_text_shard_is_ringed(&service->shard) &&
+      request->ring_sequence) {
+    bool wait = false;
+    const loom_serve_text_session_t* pinned = loom_serve_text_select_row(
+        service, request,
+        request->chat.policy && !request->checkpoint ? &request->chat : NULL,
+        &wait);
+    if (pinned && !wait) {
+      pinned_row = loom_serve_text_row_index(pinned->row);
+    }
+  }
   return loom_serve_text_pending_queue_prepare(
       &service->pending, service->name, service->default_max_tokens,
       service->row_count, service->sessions, &service->pool.geometry,
-      pinned && !wait ? loom_serve_text_row_index(pinned->row)
-                      : LOOM_SERVE_TEXT_SHARD_ROW_NONE);
+      pinned_row);
 }
 
 // A park that completed while another owner shared the history, or a parked
@@ -1093,6 +1114,9 @@ iree_status_t loom_serve_text_park_for_stop(loom_serve_text_service_t* service,
         loom_serve_text_checkpoint_references(entry->endpoint.state) == 1) {
       loom_serve_text_eviction_name(entry, &decision);
     }
+  }
+  if (loom_serve_text_spill_pauses(service, NULL, &decision)) {
+    return iree_ok_status();
   }
   IREE_RETURN_IF_ERROR(loom_serve_text_eviction_park(
       &service->eviction, &service->cache, NULL, &decision,
@@ -1529,6 +1553,7 @@ static iree_status_t loom_serve_text_catch_up_parks(
 iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
                                             loom_runtime_service_flags_t flags,
                                             bool allow_preparation) {
+  service->spill_paused = false;
   bool waiting = false;
   IREE_RETURN_IF_ERROR(loom_serve_text_catch_up_parks(service, &waiting));
   if (waiting) {
