@@ -1187,7 +1187,6 @@ static iree_status_t loom_serve_text_service_initialize(
       service->host_allocator, &service->checkpoints));
   // Endpoint records beyond those holding a recurrent slot keep detached
   // histories whose recurrence alone moved to host memory.
-  const iree_host_size_t resident_capacity = service->cache.capacity;
   const iree_host_size_t page_records =
       loom_serve_text_service_parks(service)
           ? loom_serve_text_model_checkpoint_capacity(service->model) -
@@ -1195,9 +1194,8 @@ static iree_status_t loom_serve_text_service_initialize(
                     service->model)
           : 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_session_cache_initialize(
-      resident_capacity + page_records, service->host_allocator,
+      service->cache.capacity + page_records, service->host_allocator,
       &service->cache));
-  service->cache.resident_capacity = resident_capacity;
   loom_serve_text_parked_list_initialize(service->host_allocator,
                                          &service->parked);
   IREE_RETURN_IF_ERROR(loom_serve_text_parked_recover(

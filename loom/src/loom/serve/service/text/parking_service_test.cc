@@ -466,7 +466,8 @@ class TightPartialSuspendParkingTextServiceTest
  protected:
   loom_serve_text_options_t ModelOptions() const override {
     auto options = PartialSuspendParkingTextServiceTest::ModelOptions();
-    options.pool_capacity = 40;
+    options.pool_capacity = 56;
+    options.checkpoint_capacity = 3;
     return options;
   }
 };
@@ -1522,12 +1523,73 @@ TEST_F(RingedPairParkingTextServiceTest,
 // The mirror's card has room the origin's lacks.
 // A pool that holds every history on both cards: histories past the detached
 // cache's recurrent slots keep their pages on each card.
+class RingedPairResidentSlotsTextServiceTest
+    : public RingedPairParkingTextServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = RingedPairParkingTextServiceTest::ModelOptions();
+    options.pool_capacity = 256;
+    options.checkpoint_capacity = 12;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = RingedPairParkingTextServiceTest::ServiceOptions();
+    options.prefix_cache_capacity = 0;
+    return options;
+  }
+};
+
+// The detached cache holds more idle histories than its configured size while
+// the model has free resident slots; none moves to host memory for want of a
+// slot it does not need.
+TEST_F(RingedPairResidentSlotsTextServiceTest,
+       IdleHistoriesPastTheCacheSizeKeepTheirRecurrenceWhileSlotsAreFree) {
+  StartPair();
+  constexpr size_t kConversations = 8;
+  constexpr size_t kTurns = 3;
+  std::vector<std::string> messages, transcripts;
+  for (size_t i = 0; i < kConversations; ++i) {
+    transcripts.push_back(Prompt(6 + i, 400 + i));
+    messages.push_back(Message("user", transcripts.back()));
+  }
+  for (size_t turn = 0; turn < kTurns; ++turn) {
+    SCOPED_TRACE("turn " + std::to_string(turn));
+    std::vector<int> clients;
+    for (size_t i = 0; i < kConversations; ++i) {
+      clients.push_back(Send(Request(messages[i], 2)));
+    }
+    for (size_t i = 0; i < kConversations; ++i) {
+      const auto response = Read(clients[i], /*allow_empty=*/true);
+      const std::string reply = Content(response);
+      EXPECT_EQ(reply, Oracle::Complete(transcripts[i], 2))
+          << "conversation " << i << ": " << response;
+      messages[i] +=
+          "," + Message("assistant", reply) + "," + Message("user", "b");
+      transcripts[i] += reply + "#b";
+    }
+    ExpectShardsAgree(IdleMetrics());
+    if (HasFailure()) return;
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    SCOPED_TRACE("fresh " + std::to_string(i));
+    const std::string prompt = Prompt(5 + i, 950 + i);
+    const auto response =
+        Read(Send(Request(Message("user", prompt), 2)), /*allow_empty=*/true);
+    EXPECT_EQ(Content(response), Oracle::Complete(prompt, 2)) << response;
+  }
+  ExpectShardsAgree(IdleMetrics());
+  EXPECT_EQ(ParkedCount(0), 0u);
+  EXPECT_EQ(ParkedCount(1), 0u);
+}
+
 class RingedPairRoomyParkingTextServiceTest
     : public RingedPairParkingTextServiceTest {
  protected:
   loom_serve_text_options_t ModelOptions() const override {
     auto options = RingedPairParkingTextServiceTest::ModelOptions();
     options.pool_capacity = 256;
+    options.checkpoint_capacity = 6;
     return options;
   }
 };

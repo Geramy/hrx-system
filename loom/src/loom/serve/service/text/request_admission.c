@@ -666,8 +666,7 @@ static iree_status_t loom_serve_text_retain_idle_row(
   if (!row) {
     return iree_ok_status();
   }
-  if (!loom_serve_text_session_cache_admits_resident(
-          &service->cache, service->pending.prepared.cached)) {
+  if (!loom_serve_text_model_pin_available(service->model)) {
     return loom_serve_text_suspend_oldest(
         service, service->pending.prepared.request,
         service->pending.prepared.cached, out_retained);
@@ -1175,8 +1174,7 @@ static iree_status_t loom_serve_text_retain_selected(
     }
   }
   if (service->eviction.capacity &&
-      !loom_serve_text_session_cache_admits_resident(
-          &service->cache, service->pending.prepared.cached)) {
+      !loom_serve_text_model_pin_available(service->model)) {
     // One more detached history can hold its recurrent slot only once the
     // oldest one moves its own to host memory; their pages stay.
     bool acted = false;
