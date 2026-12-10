@@ -385,6 +385,131 @@ TEST_F(SmallCacheParkingTextServiceTest,
   }
 }
 
+// A detached cache whose recurrent slots hold two histories, over a pool that
+// holds every history: idle histories past the slots keep their pages on the
+// device and move only their recurrence to host memory.
+class PartialSuspendParkingTextServiceTest : public ParkingTextServiceTest {
+ protected:
+  static constexpr size_t kConversations = 8;
+
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = ParkingTextServiceTest::ModelOptions();
+    options.pool_capacity = 256;
+    options.checkpoint_capacity = 4;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = ParkingTextServiceTest::ServiceOptions();
+    options.session_cache_capacity = 2;
+    return options;
+  }
+
+  // One field of the model's observations in /metrics; -1 when absent.
+  int64_t Observation(const std::string& field) {
+    const std::string metrics = Read(Send("", "", "/metrics", "GET"));
+    const std::string prefix =
+        "loom_serve_model_observation{model=\"fixture-text\",";
+    for (size_t begin = 0; begin < metrics.size();) {
+      size_t end = metrics.find('\n', begin);
+      if (end == std::string::npos) {
+        end = metrics.size();
+      }
+      const std::string line = metrics.substr(begin, end - begin);
+      begin = end + 1;
+      if (line.rfind(prefix, 0) == 0 &&
+          line.find("field=\"" + field + "\"") != std::string::npos) {
+        return std::stoll(line.substr(line.rfind(' ') + 1));
+      }
+    }
+    return -1;
+  }
+
+  // First turns of every conversation, each checked against a solo run.
+  // Returns the replies; *out_host_bytes is the most host memory detached
+  // histories held between turns.
+  std::vector<std::string> FirstTurns(int64_t* out_host_bytes,
+                                      bool resident_grows) {
+    std::vector<std::string> replies;
+    int64_t resident = 0;
+    *out_host_bytes = 0;
+    for (size_t i = 0; i < kConversations; ++i) {
+      replies.push_back(FirstTurn(i));
+      EXPECT_EQ(replies.back(), Oracle::Complete("abxa", 2)) << i;
+      *out_host_bytes =
+          std::max(*out_host_bytes, Observation("checkpoint_host_bytes"));
+      const int64_t now = Observation("pool_resident");
+      if (resident_grows) {
+        EXPECT_GE(now, resident) << "conversation " << i;
+      }
+      resident = now;
+    }
+    return replies;
+  }
+};
+
+TEST_F(PartialSuspendParkingTextServiceTest,
+       IdleHistoriesPastTheirSlotsKeepTheirPagesAndSuspendOnlyTheirRecurrence) {
+  Start();
+  int64_t host_bytes = 0;
+  const auto replies = FirstTurns(&host_bytes, /*resident_grows=*/true);
+  EXPECT_EQ(CountRecords("spill_park"), 0u);
+  ASSERT_GT(ParkedCount(), 0u);
+  EXPECT_EQ(ParkedBytes() % ParkedCount(), 0u);
+  EXPECT_GT(host_bytes, 0);
+  ExpectEveryConversationRestored(replies);
+  EXPECT_EQ(CountRecords("spill_park"), 0u);
+}
+
+class TightPartialSuspendParkingTextServiceTest
+    : public PartialSuspendParkingTextServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = PartialSuspendParkingTextServiceTest::ModelOptions();
+    options.pool_capacity = 40;
+    return options;
+  }
+};
+
+TEST_F(TightPartialSuspendParkingTextServiceTest,
+       PoolPressureStillParksWholeHistoriesBesideSuspendedRecurrences) {
+  Start();
+  int64_t host_bytes = 0;
+  const auto replies = FirstTurns(&host_bytes, /*resident_grows=*/false);
+  EXPECT_GT(CountRecords("spill_park"), 0u);
+  EXPECT_GT(host_bytes, 0);
+  ExpectEveryConversationRestored(replies);
+}
+
+class DiskPartialSuspendParkingTextServiceTest
+    : public PartialSuspendParkingTextServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = PartialSuspendParkingTextServiceTest::ModelOptions();
+    options.spill.ram_budget_bytes = 0;
+    return options;
+  }
+};
+
+TEST_F(DiskPartialSuspendParkingTextServiceTest,
+       SuspendedRecurrencesPastTheRamBudgetGoToDiskAndComeBack) {
+  Start();
+  int64_t host_bytes = 0;
+  const auto replies = FirstTurns(&host_bytes, /*resident_grows=*/true);
+  EXPECT_EQ(CountRecords("spill_park"), 0u);
+  ASSERT_GT(ParkedCount(), 0u);
+  for (int i = 0; i < 500 && !SpillFileCount(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  loom_runtime_snapshot_store_stats_t stats;
+  loom_serve_text_model_spill_stats(model_, &stats);
+  EXPECT_GT(stats.disk_count, 0u);
+  ExpectEveryConversationRestored(replies);
+  loom_serve_text_model_spill_stats(model_, &stats);
+  EXPECT_GT(stats.restores, 0u);
+  EXPECT_EQ(CountRecords("spill_park"), 0u);
+}
+
 // One shard of a two-card ring whose peer exists only as the decisions it
 // records, so a test can stand in for it.
 class FakeRing {
@@ -1395,6 +1520,73 @@ TEST_F(RingedPairParkingTextServiceTest,
 }
 
 // The mirror's card has room the origin's lacks.
+// A pool that holds every history on both cards: histories past the detached
+// cache's recurrent slots keep their pages on each card.
+class RingedPairRoomyParkingTextServiceTest
+    : public RingedPairParkingTextServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = RingedPairParkingTextServiceTest::ModelOptions();
+    options.pool_capacity = 256;
+    return options;
+  }
+};
+
+TEST_F(RingedPairRoomyParkingTextServiceTest,
+       IdleHistoriesPastTheirSlotsKeepTheirPagesOnBothCards) {
+  StartPair();
+  constexpr size_t kConversations = 10;
+  std::vector<std::string> messages, transcripts;
+  std::vector<size_t> positions;
+  int64_t resident[2] = {0, 0};
+  for (size_t i = 0; i < kConversations; ++i) {
+    const std::string prompt = Prompt(6 + i % 3, 300 + i);
+    const std::string reply =
+        Content(Read(Send(Request(Message("user", prompt), 2))));
+    EXPECT_EQ(reply, Oracle::Complete(prompt, 2)) << "conversation " << i;
+    messages.push_back(Message("user", prompt) + "," +
+                       Message("assistant", reply) + "," +
+                       Message("user", "b"));
+    transcripts.push_back(prompt + reply + "#b");
+    positions.push_back(prompt.size() + 1);
+    const std::string metrics = IdleMetrics();
+    ExpectShardsAgree(metrics);
+    for (size_t shard = 0; shard < 2; ++shard) {
+      const int64_t now = Metric(metrics, "loom_serve_model_observation", shard,
+                                 "pool_resident");
+      EXPECT_GE(now, resident[shard])
+          << kShards[shard] << " conversation " << i;
+      resident[shard] = now;
+    }
+    if (HasFailure()) {
+      return;
+    }
+  }
+  const std::string metrics = IdleMetrics();
+  for (size_t shard = 0; shard < 2; ++shard) {
+    SCOPED_TRACE(kShards[shard]);
+    EXPECT_EQ(Records(streams_[shard].load(), "spill_park").size(), 0u);
+    EXPECT_GT(ParkedCount(shard), 0u);
+    EXPECT_GT(Metric(metrics, "loom_serve_model_observation", shard,
+                     "checkpoint_host_bytes"),
+              0);
+  }
+  for (size_t i = 0; i < kConversations; ++i) {
+    const auto response = Read(Send(Request(messages[i], 2)));
+    EXPECT_EQ(Content(response), Oracle::Complete(transcripts[i], 2))
+        << "conversation " << i;
+    EXPECT_NE(response.find(
+                  "\"cached_tokens\":" + std::to_string(positions[i]) + "}"),
+              std::string::npos)
+        << "conversation " << i << ": " << response;
+  }
+  ExpectShardsAgree(IdleMetrics());
+  for (size_t shard = 0; shard < 2; ++shard) {
+    EXPECT_EQ(Records(streams_[shard].load(), "spill_park").size(), 0u)
+        << kShards[shard];
+  }
+}
+
 class LopsidedRingedPairParkingTextServiceTest
     : public RingedPairParkingTextServiceTest {
  protected:
