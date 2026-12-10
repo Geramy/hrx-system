@@ -482,6 +482,10 @@ static iree_status_t loom_router_error(loom_router_worker_t* worker,
   return result;
 }
 
+static bool loom_router_client_alive(void* user_data) {
+  return loom_router_response_open(user_data);
+}
+
 typedef struct loom_router_send_wait_t {
   loom_router_worker_t* worker;
   // Head of a stream the claim has not started yet; NULL once it has.
@@ -791,8 +795,13 @@ static void loom_router_forward(loom_router_worker_t* worker,
   for (iree_host_size_t i = 0; i < count; ++i) {
     const iree_host_size_t index = worker->order[i];
     const uint64_t epoch = loom_router_begin(router, index, route->tokens);
+    // Resetting the instance connection is how a client that went away cancels
+    // its request there, so every wait on the instance watches the client.
+    loom_router_client_watch(&worker->client, loom_router_client_alive,
+                             worker);
     const loom_router_attempt_t attempt =
         loom_router_attempt(worker, request, route, index);
+    loom_router_client_watch(&worker->client, NULL, NULL);
     loom_router_end(router, index, route->tokens, epoch);
     if (attempt == LOOM_ROUTER_ATTEMPT_CANCELLED) {
       loom_router_response_end(worker, false);
