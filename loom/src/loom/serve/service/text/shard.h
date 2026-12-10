@@ -128,6 +128,18 @@ typedef struct loom_serve_text_shard_vtable_t {
   // parks keeps every card's idle histories, and so its pressure, in step.
   bool (*catch_up)(void* self, iree_host_size_t shard_index,
                    loom_serve_text_shard_decision_t* out_decision);
+  // Cancels request |sequence| on every shard of the ring. A shard that has
+  // not admitted it drops it at once: it never published that row ready, so
+  // no shard can have entered it into a packet. A shard that admitted it keeps
+  // it through its submissions below the returned index and drops it when
+  // planning that one, which no shard has planned yet, so every card's packets
+  // lose the row together. Repeating a cancellation changes nothing.
+  void (*cancel)(void* self, loom_serve_text_shard_sequence_t sequence);
+  // Whether |sequence| is cancelled, and the first submission without it.
+  bool (*cancelled)(void* self, loom_serve_text_shard_sequence_t sequence,
+                    uint64_t* out_submission);
+  // Publishes how many epochs shard |shard_index| has submitted.
+  void (*submitted)(void* self, iree_host_size_t shard_index, uint64_t count);
   // Records that shard |shard_index| failed with |code|. Its peers can no
   // longer exchange with it: a peer that submitted a forward pass after the
   // failure would wait out its bound for a partial that never comes and run on
