@@ -256,10 +256,12 @@ TEST_F(RegisteredSourceTextServiceTest,
   const int pending = Send(Request(Message("user", "b"), 2));
   WaitModelState("fixture-text",
                  R"("phase":"idle","queued_requests":1,"active_requests":1)");
-  ASSERT_EQ(shutdown(pending, SHUT_WR), 0);
+  const struct linger reset = {1, 0};
+  ASSERT_EQ(setsockopt(pending, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)),
+            0);
+  ASSERT_EQ(close(pending), 0);
   WaitModelState("fixture-text",
                  R"("phase":"idle","queued_requests":0,"active_requests":1)");
-  ASSERT_EQ(close(pending), 0);
   ASSERT_NO_FATAL_FAILURE(stalled.Close());
   WaitModelState("fixture-text",
                  R"("phase":"idle","queued_requests":0,"active_requests":0)");
