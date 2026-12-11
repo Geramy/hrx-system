@@ -802,12 +802,13 @@ static bool loom_serve_text_holds_for_arrivals(
   return false;
 }
 
+static uint64_t loom_serve_text_plan_mix(uint64_t hash, uint64_t value);
+
 // Withholds a ready row the ring has not yet placed on every card.
 //
-// A shard publishes its own ready rows and gets back the rows every shard had
-// ready as of the previous pass; see the placed_rows contract in shard.h. Only
-// those may enter a packet, so entry into a packet is simultaneous on every
-// card and costs one pass.
+// A shard publishes its own ready rows and gets back the rows that may enter
+// its next submission; see the placed_rows contract in shard.h. Only those may
+// enter a packet, so entry into a packet is simultaneous on every card.
 //
 // Only ENTRY is withheld. A row already generating is in step by construction
 // and must never be held back: the shard that retires a request first stops
@@ -821,21 +822,26 @@ static void loom_serve_text_withhold_unplaced(
   }
   uint64_t mine = 0;
   uint64_t closed = 0;
+  uint64_t occupants[64] = {0};
   for (iree_host_size_t i = 0; i < service->row_count && i < 64; ++i) {
     const loom_serve_text_session_t* session = service->sessions[i];
+    if (session->request.consumer.self) {
+      occupants[i] =
+          loom_serve_text_plan_mix(session->request.ring_sequence,
+                                   session->request.suspension.cycle);
+    }
     if (session->request.consumer.self &&
         loom_serve_text_preemption_is_unplaced(session) &&
         !session->request.consumer.vtable->is_open(
             session->request.consumer.self)) {
       closed |= UINT64_C(1) << i;
-    } else if (ready[i].token_count &&
-               session->request.suspension.phase !=
-                   LOOM_SERVE_TEXT_SUSPENSION_UNPLACED) {
+    } else if (ready[i].token_count) {
       mine |= UINT64_C(1) << i;
     }
   }
   const uint64_t placed = service->shard.vtable->placed_rows(
-      service->shard.self, service->shard.index, mine);
+      service->shard.self, service->shard.index, service->ring_submissions + 1,
+      mine, occupants);
   loom_serve_text_preemption_withhold(service, placed, ready);
   for (iree_host_size_t i = 0; i < service->row_count && i < 64; ++i) {
     if ((closed & ~placed & (UINT64_C(1) << i)) &&
@@ -1817,6 +1823,14 @@ static iree_status_t loom_serve_text_advance_work(
     status = loom_serve_text_prepare_ready(service, service->sessions[i],
                                            out_progress, &ready[i]);
   }
+  if (iree_status_is_ok(status) &&
+      loom_serve_text_shard_is_ringed(&service->shard) &&
+      service->shard.vtable->may_plan &&
+      !service->shard.vtable->may_plan(service->shard.self,
+                                       service->shard.index,
+                                       service->ring_submissions + 1)) {
+    return status;
+  }
   if (iree_status_is_ok(status)) {
     loom_serve_text_withhold_unplaced(service, ready);
   }
@@ -2011,6 +2025,10 @@ static iree_status_t loom_serve_text_advance(void* self,
     loom_serve_text_telemetry_fail(&service->telemetry, work_status);
   }
   loom_serve_text_ring_health(service);
+  // Nothing wakes an idle shard that owes its ring a decision it cannot follow
+  // yet, and the bound that fails the ring is only checked on a turn.
+  *out_progress |= service->ring_owed.value && !service->stopping &&
+                   !loom_serve_text_has_work(service);
   return iree_status_join(status, work_status);
 }
 
