@@ -285,7 +285,14 @@ static void loom_serve_text_ring_origin_end(void* self, bool complete,
   if (!complete && !gone && !origin->begun && origin->refused) {
     refusal = iree_make_status(origin->refused, "%s", origin->reason);
   }
-  const iree_status_code_t failure = origin->code;
+  iree_status_code_t failure = origin->code;
+  // Its client is still connected, so the ring ended it: a peer cancelled or
+  // failed it. That is unavailability the client may retry, not its own exit.
+  if (!complete && !gone && !failure &&
+      (code == IREE_STATUS_OK || code == IREE_STATUS_CANCELLED)) {
+    failure = origin->refused ? origin->refused : IREE_STATUS_UNAVAILABLE;
+    code = IREE_STATUS_OK;
+  }
   iree_allocator_free(origin->host_allocator, origin);
   if (!iree_status_is_ok(refusal)) {
     client.vtable->reject(client.self, refusal);
