@@ -2004,6 +2004,34 @@ TEST_F(RingedPairPreemptionTextServiceTest,
   iree_status_ignore(http_.Join());
 }
 
+// A request the ring ends while its client is still connected, queued or
+// running, answers that client with an error instead of closing on it.
+TEST_F(RingedPairPreemptionTextServiceTest,
+       ARequestTheRingEndsAnswersItsConnectedClientWithAnError) {
+  StartPair();
+  const auto unstreamed = [](std::string request) {
+    const std::string streamed =
+        "\"stream\":true,\"stream_options\":{\"include_usage\":true},";
+    request.replace(request.find(streamed), streamed.size(),
+                    "\"stream\":false,");
+    return request;
+  };
+  uint64_t minted = ring_.Minted();
+  const int queued =
+      Send(unstreamed(Request(Message("user", Prompt(100, 7)), 2)));
+  ring_.CancelNext(minted);
+  minted = ring_.Minted();
+  const int running =
+      Send(unstreamed(Request(Message("user", LongPrompt()), kLongMax)));
+  WaitModelState(kShards[0], R"("active_requests":1)");
+  ring_.CancelNext(minted);
+  for (const int client : {queued, running}) {
+    const std::string response = Read(client, /*allow_empty=*/true);
+    EXPECT_EQ(response.find("HTTP/1.1 503"), 0u) << response;
+  }
+  ExpectShardsAgree(IdleMetrics());
+}
+
 class RingedPairPressureTextServiceTest
     : public RingedPairPreemptionTextServiceTest {
  protected:
