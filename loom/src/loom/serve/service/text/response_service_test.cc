@@ -84,7 +84,8 @@ TEST_F(TextRequestFailureServiceTest,
   ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, idle));
 
   EXPECT_FALSE(allocator.armed());
-  EXPECT_TRUE(Read(failed, /*allow_empty=*/true).empty());
+  const std::string failure = Read(failed, /*allow_empty=*/true);
+  EXPECT_EQ(failure.find("HTTP/1.1 503"), 0u) << failure;
   EXPECT_EQ(Content(Read(peer)), Oracle::Complete(peer_prompt, 2));
   EXPECT_EQ(interface.telemetry.counters->failed, 1u);
   EXPECT_EQ(interface.telemetry.counters->completed, 1u);

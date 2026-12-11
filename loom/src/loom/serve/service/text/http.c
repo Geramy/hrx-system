@@ -391,10 +391,13 @@ static void loom_serve_text_http_reject_consumer(void* self,
   loom_serve_text_http_release(consumer);
 }
 
+// A request the service ends unfinished for a reason of its own still owes a
+// connected client a response; only one its client gave up on, or one ended by
+// shutdown, closes the connection without one. The request was admitted, so
+// the failure is the service's, never the client's.
 static void loom_serve_text_http_end(void* self, bool complete,
                                      iree_status_code_t code) {
   loom_serve_text_http_consumer_t* consumer = self;
-  (void)code;
   if (consumer->stream) {
     if (complete) {
       loom_serve_http_stream_finish(consumer->stream);
@@ -403,8 +406,21 @@ static void loom_serve_text_http_end(void* self, bool complete,
     }
     consumer->stream = NULL;
   } else if (consumer->claim) {
-    loom_serve_http_claim_abort(consumer->claim);
+    loom_serve_http_claim_t* claim = consumer->claim;
     consumer->claim = NULL;
+    if (!complete && code != IREE_STATUS_OK && code != IREE_STATUS_CANCELLED &&
+        loom_serve_http_claim_is_open(claim)) {
+      loom_serve_text_http_reply_failure(
+          consumer->telemetry, claim, consumer->receipt,
+          code == IREE_STATUS_RESOURCE_EXHAUSTED ||
+                  code == IREE_STATUS_UNAVAILABLE
+              ? LOOM_SERVE_HTTP_STATUS_SERVICE_UNAVAILABLE
+              : LOOM_SERVE_HTTP_STATUS_INTERNAL_SERVER_ERROR,
+          iree_make_status(code, "the request ended before it completed"),
+          consumer->host_allocator);
+    } else {
+      loom_serve_http_claim_abort(claim);
+    }
   }
   loom_serve_text_http_release(consumer);
 }

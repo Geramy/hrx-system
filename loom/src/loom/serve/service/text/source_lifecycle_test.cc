@@ -178,6 +178,38 @@ TEST_F(FailedTextDiagnosticsTest, OutputFailureRetainsRequestDiagnostic) {
   ExpectFailedEnds(2, telemetry_diagnostic);
 }
 
+TEST_F(FailedTextDiagnosticsTest, ModelFailureAnswersAnUnstreamedRequest) {
+  ASSERT_NO_FATAL_FAILURE(Prepare(true));
+  std::string request = Request(Message("user", "ab"));
+  const std::string streamed =
+      "\"stream\":true,\"stream_options\":{\"include_usage\":true},";
+  request.replace(request.find(streamed), streamed.size(), "\"stream\":false,");
+  const int client = Send(request);
+  loom_serve_http_claim_t* connection = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(client, interface_, &connection));
+  size_t failures = 0;
+  auto* notification = loom_serve_http_server_notification(server_);
+  while (!Idle()) {
+    const auto ticket = iree_notification_prepare_wait(notification);
+    bool progress = false;
+    iree_status_t status = interface_.runtime.vtable->advance(
+        interface_.runtime.self, 0, &progress);
+    const bool failed = !iree_status_is_ok(status);
+    failures += failed;
+    iree_status_free(status);
+    if (Idle() || progress || failed) {
+      iree_notification_cancel_wait(notification);
+    } else {
+      iree_notification_commit_wait(notification, ticket, IREE_DURATION_ZERO,
+                                    IREE_TIME_INFINITE_FUTURE);
+    }
+  }
+  EXPECT_EQ(failures, 1u);
+  const std::string response = Read(client, true);
+  EXPECT_EQ(response.find("HTTP/1.1 500"), 0u) << response;
+  EXPECT_NE(response.find("INVALID_ARGUMENT"), std::string::npos) << response;
+}
+
 TEST_F(FailedTextDiagnosticsTest, ModelFailureReachesActiveQueuedAndControl) {
   ASSERT_NO_FATAL_FAILURE(Prepare(true));
   loom_serve_http_claim_t* connection = nullptr;
@@ -231,7 +263,9 @@ TEST_F(FailedTextDiagnosticsTest, ModelFailureReachesActiveQueuedAndControl) {
   EXPECT_EQ(interface_.telemetry.counters->failed, 3u);
   EXPECT_EQ(interface_.telemetry.counters->cancelled, 0u);
   EXPECT_EQ(Read(active, true).find("data: [DONE]"), std::string::npos);
-  EXPECT_TRUE(Read(queued, true).empty());
+  const std::string failure = Read(queued, true);
+  EXPECT_EQ(failure.find("HTTP/1.1 500"), 0u) << failure;
+  EXPECT_NE(failure.find("INVALID_ARGUMENT"), std::string::npos) << failure;
   EXPECT_TRUE(loom_serve_text_checkpoint_control_is_complete(control));
   loom_serve_text_service_free(service_, IREE_STATUS_OK);
   service_ = nullptr;
