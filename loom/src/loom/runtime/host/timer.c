@@ -47,16 +47,17 @@ static void loom_runtime_timer_deadline_completed(
   }
 }
 
-// A deadline submitted off the poll owner fails when the submission queue is
-// full. A standalone NOP never does, and its callback runs where submission can
-// first flush prepared work.
+// An io_uring deadline submitted off the poll owner can fail when the SQ is
+// full. A standalone NOP needs no SQE, and its callback runs where submission
+// can first flush prepared work.
 static void loom_runtime_timer_arm_received(
     void* user_data, iree_async_operation_t* operation, iree_status_t status,
     iree_async_completion_flags_t flags) {
   loom_runtime_timer_t* timer = user_data;
   iree_slim_mutex_lock(&timer->mutex);
   timer->events.pending &= ~TIMER_ARM;
-  const bool submit = iree_status_is_ok(status) && !timer->events.stop_requested;
+  const bool submit =
+      iree_status_is_ok(status) && !timer->events.stop_requested;
   iree_slim_mutex_unlock(&timer->mutex);
   if (submit) {
     status =
@@ -78,10 +79,9 @@ static void loom_runtime_timer_stop_received(
     iree_async_completion_flags_t flags) {
   loom_runtime_timer_t* timer = user_data;
   iree_slim_mutex_lock(&timer->mutex);
-  const bool cancel =
-      iree_status_is_ok(status) &&
-      iree_any_bit_set(timer->events.pending, TIMER_DEADLINE) &&
-      !iree_any_bit_set(timer->events.pending, TIMER_ARM);
+  const bool cancel = iree_status_is_ok(status) &&
+                      iree_any_bit_set(timer->events.pending, TIMER_DEADLINE) &&
+                      !iree_any_bit_set(timer->events.pending, TIMER_ARM);
   timer->events.status = iree_status_join(timer->events.status, status);
   if (cancel) {
     timer->events.pending |= TIMER_CANCEL;

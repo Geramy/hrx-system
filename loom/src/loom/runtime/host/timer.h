@@ -32,7 +32,7 @@ typedef struct loom_runtime_timer_t {
   bool stopping;
   // Callback publication consumed by serialized owner turns.
   struct {
-    // Intrusive timer, stop handoff and cancellation receipt ownership bits.
+    // Intrusive deadline, arm/stop handoffs, and cancel receipt ownership bits.
     uint32_t pending;
     // A callback outcome awaits consumption after operation retirement.
     bool ready;
