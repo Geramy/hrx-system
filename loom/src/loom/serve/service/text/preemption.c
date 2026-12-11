@@ -522,7 +522,7 @@ static iree_status_t loom_serve_text_preemption_make_resume_room(
       loom_serve_text_eviction_propose_oldest(&service->cache, NULL, &decision);
     }
     const bool resident =
-        loom_serve_text_model_pin_available(service->model);
+        loom_serve_text_admits_resident(service, NULL);
     if (decision.value &&
         loom_serve_text_model_spill_waits(
             service->model,

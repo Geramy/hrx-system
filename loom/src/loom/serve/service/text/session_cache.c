@@ -236,6 +236,18 @@ loom_serve_text_session_cache_entry_t* loom_serve_text_session_cache_insert(
   return entry;
 }
 
+iree_host_size_t loom_serve_text_session_cache_resident_count(
+    const loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry) {
+  iree_host_size_t count = 0;
+  for (iree_host_size_t i = 0; i < cache->entry_extent; ++i) {
+    const loom_serve_text_session_cache_entry_t* entry = &cache->entries[i];
+    count += entry != protected_entry && entry->endpoint.state &&
+             loom_serve_text_checkpoint_holds_recurrence(entry->endpoint.state);
+  }
+  return count;
+}
+
 loom_serve_text_session_cache_entry_t*
 loom_serve_text_session_cache_oldest_resident(
     loom_serve_text_session_cache_t* cache,

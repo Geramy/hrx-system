@@ -89,6 +89,11 @@ void loom_serve_text_session_cache_publish(
     loom_serve_text_session_cache_entry_t* entry,
     loom_serve_text_session_t* session);
 
+// Entries other than protected that hold a recurrent slot on the device.
+iree_host_size_t loom_serve_text_session_cache_resident_count(
+    const loom_serve_text_session_cache_t* cache,
+    const loom_serve_text_session_cache_entry_t* protected_entry);
+
 // The least recently active unborrowed published entry whose recurrent slot
 // can move to host memory while its pages stay, or NULL.
 loom_serve_text_session_cache_entry_t*

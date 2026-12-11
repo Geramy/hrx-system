@@ -91,6 +91,12 @@ void loom_serve_text_propose_suspend(
     const loom_serve_text_session_cache_entry_t* protected_entry,
     loom_serve_text_shard_decision_t* out);
 
+// Whether one more detached history, beside protected_entry, may hold a
+// recurrent slot.
+bool loom_serve_text_admits_resident(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry);
+
 // Applies a proposal off a ring: parks the histories it names or suspends the
 // recurrence it names. out_acted reports submitted work.
 iree_status_t loom_serve_text_park_proposed(

@@ -1332,7 +1332,7 @@ class RingedPairParkingTextServiceTest : public ParkingTextServiceTest {
     }
     for (const char* field :
          {"pool_resident", "pool_reserved", "session_cache_endpoints",
-          "prefix_cache_endpoints", "prefill_tokens"}) {
+          "prefix_cache_endpoints", "prefill_tokens", "checkpoint_host_bytes"}) {
       const std::string name = std::string(field) == "prefill_tokens"
                                    ? "loom_serve_model_observation_total"
                                    : "loom_serve_model_observation";

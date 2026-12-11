@@ -615,6 +615,25 @@ void loom_serve_text_propose_suspend(
   }
 }
 
+// Detached histories may use the resident slots no prefix or named checkpoint
+// is owed, never the free slots of the moment: prefixes are captured at epoch
+// boundaries each card of a ring reaches at its own time, so a slot a history
+// took first would fail a capture on one card and not on another.
+bool loom_serve_text_admits_resident(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_cache_entry_t* protected_entry) {
+  iree_host_size_t named = 0;
+  for (iree_host_size_t i = 0; i < service->checkpoints.capacity; ++i) {
+    named += service->checkpoints.entries[i].state != NULL;
+  }
+  const iree_host_size_t claimed = service->prefixes.capacity + named + 1;
+  const iree_host_size_t capacity =
+      loom_serve_text_model_resident_checkpoint_capacity(service->model);
+  return capacity > claimed &&
+         loom_serve_text_session_cache_resident_count(
+             &service->cache, protected_entry) < capacity - claimed;
+}
+
 // Moves the oldest detached recurrence to host memory, keeping its pages, so
 // one more history can hold a recurrent slot.
 static iree_status_t loom_serve_text_suspend_oldest(
@@ -666,7 +685,8 @@ static iree_status_t loom_serve_text_retain_idle_row(
   if (!row) {
     return iree_ok_status();
   }
-  if (!loom_serve_text_model_pin_available(service->model)) {
+  if (!loom_serve_text_admits_resident(service,
+                                       service->pending.prepared.cached)) {
     return loom_serve_text_suspend_oldest(
         service, service->pending.prepared.request,
         service->pending.prepared.cached, out_retained);
@@ -1174,7 +1194,8 @@ static iree_status_t loom_serve_text_retain_selected(
     }
   }
   if (service->eviction.capacity &&
-      !loom_serve_text_model_pin_available(service->model)) {
+      !loom_serve_text_admits_resident(service,
+                                       service->pending.prepared.cached)) {
     // One more detached history can hold its recurrent slot only once the
     // oldest one moves its own to host memory; their pages stay.
     bool acted = false;
