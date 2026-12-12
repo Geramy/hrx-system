@@ -284,6 +284,10 @@ static inline loom_metal_air_attribute_t loom_metal_air_attribute_string(
 
 // Default target triple accepted by macOS 26 (AIR 2.8).
 #define LOOM_METAL_AIR_TRIPLE_MACOS26 "air64_v28-apple-macosx26.0.0"
+// Target triples accepted by visionOS 26 and its simulator (AIR 2.8).
+#define LOOM_METAL_AIR_TRIPLE_VISIONOS26 "air64_v28-apple-xros26.0.0"
+#define LOOM_METAL_AIR_TRIPLE_VISIONOS26_SIMULATOR \
+  "air64_v28-apple-xros26.0.0-simulator"
 
 // Data layout string Apple's compiler writes for air64.
 #define LOOM_METAL_AIR_DATALAYOUT                                           \

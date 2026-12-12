@@ -84,6 +84,33 @@ TEST(MetallibTest, MatchesReferenceContainerByteForByte) {
   }
 }
 
+// Header bytes 5 (flags) and 11 (platform) as Apple's compiler writes them.
+TEST(MetallibTest, NamesThePlatform) {
+  static const uint8_t kModule[] = {0};
+  const iree_const_byte_span_t module =
+      iree_make_const_byte_span(kModule, sizeof(kModule));
+  const loom_metal_metallib_function_t function = {
+      IREE_SV("k"), LOOM_METAL_METALLIB_FUNCTION_TYPE_KERNEL, 0};
+  const struct {
+    loom_metal_metallib_platform_t platform;
+    uint8_t flags;
+    uint8_t platform_byte;
+  } kCases[] = {
+      {LOOM_METAL_METALLIB_PLATFORM_MACOS, 0x80, 0x81},
+      {LOOM_METAL_METALLIB_PLATFORM_VISIONOS, 0x00, 0x8b},
+      {LOOM_METAL_METALLIB_PLATFORM_VISIONOS_SIMULATOR, 0x00, 0x8c},
+  };
+  for (const auto& test_case : kCases) {
+    iree_byte_span_t contents = iree_make_byte_span(nullptr, 0);
+    IREE_ASSERT_OK(loom_metal_metallib_build(
+        loom_metal_metallib_versions_os26(test_case.platform), &module, 1,
+        &function, 1, iree_allocator_system(), &contents));
+    EXPECT_EQ(contents.data[5], test_case.flags);
+    EXPECT_EQ(contents.data[11], test_case.platform_byte);
+    iree_allocator_free(iree_allocator_system(), contents.data);
+  }
+}
+
 TEST(MetallibTest, RejectsOutOfRangeModuleIndex) {
   static const uint8_t kModule[] = {0};
   const iree_const_byte_span_t module =

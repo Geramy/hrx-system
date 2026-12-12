@@ -33,8 +33,19 @@ typedef enum loom_metal_metallib_function_type_e {
   LOOM_METAL_METALLIB_FUNCTION_TYPE_KERNEL = 2,
 } loom_metal_metallib_function_type_t;
 
-// Version stamps written into the container and each function entry.
+// Operating system a library is built for. The target triple of the modules
+// must name the same one: the visionOS simulator creates no pipeline otherwise.
+typedef enum loom_metal_metallib_platform_e {
+  LOOM_METAL_METALLIB_PLATFORM_MACOS = 1,
+  LOOM_METAL_METALLIB_PLATFORM_VISIONOS = 11,
+  LOOM_METAL_METALLIB_PLATFORM_VISIONOS_SIMULATOR = 12,
+} loom_metal_metallib_platform_t;
+
+// Platform and version stamps written into the container and each function
+// entry.
 typedef struct loom_metal_metallib_versions_t {
+  // Platform of the deployment operating system.
+  loom_metal_metallib_platform_t platform;
   // Container format version.
   uint16_t file_major;
   uint16_t file_minor;
@@ -55,6 +66,7 @@ typedef struct loom_metal_metallib_versions_t {
 static inline loom_metal_metallib_versions_t
 loom_metal_metallib_versions_macos26(void) {
   return (loom_metal_metallib_versions_t){
+      .platform = LOOM_METAL_METALLIB_PLATFORM_MACOS,
       .file_major = 1,
       .file_minor = 2,
       .file_bugfix = 9,
@@ -66,6 +78,16 @@ loom_metal_metallib_versions_macos26(void) {
       .language_major = 4,
       .language_minor = 0,
   };
+}
+
+// The macOS 26 versions on |platform|. The 26 releases of macOS and visionOS
+// share the container, AIR and Metal versions.
+static inline loom_metal_metallib_versions_t loom_metal_metallib_versions_os26(
+    loom_metal_metallib_platform_t platform) {
+  loom_metal_metallib_versions_t versions =
+      loom_metal_metallib_versions_macos26();
+  versions.platform = platform;
+  return versions;
 }
 
 // One entry point stored in the library.

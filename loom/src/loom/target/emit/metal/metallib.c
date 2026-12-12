@@ -26,7 +26,6 @@
 // Empty per-function metadata list: u32 size (8) followed by ENDT.
 #define LOOM_METAL_METALLIB_EMPTY_METADATA_SIZE 8u
 // Header word flags.
-#define LOOM_METAL_METALLIB_PLATFORM_MACOS 1u
 #define LOOM_METAL_METALLIB_FILE_FLAG_MACOS 0x8000u
 #define LOOM_METAL_METALLIB_PLATFORM_FLAG_64BIT 0x80u
 #define LOOM_METAL_METALLIB_FILE_TYPE_EXECUTABLE 0u
@@ -168,15 +167,18 @@ iree_status_t loom_metal_metallib_build(
 
   // Header.
   loom_metal_metallib_put_bytes(&cursor, LOOM_METAL_METALLIB_MAGIC, 4);
-  loom_metal_metallib_put_u16(
-      &cursor, (uint16_t)(LOOM_METAL_METALLIB_FILE_FLAG_MACOS |
-                          versions.file_major));
+  const uint16_t file_flags =
+      versions.platform == LOOM_METAL_METALLIB_PLATFORM_MACOS
+          ? LOOM_METAL_METALLIB_FILE_FLAG_MACOS
+          : 0;
+  loom_metal_metallib_put_u16(&cursor,
+                              (uint16_t)(file_flags | versions.file_major));
   loom_metal_metallib_put_u16(&cursor, versions.file_minor);
   loom_metal_metallib_put_u16(&cursor, versions.file_bugfix);
   loom_metal_metallib_put_u8(&cursor, LOOM_METAL_METALLIB_FILE_TYPE_EXECUTABLE);
-  loom_metal_metallib_put_u8(&cursor,
-                             LOOM_METAL_METALLIB_PLATFORM_FLAG_64BIT |
-                                 LOOM_METAL_METALLIB_PLATFORM_MACOS);
+  loom_metal_metallib_put_u8(
+      &cursor,
+      (uint8_t)(LOOM_METAL_METALLIB_PLATFORM_FLAG_64BIT | versions.platform));
   loom_metal_metallib_put_u16(&cursor, versions.os_major);
   loom_metal_metallib_put_u8(&cursor, versions.os_minor);
   loom_metal_metallib_put_u8(&cursor, versions.os_update);

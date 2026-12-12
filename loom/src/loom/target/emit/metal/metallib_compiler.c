@@ -236,9 +236,10 @@ static iree_status_t loom_metal_metallib_emit_kernels(
 // metallib container.
 static iree_status_t loom_metal_metallib_build_executable(
     const loom_target_emit_request_t* request,
+    loom_metal_metallib_platform_t platform,
     const loom_metal_air_module_t* air_module,
-    const loom_metal_metallib_program_t* program,
-    iree_string_view_t metadata, iree_byte_sequence_t** out_contents) {
+    const loom_metal_metallib_program_t* program, iree_string_view_t metadata,
+    iree_byte_sequence_t** out_contents) {
   *out_contents = NULL;
   iree_byte_span_t air_file = iree_byte_span_empty();
   IREE_RETURN_IF_ERROR(loom_metal_air_module_serialize(
@@ -263,7 +264,7 @@ static iree_status_t loom_metal_metallib_build_executable(
         iree_make_const_byte_span(air_file.data, air_file.data_length),
     };
     status = loom_metal_metallib_build(
-        loom_metal_metallib_versions_macos26(), modules, 1, functions,
+        loom_metal_metallib_versions_os26(platform), modules, 1, functions,
         program->kernel_count, request->allocator, &library);
   }
   iree_allocator_free(request->allocator, air_file.data);
@@ -366,15 +367,17 @@ static iree_status_t loom_metal_metallib_attach_artifact_metadata(
   return status;
 }
 
-static iree_status_t loom_metal_metallib_emit(
-    const loom_target_emit_request_t* request, bool* out_emitted,
-    loom_target_emit_artifact_t* out_artifact) {
+static iree_status_t loom_metal_metallib_emit_for_platform(
+    const loom_target_emit_request_t* request,
+    loom_metal_metallib_platform_t platform, const char* triple,
+    bool* out_emitted, loom_target_emit_artifact_t* out_artifact) {
   *out_emitted = false;
   *out_artifact = (loom_target_emit_artifact_t){0};
 
   loom_metal_air_module_t air_module;
   loom_metal_air_module_initialize(request->scratch_arena->block_pool,
                                    &air_module);
+  air_module.triple = iree_make_cstring_view(triple);
   iree_string_builder_t metadata;
   iree_string_builder_initialize(request->allocator, &metadata);
   loom_metal_metallib_program_t program = {0};
@@ -391,8 +394,8 @@ static iree_status_t loom_metal_metallib_emit(
   loom_target_emit_artifact_t artifact = {0};
   if (iree_status_is_ok(status) && accepted) {
     status = loom_metal_metallib_build_executable(
-        request, &air_module, &program, iree_string_builder_view(&metadata),
-        &artifact.contents);
+        request, platform, &air_module, &program,
+        iree_string_builder_view(&metadata), &artifact.contents);
   }
   if (iree_status_is_ok(status) && accepted) {
     artifact.target_artifact_format = LOOM_TARGET_ARTIFACT_FORMAT_METALLIB;
@@ -410,6 +413,30 @@ static iree_status_t loom_metal_metallib_emit(
   return status;
 }
 
+static iree_status_t loom_metal_metallib_emit(
+    const loom_target_emit_request_t* request, bool* out_emitted,
+    loom_target_emit_artifact_t* out_artifact) {
+  return loom_metal_metallib_emit_for_platform(
+      request, LOOM_METAL_METALLIB_PLATFORM_MACOS,
+      LOOM_METAL_AIR_TRIPLE_MACOS26, out_emitted, out_artifact);
+}
+
+static iree_status_t loom_metal_metallib_emit_visionos(
+    const loom_target_emit_request_t* request, bool* out_emitted,
+    loom_target_emit_artifact_t* out_artifact) {
+  return loom_metal_metallib_emit_for_platform(
+      request, LOOM_METAL_METALLIB_PLATFORM_VISIONOS,
+      LOOM_METAL_AIR_TRIPLE_VISIONOS26, out_emitted, out_artifact);
+}
+
+static iree_status_t loom_metal_metallib_emit_visionos_simulator(
+    const loom_target_emit_request_t* request, bool* out_emitted,
+    loom_target_emit_artifact_t* out_artifact) {
+  return loom_metal_metallib_emit_for_platform(
+      request, LOOM_METAL_METALLIB_PLATFORM_VISIONOS_SIMULATOR,
+      LOOM_METAL_AIR_TRIPLE_VISIONOS26_SIMULATOR, out_emitted, out_artifact);
+}
+
 const loom_target_emitter_t loom_metal_metallib_emitter = {
     .name = IREE_SVL("metallib"),
     .public_artifact_format = IREE_SVL("metallib"),
@@ -422,13 +449,40 @@ const loom_target_emitter_t loom_metal_metallib_emitter = {
     .emit = loom_metal_metallib_emit,
 };
 
+static const loom_target_emitter_t loom_metal_metallib_visionos_emitter = {
+    .name = IREE_SVL("metallib-visionos"),
+    .public_artifact_format = IREE_SVL("metallib-visionos"),
+    .default_identifier = IREE_SVL("module.metallib"),
+    .target_artifact_format = LOOM_TARGET_ARTIFACT_FORMAT_METALLIB,
+    .default_pipeline_options =
+        {
+            .control_flow_lowering = LOOM_TARGET_CONTROL_FLOW_LOWERING_CFG,
+        },
+    .emit = loom_metal_metallib_emit_visionos,
+};
+
+static const loom_target_emitter_t
+    loom_metal_metallib_visionos_simulator_emitter = {
+        .name = IREE_SVL("metallib-visionos-simulator"),
+        .public_artifact_format = IREE_SVL("metallib-visionos-simulator"),
+        .default_identifier = IREE_SVL("module.metallib"),
+        .target_artifact_format = LOOM_TARGET_ARTIFACT_FORMAT_METALLIB,
+        .default_pipeline_options =
+            {
+                .control_flow_lowering = LOOM_TARGET_CONTROL_FLOW_LOWERING_CFG,
+            },
+        .emit = loom_metal_metallib_emit_visionos_simulator,
+};
+
 const loom_target_provider_t loom_metal_metallib_provider = {
     .emitter_list =
         {
             .values =
                 (const loom_target_emitter_t* const[]){
-                    &loom_metal_metallib_emitter},
-            .count = 1,
+                    &loom_metal_metallib_emitter,
+                    &loom_metal_metallib_visionos_emitter,
+                    &loom_metal_metallib_visionos_simulator_emitter},
+            .count = 3,
         },
     .canonical_kernel_emitter = &loom_metal_metallib_emitter,
     .canonical_kernel_fact_type = &loom_metal_target_fact_type,

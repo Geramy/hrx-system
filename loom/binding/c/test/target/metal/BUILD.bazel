@@ -40,3 +40,19 @@ loom_cc_test(
         "//runtime/src/iree/testing:gtest_main",
     ],
 )
+
+# Platform and triple of each metallib format, through the public API.
+loom_cc_test(
+    name = "metallib_test",
+    srcs = ["metallib_test.cc"],
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/emit:metal_metallib",
+    ]),
+    deps = [
+        "//loom/binding/c:loomc",
+        "//loom/binding/c/target/configured",
+        "//loom/binding/c/test:test_util",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)

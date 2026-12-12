@@ -43,6 +43,29 @@ drivers: a Loom build with SPIR-V targeting and emission can produce SPIR-V
 artifacts without the Vulkan HAL, while creating a device and executing those
 artifacts still requires the Vulkan driver.
 
+### Compile a Metal library for visionOS
+
+The canonical format of a Metal target is `metallib`, a library for macOS. The
+visionOS simulator creates pipelines only from libraries built for it, and the
+device has a platform of its own as well, so each has its own format:
+
+| Format | Platform |
+|---|---|
+| `metallib` | macOS 26 |
+| `metallib-visionos` | visionOS 26 |
+| `metallib-visionos-simulator` | visionOS 26 simulator |
+
+```shell
+loom-compile kernel.loom \
+  --target=metal:apple10 \
+  --format=metallib-visionos \
+  --output=kernel.metallib
+```
+
+The instructions are the same for all three. Text records for the Metal HAL
+precede the library in the output. A host that calls Metal directly passes it
+the bytes that start at `MTLB`.
+
 ## Choose generic or exact specialization
 
 A generic profile retains portability within one target family:
