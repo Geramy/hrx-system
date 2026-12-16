@@ -1,8 +1,21 @@
 // RUN: emit metallib
 
-// Hardware raytracing kernels emit through the standard Metal BDA push-block
-// contract, with the acceleration structure passed as a 64-bit binding handle.
+// Hardware raytracing intrinsics invoked via low.func.def + low.invoke emit
+// through the standard Metal BDA push-block contract, with the acceleration
+// structure passed as a 64-bit binding handle.
 metal.target<apple10> @target
+
+low.func.def target<metal.air.core>(@target) @tlas_closest(
+    %accel: reg<metal.ptr.device>,
+    %orig: reg<metal.value : vector<3xf32>>,
+    %dir: reg<metal.value : vector<3xf32>>,
+    %tmin: reg<metal.value : f32>,
+    %tmax: reg<metal.value : f32>,
+    %mask: reg<metal.value : i32>)
+    -> (reg<metal.value : i32>, reg<metal.value : f32>, reg<metal.value : i32>, reg<metal.value : i32>, reg<metal.value : vector<2xf32>>) asm {
+  %hit, %dist, %inst, %prim, %bary = rt_intersect_ray %accel, %orig, %dir, %tmin, %tmax, %mask, 0, 0 : reg<metal.value : i32>, reg<metal.value : f32>, reg<metal.value : i32>, reg<metal.value : i32>, reg<metal.value : vector<2xf32>>
+  return %hit, %dist, %inst, %prim, %bary
+}
 
 kernel.def target(@target) export("rt_trace") @rt_trace() {
   %unit = index.constant 1 : index
@@ -21,7 +34,7 @@ kernel.def target(@target) export("rt_trace") @rt_trace() {
   %tmin = scalar.constant 0.001 : f32
   %tmax = scalar.constant 100.0 : f32
   %mask = scalar.constant 255 : i32
-  %hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %hit, %dist, %inst, %prim, %bary = low.invoke @tlas_closest(%accel, %orig, %dir, %tmin, %tmax, %mask) : (buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32) -> (i32, f32, i32, i32, vector<2xf32>)
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index

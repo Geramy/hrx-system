@@ -592,20 +592,3 @@ class KernelBuilder(DialectBuilder):
         phase: ValueRef,
         location_id: int | None = ...,
     ) -> None: ...
-    def ray(
-        self,
-        *,
-        accel: ValueRef,
-        ray_origin: ValueRef,
-        ray_dir: ValueRef,
-        ray_tmin: ValueRef,
-        ray_tmax: ValueRef,
-        instance_mask: ValueRef,
-        accel_kind: str | None = ...,
-        any_hit: bool | None = ...,
-        results: list[Type | TiedResultSpec],
-        name: str | None = ...,
-        names: Sequence[str] | None = ...,
-        result_names: Sequence[str] | None = ...,
-        location_id: int | None = ...,
-    ) -> list[ValueRef]: ...
