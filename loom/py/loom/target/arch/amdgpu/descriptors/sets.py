@@ -33,6 +33,7 @@ from loom.target.arch.amdgpu.isa_xml import (
 from .alu import *
 from .atomic import *
 from .bitwise import *
+from .bvh import *
 from .cdna import *
 from .common import *
 from .control import *
@@ -1649,6 +1650,7 @@ def _gfx11_core_overlays() -> tuple[AmdgpuDescriptorOverlay, ...]:
         _s_waitcnt_vscnt_overlay(),
         _s_waitcnt_depctr_overlay(),
         _s_wait_idle_overlay(),
+        *_gfx11_bvh_overlays(),
     )
     return _with_rdna_wave64_source_lifetimes(overlays)
 
@@ -2412,7 +2414,10 @@ def _rdna4_core_overlays(
 
 @cache
 def _gfx12_core_overlays() -> tuple[AmdgpuDescriptorOverlay, ...]:
-    return _rdna4_core_overlays()
+    return (
+        *_rdna4_core_overlays(),
+        *_gfx12_bvh_overlays(),
+    )
 
 
 def _gfx12_core_overlay_descriptors(

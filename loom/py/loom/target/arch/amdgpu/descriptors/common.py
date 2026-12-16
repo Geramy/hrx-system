@@ -215,6 +215,7 @@ _SCHEDULE_WMMA = "amdgpu.wmma"
 _SCHEDULE_WMMA_SCALE = "amdgpu.wmma.scale"
 _SCHEDULE_SWMMAC = "amdgpu.swmmac"
 _SCHEDULE_TENSOR_LOAD_LDS = "amdgpu.tensor.load.lds"
+_SCHEDULE_BVH_INTERSECT = "amdgpu.bvh.intersect"
 _SCHEDULE_CLUSTER_LOAD_LDS = "amdgpu.cluster.load.lds"
 _SCHEDULE_CACHE_CONTROL = "amdgpu.cache.control"
 _SCHEDULE_SMEM_CACHE_CONTROL = "amdgpu.smem.cache.control"
@@ -233,6 +234,7 @@ _SCHEDULE_WAIT_IDLE = "amdgpu.wait.idle"
 _SCHEDULE_WAIT_TENSOR = "amdgpu.wait.tensor"
 _SCHEDULE_WAIT_ASYNC = "amdgpu.wait.async"
 _SCHEDULE_WAIT_X = "amdgpu.wait.x"
+_SCHEDULE_WAIT_BVH = "amdgpu.wait.bvh"
 
 
 def _amdgpu_mfma_schedule_class_name(descriptor_key: str) -> str:
@@ -589,6 +591,7 @@ _COUNTER_ALU = 5
 _COUNTER_TENSOR = 6
 _COUNTER_ASYNC = 7
 _COUNTER_X = 8
+_COUNTER_BVH = 9
 
 
 def _predefined(
@@ -662,6 +665,11 @@ _X_COUNTER_HAZARD = Hazard(
     counter_id=_COUNTER_X,
     distance=_WAIT_COUNTER_RESOLUTION_CYCLES,
 )
+_BVH_COUNTER_HAZARD = Hazard(
+    HazardKind.WAIT_COUNTER,
+    counter_id=_COUNTER_BVH,
+    distance=_WAIT_COUNTER_RESOLUTION_CYCLES,
+)
 _GFX950_MEMORY_WAIT_HAZARDS = (
     _VMEM_LOAD_COUNTER_HAZARD,
     _VMEM_STORE_COUNTER_HAZARD,
@@ -681,6 +689,7 @@ _ALU_WAIT_HAZARDS = (_ALU_COUNTER_HAZARD,)
 _TENSOR_WAIT_HAZARDS = (_TENSOR_COUNTER_HAZARD,)
 _ASYNC_WAIT_HAZARDS = (_ASYNC_COUNTER_HAZARD,)
 _X_WAIT_HAZARDS = (_X_COUNTER_HAZARD,)
+_BVH_WAIT_HAZARDS = (_BVH_COUNTER_HAZARD,)
 _IDLE_WAIT_HAZARDS = (
     _VMEM_LOAD_COUNTER_HAZARD,
     _VMEM_STORE_COUNTER_HAZARD,
@@ -716,6 +725,7 @@ _WAIT_COUNTER_ALU_ENCODING_ID = 22
 _WAIT_COUNTER_TENSOR_ENCODING_ID = 23
 _WAIT_COUNTER_ASYNC_ENCODING_ID = 24
 _WAIT_COUNTER_X_ENCODING_ID = 25
+_WAIT_COUNTER_BVH_ENCODING_ID = 26
 _GFX9_11_VECTOR_CACHE_FIELDS = (("GLC", 1), ("SLC", 1), ("DLC", 1))
 _GFX950_VECTOR_CACHE_FIELDS = (("NT", 1), ("SC0", 1), ("SC1", 1))
 _GFX12_VECTOR_CACHE_FIELDS = (("NV", 1), ("SCOPE", 2), ("TH", 3))
@@ -2328,6 +2338,14 @@ _LOADCNT_IMMEDIATE = Immediate(
     unsigned_max=(2**6) - 1,
 )
 
+_BVHCNT_IMMEDIATE = Immediate(
+    "bvhcnt",
+    ImmediateKind.UNSIGNED,
+    bit_width=3,
+    encoding_id=_WAIT_COUNTER_BVH_ENCODING_ID,
+    unsigned_max=(2**3) - 1,
+)
+
 _STORECNT_IMMEDIATE = Immediate(
     "storecnt",
     ImmediateKind.UNSIGNED,
@@ -2704,6 +2722,12 @@ _X_WAIT_EFFECT = Effect(
     EffectKind.COUNTER,
     flags=(EffectFlag.ORDERED, EffectFlag.DEPENDENCY),
     counter_id=_COUNTER_X,
+)
+
+_BVH_WAIT_EFFECT = Effect(
+    EffectKind.COUNTER,
+    flags=(EffectFlag.ORDERED, EffectFlag.DEPENDENCY),
+    counter_id=_COUNTER_BVH,
 )
 
 
@@ -3530,6 +3554,7 @@ __all__ = (
     "_CONVERGENT_EFFECT",
     "_COUNTER_ALU",
     "_COUNTER_ASYNC",
+    "_COUNTER_BVH",
     "_COUNTER_LDS",
     "_COUNTER_SMEM",
     "_COUNTER_TENSOR",
@@ -3607,6 +3632,10 @@ __all__ = (
     "_LGKMCNT_4BIT_IMMEDIATE",
     "_LGKMCNT_6BIT_IMMEDIATE",
     "_LITERAL_U32_IMMEDIATE",
+    "_BVHCNT_IMMEDIATE",
+    "_BVH_COUNTER_HAZARD",
+    "_BVH_WAIT_EFFECT",
+    "_BVH_WAIT_HAZARDS",
     "_LOADCNT_IMMEDIATE",
     "_M0_ALT",
     "_MODE_ALT",
@@ -3685,6 +3714,7 @@ __all__ = (
     "_SCHEDULE_TRANS",
     "_SCHEDULE_VALU",
     "_SCHEDULE_FLAT_LOAD",
+    "_SCHEDULE_BVH_INTERSECT",
     "_SCHEDULE_FLAT_STORE",
     "_SCHEDULE_FLAT_ATOMIC_RETURN",
     "_SCHEDULE_FLAT_ATOMIC_NO_RETURN",
@@ -3697,6 +3727,7 @@ __all__ = (
     "_SCHEDULE_VMEM_STORE",
     "_SCHEDULE_WAIT_ALU",
     "_SCHEDULE_WAIT_ASYNC",
+    "_SCHEDULE_WAIT_BVH",
     "_SCHEDULE_WAIT_IDLE",
     "_SCHEDULE_WAIT_LDS",
     "_SCHEDULE_WAIT_LOAD",
@@ -3741,6 +3772,7 @@ __all__ = (
     "_VSCNT_IMMEDIATE",
     "_WAIT_COUNTER_ALU_ENCODING_ID",
     "_WAIT_COUNTER_ASYNC_ENCODING_ID",
+    "_WAIT_COUNTER_BVH_ENCODING_ID",
     "_WAIT_COUNTER_LDS_ENCODING_ID",
     "_WAIT_COUNTER_LGKM_ENCODING_ID",
     "_WAIT_COUNTER_SMEM_ENCODING_ID",
