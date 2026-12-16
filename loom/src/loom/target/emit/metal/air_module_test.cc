@@ -572,6 +572,28 @@ TEST_F(AirModuleTest, SerializationIsWrappedPaddedAndRepeatable) {
             first.end());
 }
 
+TEST_F(AirModuleTest, OpaqueStructTypesAreInternedAndSerialized) {
+  loom_metal_air_type_t inst_a = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t inst_b = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t prim = LOOM_METAL_AIR_NONE;
+  IREE_ASSERT_OK(loom_metal_air_type_opaque_struct(
+      &module_, IREE_SV("struct._instance_acceleration_structure_t"), &inst_a));
+  IREE_ASSERT_OK(loom_metal_air_type_opaque_struct(
+      &module_, IREE_SV("struct._instance_acceleration_structure_t"), &inst_b));
+  IREE_ASSERT_OK(loom_metal_air_type_opaque_struct(
+      &module_, IREE_SV("struct._primitive_acceleration_structure_t"), &prim));
+  EXPECT_EQ(inst_a, inst_b);
+  EXPECT_NE(inst_a, prim);
+  EXPECT_EQ(loom_metal_air_type_kind(&module_, inst_a),
+            LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT);
+  loom_metal_air_type_t ptr_a = Pointer(inst_a, 1);
+  EXPECT_EQ(ptr_a, Pointer(inst_b, 1));
+  EXPECT_NE(ptr_a, Pointer(prim, 1));
+  std::vector<uint8_t> bytes = Serialize();
+  EXPECT_FALSE(bytes.empty());
+  EXPECT_EQ(bytes.size() % 16, 0u);
+}
+
 TEST_F(AirModuleTest, EmptyModuleSerializes) {
   std::vector<uint8_t> bytes = Serialize();
   EXPECT_EQ(bytes.size() % 16, 0u);

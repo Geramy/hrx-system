@@ -105,6 +105,9 @@ typedef enum loom_metal_air_type_kind_e {
   LOOM_METAL_AIR_TYPE_FUNCTION,
   // Literal (unnamed, unpacked) structure.
   LOOM_METAL_AIR_TYPE_STRUCT,
+  // Named opaque structure (`%name = type opaque`), used for Metal handles
+  // such as acceleration structures and intersection function tables.
+  LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT,
 } loom_metal_air_type_kind_t;
 
 // Metal address spaces as AIR numbers them.
@@ -425,6 +428,11 @@ iree_status_t loom_metal_air_type_struct(loom_metal_air_module_t* module,
                                          const loom_metal_air_type_t* members,
                                          iree_host_size_t member_count,
                                          loom_metal_air_type_t* out_type);
+
+// Returns the named opaque structure type %|name| = type opaque.
+iree_status_t loom_metal_air_type_opaque_struct(
+    loom_metal_air_module_t* module, iree_string_view_t name,
+    loom_metal_air_type_t* out_type);
 
 // Returns member |index| of structure type |type|.
 loom_metal_air_type_t loom_metal_air_type_struct_member(
