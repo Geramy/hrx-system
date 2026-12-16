@@ -46,12 +46,15 @@ from loom.dialect.symbol import Linkage, Retain
 from loom.dialect.target.defs import ExportLinkage
 from loom.dsl import (
     ANY,
+    ATTR_TYPE_BOOL,
     ATTR_TYPE_ENUM,
     ATTR_TYPE_FLAGS,
     ATTR_TYPE_I64,
     ATTR_TYPE_STRING,
+    BUFFER,
     COMMAND_EFFECT,
     CONVERGENT,
+    FLOAT,
     I1,
     INDEX,
     INTEGER,
@@ -2307,6 +2310,112 @@ kernel_launch_concurrent = _launch_schedule(
 )
 
 # ============================================================================
+# Hardware ray-tracing acceleration-structure traversal
+# ============================================================================
+
+KernelRtAccelKind = EnumDef(
+    "KernelRtAccelKind",
+    [
+        EnumCase(
+            "instance",
+            1,
+            doc="Two-level instance acceleration structure (TLAS).",
+        ),
+        EnumCase(
+            "primitive",
+            2,
+            doc="Single-level primitive acceleration structure (BLAS).",
+        ),
+    ],
+    doc="Acceleration-structure hierarchy kind for kernel.rt.intersect.ray.",
+)
+
+kernel_rt_intersect_ray = Op(
+    name="kernel.rt.intersect.ray",
+    group=kernel_ops,
+    phase=OpPhase.EXECUTABLE,
+    doc=(
+        "Trace a ray against a hardware acceleration structure (TLAS or BLAS) "
+        "and return (hit, distance, instance_id, primitive_id, bary). "
+        "When any_hit is true, traversal terminates on the first opaque "
+        "triangle hit (suitable for shadow / visibility rays)."
+    ),
+    operands=[
+        Operand("accel", BUFFER, doc="Acceleration-structure resource handle."),
+        Operand("ray_origin", VECTOR, doc="Ray origin as vector<3xf32>."),
+        Operand("ray_dir", VECTOR, doc="Ray direction as vector<3xf32>."),
+        Operand("ray_tmin", FLOAT, doc="Minimum ray distance (f32 tmin)."),
+        Operand("ray_tmax", FLOAT, doc="Maximum ray distance (f32 tmax)."),
+        Operand("instance_mask", INTEGER, doc="8-bit instance cull mask (i32)."),
+    ],
+    results=[
+        Result("hit", INTEGER, doc="Hit status (i32: 0 = miss, 1 = triangle hit)."),
+        Result("distance", FLOAT, doc="Hit distance (f32), or ray_tmax on miss."),
+        Result("instance_id", INTEGER, doc="Hit instance index (i32), or 0."),
+        Result("primitive_id", INTEGER, doc="Hit primitive index (i32), or 0."),
+        Result("bary", VECTOR, doc="Hit triangle barycentric coordinates as vector<2xf32>."),
+    ],
+    attrs=[
+        AttrDef(
+            "accel_kind",
+            ATTR_TYPE_ENUM,
+            enum_def=KernelRtAccelKind,
+            optional=True,
+            doc="Acceleration-structure hierarchy kind (defaults to instance).",
+        ),
+        AttrDef(
+            "any_hit",
+            ATTR_TYPE_BOOL,
+            optional=True,
+            doc="Accept the first opaque triangle hit and terminate (defaults to false).",
+        ),
+    ],
+    traits=[_KERNEL_EXECUTION_CONTEXT],
+    effects=[Reads("accel")],
+    verify="loom_kernel_rt_intersect_ray_verify",
+    format=[
+        Ref("accel"),
+        COMMA,
+        Ref("ray_origin"),
+        COMMA,
+        Ref("ray_dir"),
+        COMMA,
+        Ref("ray_tmin"),
+        COMMA,
+        Ref("ray_tmax"),
+        COMMA,
+        Ref("instance_mask"),
+        AttrDict(),
+        COLON,
+        TypeOf("accel"),
+        COMMA,
+        TypeOf("ray_origin"),
+        COMMA,
+        TypeOf("ray_dir"),
+        COMMA,
+        TypeOf("ray_tmin"),
+        COMMA,
+        TypeOf("ray_tmax"),
+        COMMA,
+        TypeOf("instance_mask"),
+        ARROW,
+        ResultType("hit"),
+        COMMA,
+        ResultType("distance"),
+        COMMA,
+        ResultType("instance_id"),
+        COMMA,
+        ResultType("primitive_id"),
+        COMMA,
+        ResultType("bary"),
+    ],
+    examples=[
+        "%hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %tlas, %orig, %dir, %tmin, %tmax, %mask : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>",
+        "%hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %tlas, %orig, %dir, %tmin, %tmax, %mask {any_hit = true} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>",
+    ],
+)
+
+# ============================================================================
 # Registry
 # ============================================================================
 
@@ -2374,4 +2483,5 @@ ALL_KERNEL_OPS: tuple[Op, ...] = (
     kernel_launch_concurrent,
     kernel_barrier_arrive,
     kernel_barrier_wait,
+    kernel_rt_intersect_ray,
 )

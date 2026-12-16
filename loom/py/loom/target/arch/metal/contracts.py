@@ -2875,6 +2875,8 @@ METAL_AIR_CORE_CONTRACT_FRAGMENT = ContractFragment(
         *_simdgroup_matrix_rules(),
         # Read-only data symbols lower in lower/global.c to metal.global_address.
         RecipeRule(source_op=globals_defs.global_load),
+        # Hardware ray-tracing queries lower in lower/global.c to metal.rt.intersect_ray.
+        RecipeRule(source_op=kernel.kernel_rt_intersect_ray),
         DescriptorMatrixRule(source_op=vector.vector_mma, source="vector_mma"),
         *_reference_fallback_rules(),
     ),

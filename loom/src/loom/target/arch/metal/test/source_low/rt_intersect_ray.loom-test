@@ -1,0 +1,65 @@
+// RUN: emit source-low output=low
+
+// kernel.rt.intersect.ray lowers to metal.air.core's rt_intersect_ray
+// descriptor on Apple GPU family 9 and 10, preserving accel_kind and any_hit.
+metal.target<apple9> @target
+
+kernel.def target(@target) @tlas_and_blas() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%accel: buffer, %origins: buffer, %dirs: buffer, %out_i32: buffer, %out_f32: buffer) {
+  %zero = index.constant 0 : offset
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %orig_v = buffer.view %origins[%zero] : buffer -> view<32x3xf32>
+  %dir_v = buffer.view %dirs[%zero] : buffer -> view<32x3xf32>
+  %oi = buffer.view %out_i32[%zero] : buffer -> view<32x4xi32>
+  %of = buffer.view %out_f32[%zero] : buffer -> view<32x4xf32>
+  %orig = vector.load %orig_v[%lane, 0] : view<32x3xf32> -> vector<3xf32>
+  %dir = vector.load %dir_v[%lane, 0] : view<32x3xf32> -> vector<3xf32>
+  %tmin = scalar.constant 0.001 : f32
+  %tmax = scalar.constant 100.0 : f32
+  %mask = scalar.constant 255 : i32
+  %hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %shadow, %sdist, %sinst, %sprim, %sbary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = true} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %bhit, %bdist, %binst, %bprim, %bbary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = primitive, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %c0 = index.constant 0 : index
+  %sum = scalar.addi %hit, %shadow : i32
+  %sum2 = scalar.addi %sum, %bhit : i32
+  view.store %sum2, %oi[%lane, %c0] : i32, view<32x4xi32>
+  view.store %dist, %of[%lane, %c0] : f32, view<32x4xf32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<metal.air.core>(@target) abi_layout({signature = (buffer, buffer, buffer, buffer, buffer) -> ()}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @tlas_and_blas() asm {
+  %accel = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<metal.ptr.device>
+  %origins = resource<hal_binding> {index = 1, source_type = hal.buffer} : reg<metal.ptr.device>
+  %dirs = resource<hal_binding> {index = 2, source_type = hal.buffer} : reg<metal.ptr.device>
+  %out_i32 = resource<hal_binding> {index = 3, source_type = hal.buffer} : reg<metal.ptr.device>
+  %out_f32 = resource<hal_binding> {index = 4, source_type = hal.buffer} : reg<metal.ptr.device>
+  %lane = thread_position_in_threadgroup.x : reg<metal.value : index>
+  %53 = sext %lane
+  %54 = const 12 : reg<metal.value : offset>
+  %55 = mul %53, %54
+  %56 = ptr.offset.device %origins, %55
+  %orig = load.device %56 {alignment = 4} : reg<metal.value : vector<3xf32>>
+  %61 = ptr.offset.device %dirs, %55
+  %dir = load.device %61 {alignment = 4} : reg<metal.value : vector<3xf32>>
+  %tmin = const 981668463 : reg<metal.value : f32>
+  %tmax = const 1120403456 : reg<metal.value : f32>
+  %mask = const 255 : reg<metal.value : i32>
+  %hit, %dist, %inst, %prim, %bary = rt_intersect_ray %accel, %orig, %dir, %tmin, %tmax, %mask, 0, 0 : reg<metal.value : i32>, reg<metal.value : f32>, reg<metal.value : i32>, reg<metal.value : i32>, reg<metal.value : vector<2xf32>>
+  %shadow, %sdist, %sinst, %sprim, %sbary = rt_intersect_ray %accel, %orig, %dir, %tmin, %tmax, %mask, 0, 1 : reg<metal.value : i32>, reg<metal.value : f32>, reg<metal.value : i32>, reg<metal.value : i32>, reg<metal.value : vector<2xf32>>
+  %bhit, %bdist, %binst, %bprim, %bbary = rt_intersect_ray %accel, %orig, %dir, %tmin, %tmax, %mask, 1, 0 : reg<metal.value : i32>, reg<metal.value : f32>, reg<metal.value : i32>, reg<metal.value : i32>, reg<metal.value : vector<2xf32>>
+  %sum = add %hit, %shadow : reg<metal.value : i32>
+  %sum2 = add %sum, %bhit : reg<metal.value : i32>
+  %84 = const 4 : reg<metal.value : offset>
+  %85 = shl %53, %84
+  %86 = ptr.offset.device %out_i32, %85
+  store.device %86, %sum2 {alignment = 4}
+  %90 = ptr.offset.device %out_f32, %85
+  store.device %90, %dist {alignment = 4}
+  return
+}

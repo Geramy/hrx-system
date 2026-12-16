@@ -1553,3 +1553,25 @@ kernel.def @integer_preservation_is_invalid() {
   %result = kernel.workgroup.reduce<addi, preserve> %value : i32
   kernel.return
 }
+
+// ====
+
+kernel.def @rt_intersect_ray_bad_origin() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%accel: buffer, %orig: vector<4xf32>, %dir: vector<3xf32>, %tmin: f32, %tmax: f32, %mask: i32) {
+  // ERROR@+1: TYPE/003 "ray_origin" "vector<4xf32>" "vector<3xf32>"
+  %hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask : buffer, vector<4xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  kernel.return
+}
+
+// ====
+
+kernel.def @rt_intersect_ray_bad_bary() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%accel: buffer, %orig: vector<3xf32>, %dir: vector<3xf32>, %tmin: f32, %tmax: f32, %mask: i32) {
+  // ERROR@+1: TYPE/004 "bary" "vector<3xf32>" "vector<2xf32>"
+  %hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<3xf32>
+  kernel.return
+}

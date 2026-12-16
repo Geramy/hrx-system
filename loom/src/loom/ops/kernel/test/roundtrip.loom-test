@@ -587,3 +587,28 @@ kernel.def @collective_arithmetic() {
   %maximum = kernel.workgroup.reduce<maximumf, preserve> %small : f8E5M2
   kernel.return
 }
+
+// ====
+
+// RUN: format bytecode
+
+kernel.def @rt_intersect_ray_roundtrip() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%accel: buffer, %orig: vector<3xf32>, %dir: vector<3xf32>, %tmin: f32, %tmax: f32, %mask: i32) {
+  %hit0, %dist0, %inst0, %prim0, %bary0 = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %hit1, %dist1, %inst1, %prim1, %bary1 = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = true} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %hit2, %dist2, %inst2, %prim2, %bary2 = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = primitive, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  kernel.return
+}
+
+// ----
+kernel.def @rt_intersect_ray_roundtrip() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%accel: buffer, %orig: vector<3xf32>, %dir: vector<3xf32>, %tmin: f32, %tmax: f32, %mask: i32) {
+  %hit0, %dist0, %inst0, %prim0, %bary0 = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %hit1, %dist1, %inst1, %prim1, %bary1 = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = true} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %hit2, %dist2, %inst2, %prim2, %bary2 = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = primitive, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  kernel.return
+}

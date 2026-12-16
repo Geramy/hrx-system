@@ -1,0 +1,43 @@
+// RUN: emit metallib
+
+// Hardware raytracing kernels emit through the standard Metal BDA push-block
+// contract, with the acceleration structure passed as a 64-bit binding handle.
+metal.target<apple10> @target
+
+kernel.def target(@target) export("rt_trace") @rt_trace() {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%accel: buffer, %origins: buffer, %dirs: buffer, %out_i32: buffer, %out_f32: buffer) {
+  %zero = index.constant 0 : offset
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %orig_v = buffer.view %origins[%zero] : buffer -> view<32x3xf32>
+  %dir_v = buffer.view %dirs[%zero] : buffer -> view<32x3xf32>
+  %oi = buffer.view %out_i32[%zero] : buffer -> view<32x4xi32>
+  %of = buffer.view %out_f32[%zero] : buffer -> view<32x4xf32>
+  %orig = vector.load %orig_v[%lane, 0] : view<32x3xf32> -> vector<3xf32>
+  %dir = vector.load %dir_v[%lane, 0] : view<32x3xf32> -> vector<3xf32>
+  %tmin = scalar.constant 0.001 : f32
+  %tmax = scalar.constant 100.0 : f32
+  %mask = scalar.constant 255 : i32
+  %hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %accel, %orig, %dir, %tmin, %tmax, %mask {accel_kind = instance, any_hit = false} : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  view.store %hit, %oi[%lane, %c0] : i32, view<32x4xi32>
+  view.store %inst, %oi[%lane, %c1] : i32, view<32x4xi32>
+  view.store %prim, %oi[%lane, %c2] : i32, view<32x4xi32>
+  view.store %dist, %of[%lane, %c0] : f32, view<32x4xf32>
+  vector.store %bary, %of[%lane, %c1] : vector<2xf32>, view<32x4xf32>
+  kernel.return
+}
+
+// ----
+loom.metal.v1 language=4.0 math=safe
+iree.metal.bda.v1[rt_trace].workgroup_size=32,1,1
+iree.metal.bda.v1[rt_trace].root=0,32
+iree.metal.bda.v1[rt_trace].constant_offset=32
+iree.metal.bda.v1[rt_trace].constant_length=0
+iree.metal.bda.v1[rt_trace].bindings=5
+iree.metal.bda.parameters.v1[rt_trace]=b0;b1;b2;b3;b4

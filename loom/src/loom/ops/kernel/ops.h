@@ -81,7 +81,8 @@ enum {
   LOOM_OP_KERNEL_LAUNCH_CONCURRENT = LOOM_OP_KIND(LOOM_DIALECT_KERNEL, 53),
   LOOM_OP_KERNEL_BARRIER_ARRIVE = LOOM_OP_KIND(LOOM_DIALECT_KERNEL, 54),
   LOOM_OP_KERNEL_BARRIER_WAIT = LOOM_OP_KIND(LOOM_DIALECT_KERNEL, 55),
-  LOOM_OP_KERNEL_COUNT_ = 56,
+  LOOM_OP_KERNEL_RT_INTERSECT_RAY = LOOM_OP_KIND(LOOM_DIALECT_KERNEL, 56),
+  LOOM_OP_KERNEL_COUNT_ = 57,
 };
 
 // Floating-point collective requirements. Without preserve, sums and products use the target's native collective arithmetic, including its intermediate precision and exceptional-value behavior. Extrema always retain the selected combining kind's NaN and signed-zero semantics. Unsupported requirements fail compilation rather than weakening semantics.
@@ -144,6 +145,13 @@ typedef enum loom_kernel_workgroup_scan_direction_e {
   LOOM_KERNEL_WORKGROUP_SCAN_DIRECTION_REVERSE = 1,
   LOOM_KERNEL_WORKGROUP_SCAN_DIRECTION_COUNT_ = 2,
 } loom_kernel_workgroup_scan_direction_t;
+
+// Acceleration-structure hierarchy kind for kernel.rt.intersect.ray.
+typedef enum loom_kernel_rt_intersect_ray_accel_kind_e {
+  LOOM_KERNEL_RT_INTERSECT_RAY_ACCEL_KIND_INSTANCE = 1,
+  LOOM_KERNEL_RT_INTERSECT_RAY_ACCEL_KIND_PRIMITIVE = 2,
+  LOOM_KERNEL_RT_INTERSECT_RAY_ACCEL_KIND_COUNT_ = 3,
+} loom_kernel_rt_intersect_ray_accel_kind_t;
 
 // LOOM_OP_KERNEL_DEF: Dispatchable source-level kernel entry. Kernel entries own launch and export contracts; ordinary func.def bodies remain helper/callable code.
 // kernel.def @entry() {
@@ -1281,6 +1289,49 @@ iree_status_t loom_kernel_barrier_wait_build(
     loom_location_id_t location,
     loom_op_t** out_op);
 iree_status_t loom_kernel_barrier_wait_verify(
+    const loom_module_t* module, const loom_op_t* op,
+    iree_diagnostic_emitter_t emitter);
+
+// LOOM_OP_KERNEL_RT_INTERSECT_RAY: Trace a ray against a hardware acceleration structure (TLAS or BLAS) and return (hit, distance, instance_id, primitive_id, bary). When any_hit is true, traversal terminates on the first opaque triangle hit (suitable for shadow / visibility rays).
+// %hit, %dist, %inst, %prim, %bary = kernel.rt.intersect.ray %tlas, %orig, %dir, %tmin, %tmax, %mask : buffer, vector<3xf32>, vector<3xf32>, f32, f32, i32 -> i32, f32, i32, i32, vector<2xf32>
+LOOM_DEFINE_ISA(loom_kernel_rt_intersect_ray_isa, LOOM_OP_KERNEL_RT_INTERSECT_RAY)
+LOOM_DEFINE_OPERAND(loom_kernel_rt_intersect_ray_accel, 0)
+LOOM_DEFINE_OPERAND(loom_kernel_rt_intersect_ray_ray_origin, 1)
+LOOM_DEFINE_OPERAND(loom_kernel_rt_intersect_ray_ray_dir, 2)
+LOOM_DEFINE_OPERAND(loom_kernel_rt_intersect_ray_ray_tmin, 3)
+LOOM_DEFINE_OPERAND(loom_kernel_rt_intersect_ray_ray_tmax, 4)
+LOOM_DEFINE_OPERAND(loom_kernel_rt_intersect_ray_instance_mask, 5)
+LOOM_DEFINE_RESULT(loom_kernel_rt_intersect_ray_hit, 0)
+LOOM_DEFINE_RESULT(loom_kernel_rt_intersect_ray_distance, 1)
+LOOM_DEFINE_RESULT(loom_kernel_rt_intersect_ray_instance_id, 2)
+LOOM_DEFINE_RESULT(loom_kernel_rt_intersect_ray_primitive_id, 3)
+LOOM_DEFINE_RESULT(loom_kernel_rt_intersect_ray_bary, 4)
+LOOM_DEFINE_ATTR_ENUM_TYPED(loom_kernel_rt_intersect_ray_accel_kind, 0, loom_kernel_rt_intersect_ray_accel_kind_t)
+LOOM_DEFINE_ATTR_BOOL(loom_kernel_rt_intersect_ray_any_hit, 1)
+enum loom_kernel_rt_intersect_ray_build_flag_bits_e {
+  LOOM_KERNEL_RT_INTERSECT_RAY_BUILD_FLAG_HAS_ACCEL_KIND = 1u << 0,
+  LOOM_KERNEL_RT_INTERSECT_RAY_BUILD_FLAG_HAS_ANY_HIT = 1u << 1,
+};
+typedef uint32_t loom_kernel_rt_intersect_ray_build_flags_t;
+iree_status_t loom_kernel_rt_intersect_ray_build(
+    loom_builder_t* builder,
+    loom_kernel_rt_intersect_ray_build_flags_t build_flags,
+    loom_may_consume loom_value_id_t accel,
+    loom_may_consume loom_value_id_t ray_origin,
+    loom_may_consume loom_value_id_t ray_dir,
+    loom_may_consume loom_value_id_t ray_tmin,
+    loom_may_consume loom_value_id_t ray_tmax,
+    loom_may_consume loom_value_id_t instance_mask,
+    loom_optional uint8_t accel_kind,
+    loom_optional bool any_hit,
+    loom_type_t hit_type,
+    loom_type_t distance_type,
+    loom_type_t instance_id_type,
+    loom_type_t primitive_id_type,
+    loom_type_t bary_type,
+    loom_location_id_t location,
+    loom_op_t** out_op);
+iree_status_t loom_kernel_rt_intersect_ray_verify(
     const loom_module_t* module, const loom_op_t* op,
     iree_diagnostic_emitter_t emitter);
 
