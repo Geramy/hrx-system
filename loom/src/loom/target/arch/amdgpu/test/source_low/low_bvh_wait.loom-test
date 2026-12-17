@@ -1,0 +1,260 @@
+// RUN: emit amdgpu-assembly @bvh4_wait_rdna3
+
+amdgpu.target<gfx1100> @target
+
+low.func.def target<amdgpu.rdna3.core>(@target) @bvh4_wait_rdna3(
+    %node: reg<amdgpu.vgpr>,
+    %tmax: reg<amdgpu.vgpr>,
+    %orig: reg<amdgpu.vgpr x3>,
+    %dir: reg<amdgpu.vgpr x3>,
+    %inv: reg<amdgpu.vgpr x3>,
+    %rsrc: reg<amdgpu.sgpr x4>,
+    %sp: reg<amdgpu.vgpr>,
+    %ret_ptr: reg<amdgpu.vgpr>,
+    %out: reg<amdgpu.sgpr x2>) asm {
+  %hit = image_bvh_intersect_ray_nsa %node, %tmax, %orig, %dir, %inv, %rsrc
+  %pop, %sp_next = ds_bvh_stack_rtn_b32 %sp, %ret_ptr, %hit {offset = 0}
+  %z = v_mov_b32 0
+  global_store_b32_saddr %z, %pop, %out
+  return
+}
+
+// ----
+  image_bvh_intersect_ray v[0:3], [v0, v1, v[2:4], v[5:7], v[8:10]], s[0:3]
+  s_waitcnt vmcnt(0) lgkmcnt(63)
+  ds_bvh_stack_rtn_b32 v0, v11, v12, v[0:3]
+  v_mov_b32 v1, 0
+  s_waitcnt vmcnt(63) lgkmcnt(0)
+  global_store_b32 v1, v0, s[4:5] offset:0
+  s_waitcnt_vscnt vscnt(0)
+  s_endpgm
+
+// ====
+// RUN: emit amdgpu-assembly @bvh64_wait_rdna35
+
+amdgpu.target<gfx1151> @target
+
+low.func.def target<amdgpu.rdna3_5.core>(@target) @bvh64_wait_rdna35(
+    %node64: reg<amdgpu.vgpr x2>,
+    %tmax: reg<amdgpu.vgpr>,
+    %orig: reg<amdgpu.vgpr x3>,
+    %dir: reg<amdgpu.vgpr x3>,
+    %inv: reg<amdgpu.vgpr x3>,
+    %rsrc: reg<amdgpu.sgpr x4>,
+    %out: reg<amdgpu.sgpr x2>) asm {
+  %hit = image_bvh64_intersect_ray_nsa %node64, %tmax, %orig, %dir, %inv, %rsrc
+  %h0 = slice %hit[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %z = v_mov_b32 0
+  global_store_b32_saddr %z, %h0, %out
+  return
+}
+
+// ----
+  v_mov_b32 v12, 0
+  image_bvh64_intersect_ray v[0:3], [v[0:1], v2, v[3:5], v[6:8], v[9:11]], s[0:3]
+  s_waitcnt vmcnt(0) lgkmcnt(63)
+  global_store_b32 v12, v0, s[4:5] offset:0
+  s_waitcnt_vscnt vscnt(0)
+  s_endpgm
+
+// ====
+// RUN: emit amdgpu-assembly @bvh4_and_stack_rdna4
+
+amdgpu.target<gfx1201> @target
+
+low.func.def target<amdgpu.rdna4.core>(@target) @bvh4_and_stack_rdna4(
+    %node: reg<amdgpu.vgpr>,
+    %tmax: reg<amdgpu.vgpr>,
+    %orig: reg<amdgpu.vgpr x3>,
+    %dir: reg<amdgpu.vgpr x3>,
+    %inv: reg<amdgpu.vgpr x3>,
+    %rsrc: reg<amdgpu.sgpr x4>,
+    %sp: reg<amdgpu.vgpr>,
+    %ret_ptr: reg<amdgpu.vgpr>,
+    %out: reg<amdgpu.sgpr x2>) asm {
+  %hit = image_bvh_intersect_ray_nsa %node, %tmax, %orig, %dir, %inv, %rsrc
+  %pop, %sp_next = ds_bvh_stack_push4_pop1_rtn_b32 %sp, %ret_ptr, %hit {offset = 0}
+  %z = v_mov_b32 0
+  global_store_b32_saddr %z, %pop, %out
+  return
+}
+
+// ----
+  image_bvh_intersect_ray v[0:3], [v0, v1, v[2:4], v[5:7], v[8:10]], s[0:3]
+  s_wait_bvhcnt bvhcnt(0)
+  ds_bvh_stack_push4_pop1_rtn_b32 v0, v11, v12, v[0:3]
+  v_mov_b32 v1, 0
+  s_wait_dscnt dscnt(0)
+  global_store_b32 v1, v0, s[4:5] offset:0
+  s_wait_storecnt storecnt(0)
+  s_endpgm
+
+// ====
+// RUN: emit amdgpu-assembly @bvh8_wait_rdna4
+
+amdgpu.target<gfx1201> @target
+
+low.func.def target<amdgpu.rdna4.core>(@target) @bvh8_wait_rdna4(
+    %base_shr3: reg<amdgpu.vgpr x2>,
+    %tmax_mask: reg<amdgpu.vgpr x2>,
+    %orig: reg<amdgpu.vgpr x3>,
+    %dir: reg<amdgpu.vgpr x3>,
+    %node: reg<amdgpu.vgpr>,
+    %rsrc: reg<amdgpu.sgpr x4>,
+    %out: reg<amdgpu.sgpr x2>) asm {
+  %hit = image_bvh8_intersect_ray %base_shr3, %tmax_mask, %orig, %dir, %node, %rsrc
+  %h0 = slice %hit[0] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %z = v_mov_b32 0
+  global_store_b32_saddr %z, %h0, %out
+  return
+}
+
+// ----
+  v_mov_b32 v11, 0
+  image_bvh8_intersect_ray v[0:9], [v[0:1], v[2:3], v[4:6], v[7:9], v10], s[0:3]
+  s_wait_bvhcnt bvhcnt(0)
+  global_store_b32 v11, v0, s[4:5] offset:0
+  s_wait_storecnt storecnt(0)
+  s_endpgm
+
+// ====
+// RUN: emit amdgpu-assembly @bvh_dual_and_stack_rdna4
+
+amdgpu.target<gfx1201> @target
+
+low.func.def target<amdgpu.rdna4.core>(@target) @bvh_dual_and_stack_rdna4(
+    %base_shr3: reg<amdgpu.vgpr x2>,
+    %tmax_mask: reg<amdgpu.vgpr x2>,
+    %orig: reg<amdgpu.vgpr x3>,
+    %dir: reg<amdgpu.vgpr x3>,
+    %node_pair: reg<amdgpu.vgpr x2>,
+    %rsrc: reg<amdgpu.sgpr x4>,
+    %sp: reg<amdgpu.vgpr>,
+    %ret_ptr: reg<amdgpu.vgpr>,
+    %out: reg<amdgpu.sgpr x2>) asm {
+  %hit = image_bvh_dual_intersect_ray %base_shr3, %tmax_mask, %orig, %dir, %node_pair, %rsrc
+  %h0 = slice %hit[0] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h1 = slice %hit[1] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h2 = slice %hit[2] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h3 = slice %hit[3] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h4 = slice %hit[4] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h5 = slice %hit[5] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h6 = slice %hit[6] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %h7 = slice %hit[7] : reg<amdgpu.vgpr x10> -> reg<amdgpu.vgpr>
+  %nodes8 = concat(%h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7) : (reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>, reg<amdgpu.vgpr>) -> reg<amdgpu.vgpr x8>
+  %pop, %sp_next = ds_bvh_stack_push8_pop1_rtn_b32 %sp, %ret_ptr, %nodes8 {offset = 0}
+  %z = v_mov_b32 0
+  global_store_b32_saddr %z, %pop, %out
+  return
+}
+
+// ----
+  image_bvh_dual_intersect_ray v[0:9], [v[0:1], v[2:3], v[4:6], v[7:9], v[10:11]], s[0:3]
+  s_wait_bvhcnt bvhcnt(0)
+  ds_bvh_stack_push8_pop1_rtn_b32 v0, v12, v13, v[0:7]
+  v_mov_b32 v1, 0
+  s_wait_dscnt dscnt(0)
+  global_store_b32 v1, v0, s[4:5] offset:0
+  s_wait_storecnt storecnt(0)
+  s_endpgm
+
+// ====
+// RUN: emit amdgpu-assembly @bvh_stack_pop2_rdna4
+
+amdgpu.target<gfx1201> @target
+
+low.func.def target<amdgpu.rdna4.core>(@target) @bvh_stack_pop2_rdna4(
+    %sp: reg<amdgpu.vgpr>,
+    %ret_ptr: reg<amdgpu.vgpr>,
+    %nodes8: reg<amdgpu.vgpr x8>,
+    %out: reg<amdgpu.sgpr x2>) asm {
+  %pop2, %sp_next = ds_bvh_stack_push8_pop2_rtn_b64 %sp, %ret_ptr, %nodes8 {offset = 0}
+  %z = v_mov_b32 0
+  global_store_b64_saddr %z, %pop2, %out
+  return
+}
+
+// ----
+  ds_bvh_stack_push8_pop2_rtn_b64 v[2:3], v0, v1, v[8:15]
+  s_wait_dscnt dscnt(0)
+  v_mov_b32 v0, 0
+  global_store_b64 v0, v[2:3], s[0:1] offset:0
+  s_wait_storecnt storecnt(0)
+  s_endpgm
+
+// ====
+// RUN: emit source-low output=low
+
+amdgpu.target<gfx1151> @target
+
+low.func.def target<amdgpu.rdna3_5.core>(@target) @bvh4_intersect_rdna35(
+    %bvh_ptr: reg<amdgpu.sgpr x2>,
+    %node: reg<amdgpu.vgpr>,
+    %tmax: reg<amdgpu.vgpr>,
+    %orig: reg<amdgpu.vgpr x3>,
+    %dir: reg<amdgpu.vgpr x3>,
+    %inv: reg<amdgpu.vgpr x3>) -> (reg<amdgpu.vgpr x4>) asm {
+  %sh8 = s_mov_b32 8
+  %b64 = s_lshr_b64 %bvh_ptr, %sh8
+  %w0 = slice %b64[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %w1_hi = slice %b64[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %w1_mask = s_mov_b32 16777215
+  %w1_base = s_and_b32 %w1_hi, %w1_mask
+  %w1_sort = s_mov_b32 2147483648
+  %w1 = s_or_b32 %w1_base, %w1_sort
+  %w2 = s_mov_b32 4294967295
+  %w3 = s_mov_b32 0
+  %rsrc = concat(%w0, %w1, %w2, %w3) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>, reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x4>
+  %hit = image_bvh_intersect_ray_nsa %node, %tmax, %orig, %dir, %inv, %rsrc
+  return %hit
+}
+
+kernel.def target(@target) @bvh4_invoke_rdna35() {
+  %one = index.constant 1 : index
+  %lanes = index.constant 32 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%bvh: buffer, %rays: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %lane = kernel.workitem.id<x> : index
+  %rv = buffer.view %rays[%zero] : buffer -> view<32x12xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<32x4xi32>
+  %orig = vector.load %rv[%lane, 0] : view<32x12xf32> -> vector<3xf32>
+  %dir = vector.load %rv[%lane, 3] : view<32x12xf32> -> vector<3xf32>
+  %inv = vector.load %rv[%lane, 6] : view<32x12xf32> -> vector<3xf32>
+  %tmax = view.load %rv[%lane, 9] : view<32x12xf32> -> f32
+  %node = scalar.constant 5 : i32
+  %res = low.invoke @bvh4_intersect_rdna35(%bvh, %node, %tmax, %orig, %dir, %inv)
+      : (buffer, i32, f32, vector<3xf32>, vector<3xf32>, vector<3xf32>) -> (vector<4xi32>)
+  vector.store %res, %ov[%lane, 0] : vector<4xi32>, view<32x4xi32>
+  kernel.return
+}
+
+// ----
+low.kernel.def target<amdgpu.rdna3_5.core>(@target) abi_layout({constant_count = 0, direct_arg_count = 0, direct_arg_names = {}, direct_arg_offsets = [], direct_arg_parameter_indices = [], direct_arg_sizes = [], parameter_count = 3, resource_count = 3, resource_offsets = [0, 8, 16], resource_parameter_indices = [0, 1, 2], uses_kernarg_segment_ptr = true}) workgroup_size(32, 1, 1) workgroup_count(1, 1, 1) @bvh4_invoke_rdna35() asm {
+  %lane = live_in<amdgpu.workitem_id.x> : reg<amdgpu.vgpr>
+  %bvh = resource<hal_binding> {index = 0, source_type = hal.buffer} : reg<amdgpu.sgpr x2>
+  %rv = resource<hal_binding> {extent = 1536, index = 1, source_type = hal.buffer} : reg<amdgpu.sgpr x2>
+  %ov = resource<hal_binding> {extent = 512, index = 2, source_type = hal.buffer} : reg<amdgpu.sgpr x2>
+  %54 = v_mov_b32 48
+  %55 = v_mul_lo_u32 %lane, %54
+  %orig = global_load_b96_saddr %55, %rv
+  %dir = global_load_b96_saddr %55, %rv {offset = 12}
+  %inv = global_load_b96_saddr %55, %rv {offset = 24}
+  %tmax = global_load_b32_saddr %55, %rv {offset = 36}
+  %67 = v_mov_b32 5
+  %sh8 = s_mov_b32 8
+  %b64 = s_lshr_b64 %bvh, %sh8
+  %w0 = slice %b64[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %w1_hi = slice %b64[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %w1_mask = s_mov_b32 16777215
+  %w1_base = s_and_b32 %w1_hi, %w1_mask
+  %w1_sort = s_mov_b32 2147483648
+  %w1 = s_or_b32 %w1_base, %w1_sort
+  %w2 = s_mov_b32 4294967295
+  %w3 = s_mov_b32 0
+  %rsrc = concat(%w0, %w1, %w2, %w3) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>, reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x4>
+  %hit = image_bvh_intersect_ray_nsa %67, %tmax, %orig, %dir, %inv, %rsrc
+  %69 = v_lshlrev_b32_src0_inline %lane, 4
+  global_store_b128_saddr %69, %hit, %ov
+  return
+}
