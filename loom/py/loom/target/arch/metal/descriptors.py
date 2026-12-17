@@ -333,6 +333,20 @@ _MEMORY_FLAGS_IMMEDIATE = Immediate(
     unsigned_max=255,
 )
 
+_RT_ACCEL_KIND_IMMEDIATE = Immediate(
+    "accel_kind",
+    ImmediateKind.UNSIGNED,
+    bit_width=1,
+    unsigned_max=1,
+)
+
+_RT_ANY_HIT_IMMEDIATE = Immediate(
+    "any_hit",
+    ImmediateKind.UNSIGNED,
+    bit_width=1,
+    unsigned_max=1,
+)
+
 
 # Source atomic ordering ordinal (relaxed, acquire, release, acq_rel,
 # seq_cst). AIR atomics are relaxed; the emitter brackets a stronger ordering
@@ -862,6 +876,42 @@ def _fence_descriptors() -> tuple[Descriptor, ...]:
     )
 
 
+def _rt_descriptors() -> tuple[Descriptor, ...]:
+    # Hardware ray-tracing traversal via Apple AIR
+    # @air.intersect[.instancing].triangle_data.
+    return (
+        Descriptor(
+            key="metal.rt.intersect_ray",
+            mnemonic="rt_intersect_ray",
+            semantic_tag="metal.rt.intersect_ray",
+            operands=(
+                _result("hit"),
+                _result("distance"),
+                _result("instance_id"),
+                _result("primitive_id"),
+                _result("bary"),
+                Operand("accel", OperandRole.OPERAND, _DEVICE_POINTER_ALT),
+                _operand("origin"),
+                _operand("direction"),
+                _operand("tmin"),
+                _operand("tmax"),
+                _operand("mask"),
+            ),
+            immediates=(_RT_ACCEL_KIND_IMMEDIATE, _RT_ANY_HIT_IMMEDIATE),
+            asm_forms=_asm(
+                results=("hit", "distance", "instance_id", "primitive_id", "bary"),
+                operands=("accel", "origin", "direction", "tmin", "tmax", "mask"),
+                immediates=("accel_kind", "any_hit"),
+            ),
+            effects=(_memory_effect(EffectKind.READ, MemorySpace.GLOBAL),),
+            schedule_class=_SCHEDULE_LOAD,
+            flags=(DescriptorFlag.DEAD_REMOVABLE,),
+            instruction_classes=(InstructionClass.GLOBAL_LOAD,),
+            category=CATEGORY_MEMORY,
+        ),
+    )
+
+
 def _math_descriptors() -> tuple[Descriptor, ...]:
     return (
         *(
@@ -989,6 +1039,7 @@ METAL_AIR_CORE_DESCRIPTOR_SET = DescriptorSet(
         *_simdgroup_descriptors(),
         *_barrier_descriptors(),
         *_fence_descriptors(),
+        *_rt_descriptors(),
         *_math_descriptors(),
     ),
 )

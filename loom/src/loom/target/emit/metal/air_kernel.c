@@ -1238,7 +1238,7 @@ typedef struct loom_metal_air_packet_t {
   uint32_t ref;
   loom_metal_air_block_t block;
   // Operand values in descriptor operand order.
-  loom_metal_air_value_t operands[4];
+  loom_metal_air_value_t operands[8];
   // Declared result type, or NONE for an untyped result register.
   loom_metal_air_type_t result_type;
   loom_named_attr_slice_t attrs;
@@ -3716,6 +3716,237 @@ static iree_status_t loom_metal_air_tensor_ops_concat(
 
 // acc += lhs * rhs over register operands, multiply_accumulate mode, no
 // transposes.
+static iree_status_t loom_metal_air_emit_rt_intersect_ray(
+    loom_metal_air_kernel_state_t* state,
+    const loom_metal_air_packet_t* packet) {
+  const bool is_primitive =
+      loom_low_immediate_attr(packet->attrs, 0).i64 != 0;
+  const bool any_hit = loom_low_immediate_attr(packet->attrs, 1).i64 != 0;
+  const loom_metal_air_block_t block = packet->block;
+
+  loom_metal_air_type_t f32_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t vec2_f32_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t vec3_f32_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t accel_struct = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t accel_ptr_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t ift_struct = LOOM_METAL_AIR_NONE;
+  loom_metal_air_type_t ift_ptr_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_get(
+      state->air, LOOM_METAL_AIR_TYPE_FLOAT, &f32_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_vector(state->air, f32_type, 2, &vec2_f32_type));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_type_vector(state->air, f32_type, 3, &vec3_f32_type));
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_opaque_struct(
+      state->air,
+      is_primitive ? IREE_SV("struct._primitive_acceleration_structure_t")
+                   : IREE_SV("struct._instance_acceleration_structure_t"),
+      &accel_struct));
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      state->air, accel_struct, LOOM_METAL_AIR_ADDRESS_SPACE_DEVICE,
+      &accel_ptr_type));
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_opaque_struct(
+      state->air, IREE_SV("struct._intersection_function_table_t"),
+      &ift_struct));
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_pointer(
+      state->air, ift_struct, LOOM_METAL_AIR_ADDRESS_SPACE_DEVICE,
+      &ift_ptr_type));
+
+  // Bitcast device pointer (64-bit MTLAccelerationStructure.gpuResourceID) to
+  // the opaque AIR acceleration-structure pointer type.
+  loom_metal_air_value_t accel_ptr = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_BITCAST, packet->operands[0],
+      accel_ptr_type, &accel_ptr));
+
+  // Obtain null intersection function table handle.
+  loom_metal_air_type_t get_ift_fn_type = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_type_function(
+      state->air, ift_ptr_type, NULL, 0, &get_ift_fn_type));
+  const loom_metal_air_attribute_t ift_fn_attrs[] = {
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_INACCESSIBLEMEM_ONLY),
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_NO_UNWIND),
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_READ_ONLY),
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_WILL_RETURN),
+  };
+  loom_metal_air_attribute_set_t ift_fn_set = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_attribute_set(
+      state->air, ift_fn_attrs, IREE_ARRAYSIZE(ift_fn_attrs), &ift_fn_set));
+  loom_metal_air_attribute_list_t ift_attrs = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_attribute_list(
+      state->air, ift_fn_set, LOOM_METAL_AIR_NONE, NULL, 0, &ift_attrs));
+  loom_metal_air_value_t get_ift_fn = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_module_get_or_declare_function(
+      state->air, IREE_SV("air.get_null_intersection_function_table"),
+      get_ift_fn_type, ift_attrs, &get_ift_fn));
+  loom_metal_air_call_options_t tail_call = {
+      .attributes = LOOM_METAL_AIR_NONE,
+      .fast_math_flags = 0,
+      .tail = true,
+  };
+  loom_metal_air_value_t null_ift = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_call(
+      state->air, block, get_ift_fn, NULL, 0, &tail_call, &null_ift));
+
+  // Common constant parameters for @air.intersect[.instancing].triangle_data
+  // with assume_geometry_type(triangle) and force_opacity(opaque).
+  loom_metal_air_value_t null_payload = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t i64_zero = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t i32_zero = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t i32_one = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t i32_neg1 = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t i1_false = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t i1_any_hit = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_null(
+      state->air, state->thread_pointer_type, &null_payload));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i64_type, 0, &i64_zero));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i32_type, 0, &i32_zero));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i32_type, 1, &i32_one));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
+      state->air, state->i32_type, UINT32_MAX, &i32_neg1));
+  IREE_RETURN_IF_ERROR(
+      loom_metal_air_const_int(state->air, state->i1_type, 0, &i1_false));
+  IREE_RETURN_IF_ERROR(loom_metal_air_const_int(
+      state->air, state->i1_type, any_hit ? 1 : 0, &i1_any_hit));
+
+  const loom_metal_air_attribute_t intersect_fn_attrs[] = {
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_NO_UNWIND),
+      loom_metal_air_attribute_enum(LOOM_METAL_AIR_ATTRIBUTE_WILL_RETURN),
+  };
+  loom_metal_air_attribute_set_t intersect_fn_set = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_attribute_set(
+      state->air, intersect_fn_attrs, IREE_ARRAYSIZE(intersect_fn_attrs),
+      &intersect_fn_set));
+  loom_metal_air_attribute_list_t intersect_attrs = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_attribute_list(
+      state->air, intersect_fn_set, LOOM_METAL_AIR_NONE, NULL, 0,
+      &intersect_attrs));
+
+  loom_metal_air_value_t raw_result = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t hit_type = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t distance = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t instance_id = i32_zero;
+  loom_metal_air_value_t primitive_id = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t bary = LOOM_METAL_AIR_NONE;
+
+  if (!is_primitive) {
+    // { i32 type, float dist, i32 prim, i32 geom, i8 addrspace(1)* data,
+    //   i32 inst_id, i32 user_inst_id, <2 x float> bary, i1 front }
+    const loom_metal_air_type_t ret_members[9] = {
+        state->i32_type, f32_type, state->i32_type,
+        state->i32_type, state->device_pointer_type, state->i32_type,
+        state->i32_type, vec2_f32_type, state->i1_type,
+    };
+    loom_metal_air_type_t ret_type = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_type_struct(
+        state->air, ret_members, IREE_ARRAYSIZE(ret_members), &ret_type));
+    const loom_metal_air_type_t param_types[20] = {
+        vec3_f32_type, vec3_f32_type, f32_type, f32_type,
+        accel_ptr_type, state->i32_type, ift_ptr_type,
+        state->thread_pointer_type, state->i64_type,
+        state->i32_type, state->i32_type, state->i32_type, state->i32_type,
+        state->i32_type, state->i32_type, state->i32_type, state->i32_type,
+        state->i32_type, state->i1_type, state->i1_type,
+    };
+    loom_metal_air_type_t fn_type = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_type_function(
+        state->air, ret_type, param_types, IREE_ARRAYSIZE(param_types),
+        &fn_type));
+    loom_metal_air_value_t callee = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_module_get_or_declare_function(
+        state->air, IREE_SV("air.intersect.instancing.triangle_data"), fn_type,
+        intersect_attrs, &callee));
+    const loom_metal_air_value_t args[20] = {
+        packet->operands[1], packet->operands[2], packet->operands[3],
+        packet->operands[4], accel_ptr, packet->operands[5], null_ift,
+        null_payload, i64_zero,
+        i32_zero, i32_zero, i32_zero, i32_zero,
+        i32_one, i32_one, i32_neg1, i32_neg1,
+        i32_zero, i1_false, i1_any_hit,
+    };
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_call(
+        state->air, block, callee, args, IREE_ARRAYSIZE(args), &tail_call,
+        &raw_result));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 0, &hit_type));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 1, &distance));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 2, &primitive_id));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 5, &instance_id));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 7, &bary));
+  } else {
+    // { i32 type, float dist, i32 prim, i32 geom, i8 addrspace(1)* data,
+    //   <2 x float> bary, i1 front }
+    const loom_metal_air_type_t ret_members[7] = {
+        state->i32_type, f32_type, state->i32_type,
+        state->i32_type, state->device_pointer_type, vec2_f32_type,
+        state->i1_type,
+    };
+    loom_metal_air_type_t ret_type = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_type_struct(
+        state->air, ret_members, IREE_ARRAYSIZE(ret_members), &ret_type));
+    const loom_metal_air_type_t param_types[18] = {
+        vec3_f32_type, vec3_f32_type, f32_type, f32_type,
+        accel_ptr_type, ift_ptr_type,
+        state->thread_pointer_type, state->i64_type,
+        state->i32_type, state->i32_type, state->i32_type, state->i32_type,
+        state->i32_type, state->i32_type, state->i32_type, state->i32_type,
+        state->i32_type, state->i1_type,
+    };
+    loom_metal_air_type_t fn_type = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_type_function(
+        state->air, ret_type, param_types, IREE_ARRAYSIZE(param_types),
+        &fn_type));
+    loom_metal_air_value_t callee = LOOM_METAL_AIR_NONE;
+    IREE_RETURN_IF_ERROR(loom_metal_air_module_get_or_declare_function(
+        state->air, IREE_SV("air.intersect.triangle_data"), fn_type,
+        intersect_attrs, &callee));
+    const loom_metal_air_value_t args[18] = {
+        packet->operands[1], packet->operands[2], packet->operands[3],
+        packet->operands[4], accel_ptr, null_ift,
+        null_payload, i64_zero,
+        i32_zero, i32_zero, i32_zero, i32_zero,
+        i32_one, i32_one, i32_neg1, i32_neg1,
+        i32_zero, i1_any_hit,
+    };
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_call(
+        state->air, block, callee, args, IREE_ARRAYSIZE(args), &tail_call,
+        &raw_result));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 0, &hit_type));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 1, &distance));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 2, &primitive_id));
+    IREE_RETURN_IF_ERROR(loom_metal_air_build_extract_value(
+        state->air, block, raw_result, 5, &bary));
+  }
+
+  // Convert AIR intersection_type (1 = triangle) to i32 hit flag (0 or 1).
+  loom_metal_air_value_t is_hit_i1 = LOOM_METAL_AIR_NONE;
+  loom_metal_air_value_t hit_i32 = LOOM_METAL_AIR_NONE;
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cmp(
+      state->air, block, LOOM_METAL_AIR_ICMP_EQ, 0, hit_type, i32_one,
+      &is_hit_i1));
+  IREE_RETURN_IF_ERROR(loom_metal_air_build_cast(
+      state->air, block, LOOM_METAL_AIR_CAST_ZEXT, is_hit_i1, state->i32_type,
+      &hit_i32));
+
+  const loom_value_id_t* results = loom_op_const_results(packet->op);
+  loom_metal_air_define(state, results[0], hit_i32);
+  loom_metal_air_define(state, results[1], distance);
+  loom_metal_air_define(state, results[2], instance_id);
+  loom_metal_air_define(state, results[3], primitive_id);
+  loom_metal_air_define(state, results[4], bary);
+  return iree_ok_status();
+}
+
 static iree_status_t loom_metal_air_emit_tensor_ops_matmul2d(
     loom_metal_air_kernel_state_t* state,
     const loom_metal_air_packet_t* packet) {
@@ -4182,6 +4413,8 @@ static iree_status_t loom_metal_air_emit_packet(
       return loom_metal_air_emit_simdgroup_matrix_mma(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_TENSOR_OPS_MATMUL2D:
       return loom_metal_air_emit_tensor_ops_matmul2d(state, packet);
+    case METAL_AIR_CORE_DESCRIPTOR_REF_RT_INTERSECT_RAY:
+      return loom_metal_air_emit_rt_intersect_ray(state, packet);
     case METAL_AIR_CORE_DESCRIPTOR_REF_GLOBAL_ADDRESS:
       return loom_metal_air_emit_global_address(state, packet);
 

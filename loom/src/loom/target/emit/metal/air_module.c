@@ -52,6 +52,7 @@ enum {
   LOOM_METAL_AIR_TYPE_CODE_FLOAT = 3,
   LOOM_METAL_AIR_TYPE_CODE_DOUBLE = 4,
   LOOM_METAL_AIR_TYPE_CODE_LABEL = 5,
+  LOOM_METAL_AIR_TYPE_CODE_OPAQUE = 6,
   LOOM_METAL_AIR_TYPE_CODE_INTEGER = 7,
   LOOM_METAL_AIR_TYPE_CODE_POINTER = 8,
   LOOM_METAL_AIR_TYPE_CODE_HALF = 10,
@@ -59,6 +60,7 @@ enum {
   LOOM_METAL_AIR_TYPE_CODE_VECTOR = 12,
   LOOM_METAL_AIR_TYPE_CODE_METADATA = 16,
   LOOM_METAL_AIR_TYPE_CODE_STRUCT_ANON = 18,
+  LOOM_METAL_AIR_TYPE_CODE_STRUCT_NAME = 19,
   LOOM_METAL_AIR_TYPE_CODE_FUNCTION = 21,
   LOOM_METAL_AIR_TYPE_CODE_BFLOAT = 23,
 };
@@ -201,6 +203,8 @@ typedef struct loom_metal_air_type_record_t {
   uint64_t count;
   // Offset of function parameter or structure member types in |operands|.
   uint32_t param_offset;
+  // Struct name for LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT.
+  iree_string_view_t name;
 } loom_metal_air_type_record_t;
 
 typedef enum loom_metal_air_value_kind_e {
@@ -575,6 +579,7 @@ typedef struct loom_metal_air_type_key_t {
   loom_metal_air_type_t element;
   uint64_t count;
   const loom_metal_air_type_t* params;
+  iree_string_view_t name;
 } loom_metal_air_type_key_t;
 
 static uint64_t loom_metal_air_type_key_hash(
@@ -585,6 +590,8 @@ static uint64_t loom_metal_air_type_key_hash(
       key->kind == LOOM_METAL_AIR_TYPE_STRUCT) {
     hash = loom_metal_air_hash_u32s(hash, key->params,
                                     (iree_host_size_t)key->count);
+  } else if (key->kind == LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT) {
+    hash = loom_metal_air_hash_bytes(hash, key->name);
   }
   return hash;
 }
@@ -606,6 +613,9 @@ static bool loom_metal_air_type_equal(const loom_metal_air_module_t* module,
                   key->params, (iree_host_size_t)key->count *
                                    sizeof(uint32_t)) == 0;
   }
+  if (key->kind == LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT) {
+    return iree_string_view_equal(record->name, key->name);
+  }
   return true;
 }
 
@@ -626,6 +636,11 @@ static iree_status_t loom_metal_air_type_intern(
         module, &module->operands, key->params, (iree_host_size_t)key->count,
         &param_offset));
   }
+  iree_string_view_t copied_name = iree_string_view_empty();
+  if (key->kind == LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT) {
+    IREE_RETURN_IF_ERROR(
+        loom_metal_air_copy_string(module, key->name, &copied_name));
+  }
   IREE_RETURN_IF_ERROR(loom_metal_air_table_append(
       module, &module->types, 1, sizeof(loom_metal_air_type_record_t),
       &element));
@@ -635,6 +650,7 @@ static iree_status_t loom_metal_air_type_intern(
   record->element = key->element;
   record->count = key->count;
   record->param_offset = param_offset;
+  record->name = copied_name;
   IREE_RETURN_IF_ERROR(
       loom_metal_air_index_insert(module, &module->type_index, hash, element));
   *out_type = element + 1;
@@ -649,8 +665,10 @@ iree_status_t loom_metal_air_type_get(loom_metal_air_module_t* module,
               kind != LOOM_METAL_AIR_TYPE_ARRAY &&
               kind != LOOM_METAL_AIR_TYPE_POINTER &&
               kind != LOOM_METAL_AIR_TYPE_FUNCTION &&
-              kind != LOOM_METAL_AIR_TYPE_STRUCT);
-  loom_metal_air_type_key_t key = {kind, LOOM_METAL_AIR_NONE, 0, NULL};
+              kind != LOOM_METAL_AIR_TYPE_STRUCT &&
+              kind != LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT);
+  loom_metal_air_type_key_t key = {
+      kind, LOOM_METAL_AIR_NONE, 0, NULL, iree_string_view_empty()};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -659,7 +677,8 @@ iree_status_t loom_metal_air_type_integer(loom_metal_air_module_t* module,
                                           loom_metal_air_type_t* out_type) {
   IREE_ASSERT(bit_width >= 1 && bit_width <= 64);
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_INTEGER,
-                                   LOOM_METAL_AIR_NONE, bit_width, NULL};
+                                   LOOM_METAL_AIR_NONE, bit_width, NULL,
+                                   iree_string_view_empty()};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -669,7 +688,8 @@ iree_status_t loom_metal_air_type_vector(loom_metal_air_module_t* module,
                                          loom_metal_air_type_t* out_type) {
   IREE_ASSERT(element_count > 0);
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_VECTOR, element_type,
-                                   element_count, NULL};
+                                   element_count, NULL,
+                                   iree_string_view_empty()};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -678,7 +698,8 @@ iree_status_t loom_metal_air_type_array(loom_metal_air_module_t* module,
                                         uint64_t element_count,
                                         loom_metal_air_type_t* out_type) {
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_ARRAY, element_type,
-                                   element_count, NULL};
+                                   element_count, NULL,
+                                   iree_string_view_empty()};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -687,7 +708,8 @@ iree_status_t loom_metal_air_type_pointer(loom_metal_air_module_t* module,
                                           uint32_t address_space,
                                           loom_metal_air_type_t* out_type) {
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_POINTER, pointee,
-                                   address_space, NULL};
+                                   address_space, NULL,
+                                   iree_string_view_empty()};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -696,7 +718,8 @@ iree_status_t loom_metal_air_type_function(
     const loom_metal_air_type_t* params, iree_host_size_t param_count,
     loom_metal_air_type_t* out_type) {
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_FUNCTION, result,
-                                   param_count, params};
+                                   param_count, params,
+                                   iree_string_view_empty()};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -705,7 +728,17 @@ iree_status_t loom_metal_air_type_struct(loom_metal_air_module_t* module,
                                          iree_host_size_t member_count,
                                          loom_metal_air_type_t* out_type) {
   loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_STRUCT,
-                                   LOOM_METAL_AIR_NONE, member_count, members};
+                                   LOOM_METAL_AIR_NONE, member_count, members,
+                                   iree_string_view_empty()};
+  return loom_metal_air_type_intern(module, &key, out_type);
+}
+
+iree_status_t loom_metal_air_type_opaque_struct(
+    loom_metal_air_module_t* module, iree_string_view_t name,
+    loom_metal_air_type_t* out_type) {
+  IREE_ASSERT(name.size > 0);
+  loom_metal_air_type_key_t key = {LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT,
+                                   LOOM_METAL_AIR_NONE, 0, NULL, name};
   return loom_metal_air_type_intern(module, &key, out_type);
 }
 
@@ -2605,6 +2638,19 @@ static iree_status_t loom_metal_air_emit_types(loom_metal_air_serializer_t* s) {
                                             type->param_offset + m) -
                               1);
         }
+        break;
+      }
+      case LOOM_METAL_AIR_TYPE_OPAQUE_STRUCT: {
+        IREE_RETURN_IF_ERROR(
+            loom_metal_air_record_begin(&s->record, type->name.size));
+        for (iree_host_size_t c = 0; c < type->name.size; ++c) {
+          loom_metal_air_record_push(&s->record, (uint8_t)type->name.data[c]);
+        }
+        IREE_RETURN_IF_ERROR(
+            loom_metal_air_emit(s, LOOM_METAL_AIR_TYPE_CODE_STRUCT_NAME));
+        IREE_RETURN_IF_ERROR(loom_metal_air_record_begin(&s->record, 1));
+        loom_metal_air_record_push(&s->record, 0);
+        code = LOOM_METAL_AIR_TYPE_CODE_OPAQUE;
         break;
       }
       case LOOM_METAL_AIR_TYPE_FUNCTION: {
